@@ -39,7 +39,9 @@ use batching::{TerrainBatches, TerrainCommand, WINDOW};
 pub use ion_blasts::IonBlastDraw;
 #[cfg(any(test, feature = "test-support", feature = "perf"))]
 pub use packed::PackedFrameStats;
-pub use packed::{PackedComposite, PackedCompositePiece, PackedSpriteKind, packed_joins_waves};
+pub use packed::{
+    PackedComposite, PackedCompositePiece, PackedSpriteKind, is_warp_instance, packed_joins_waves,
+};
 use submission::PassSubmission;
 pub use submission::SHARED_MEMORY_PASSES_PER_SUBMISSION;
 pub use surface_lines::SurfaceLineBatch;
@@ -237,6 +239,16 @@ pub struct TerrainDrawRenderer {
     /// One pending read-write interval; true where a piece may have
     /// negative candidates and also draws its wrapped variant.
     depth_commands: Vec<(TerrainCommand, bool)>,
+    /// Reusable step buffer for `draw_interval_tail` to avoid per-stage heap churn.
+    interval_steps_scratch: Vec<DepthStep>,
+    /// Reusable zeroed tile-grid scratch for `ObjectStages` across Display layers
+    /// (owned explicitly here with zero interior mutability).
+    object_stages_grid: Vec<u32>,
+    /// Optional fast mass-battle batching mode (`[VERA] MassBattleFastRender=`
+    /// and in-game `Ctrl+Alt+C` toggle). When enabled, overlapping translucent
+    /// particles/smoke and SHP shadows collapse into the hardware alpha-blended
+    /// single-pass path instead of emitting hundreds of snapshot/resolve waves.
+    mass_battle_fast_render: bool,
     submission: PassSubmission,
     surface_lines: surface_lines::SurfaceLineGpu,
     ion_blasts: ion_blasts::IonBlastGpu,
@@ -737,6 +749,9 @@ impl TerrainDrawRenderer {
             edit_records,
             depth,
             depth_commands: Vec::new(),
+            interval_steps_scratch: Vec::new(),
+            object_stages_grid: Vec::new(),
+            mass_battle_fast_render: false,
             submission: PassSubmission::new(device, queue),
             camera: CameraUniform {
                 screen_size: [1.0, 1.0],
@@ -794,6 +809,26 @@ impl TerrainDrawRenderer {
     /// Every pass closed since the last `prepare`, ordinary passes included.
     pub fn closed_passes(&self) -> usize {
         self.submission.closed_passes()
+    }
+
+    /// Enable or disable fast mass-battle render batching (`[VERA] MassBattleFastRender=`).
+    pub fn set_mass_battle_fast_render(&mut self, enabled: bool) {
+        self.mass_battle_fast_render = enabled;
+    }
+
+    /// Whether fast mass-battle render batching is currently enabled.
+    pub fn mass_battle_fast_render(&self) -> bool {
+        self.mass_battle_fast_render
+    }
+
+    /// Take the reusable zeroed tile-grid scratch for `ObjectStages`.
+    pub fn take_object_stages_grid(&mut self) -> Vec<u32> {
+        std::mem::take(&mut self.object_stages_grid)
+    }
+
+    /// Return the cleared tile-grid scratch for reuse by subsequent layers/frames.
+    pub fn return_object_stages_grid(&mut self, grid: Vec<u32>) {
+        self.object_stages_grid = grid;
     }
 
     /// Tactical packed composite counters accumulated since the last `prepare`.
@@ -999,12 +1034,63 @@ impl TerrainDrawRenderer {
         });
         self.batches.begin_span(size);
         self.read_only_commands.clear();
+        self.depth_commands.clear();
         let mut stats = TerrainBatchStats::default();
         let mut tail = None;
+        let has_depth_edit = self.depth.is_some();
+        let mut saw_read_only = false;
+        let mut saw_read_write = false;
         for draw in commands {
             let Some((command, wraps)) = self.admit_edit(draw, atlas, instances, tactical) else {
                 continue;
             };
+            if has_depth_edit {
+                // On adapters with live depth-tested edits, `draw_depth_run`
+                // handles interleaved ReadOnly and ReadWrite edits in exact
+                // command order inside a single pass instead of splitting on
+                // every policy transition. Only pure single-wave ReadWrite spans
+                // keep the 2-pass `draw_wave` shortcut (no shadow-counts clear).
+                if draw.render_z == RenderZPolicy::ReadOnly {
+                    saw_read_only = true;
+                    self.depth_commands.push((command, wraps));
+                } else {
+                    saw_read_write = true;
+                    if !saw_read_only && self.batches.stats().waves <= 1 {
+                        let camera = self.camera;
+                        if self.batches.push_replaying(command, |earlier, later| {
+                            replays(&camera, instances, atlas, earlier, later)
+                        }) {
+                            self.depth_commands.push((command, wraps));
+                        } else {
+                            // Out-of-bounds rect fallback: flush pending commands first.
+                            stats.accumulate(self.draw_read_write(
+                                encoder, color, depth, batch, atlas, buffer, instances, &mut tail,
+                            ));
+                            stats.passes += self.draw_wave(
+                                encoder,
+                                color,
+                                depth,
+                                batch,
+                                atlas,
+                                buffer,
+                                vec![command],
+                                |command| {
+                                    EditRecord::new(&instances[command.draw.index as usize], command)
+                                },
+                                &mut tail,
+                            );
+                            stats.pieces += 1;
+                            stats.waves += 1;
+                            self.batches.begin_span(size);
+                            saw_read_only = false;
+                            saw_read_write = false;
+                        }
+                    } else {
+                        self.depth_commands.push((command, wraps));
+                    }
+                }
+                continue;
+            }
             if draw.render_z == RenderZPolicy::ReadOnly {
                 if self.batches.stats().pieces != 0 {
                     stats.accumulate(self.draw_read_write(
@@ -1055,12 +1141,36 @@ impl TerrainDrawRenderer {
                 self.batches.begin_span(size);
             }
         }
-        stats.accumulate(self.draw_read_write(
-            encoder, color, depth, batch, atlas, buffer, instances, &mut tail,
-        ));
-        stats.accumulate(
-            self.draw_read_only(encoder, color, depth, batch, atlas, buffer, &mut tail),
-        );
+        if has_depth_edit {
+            if saw_read_write && !saw_read_only && self.batches.stats().waves <= 1 {
+                stats.accumulate(self.draw_scheduled(
+                    encoder, color, depth, batch, atlas, buffer, instances, &mut tail,
+                ));
+                self.depth_commands.clear();
+            } else if !self.depth_commands.is_empty() {
+                let mut commands = std::mem::take(&mut self.depth_commands);
+                stats.accumulate(self.draw_depth_run(
+                    encoder,
+                    color,
+                    depth,
+                    batch,
+                    atlas,
+                    buffer,
+                    edit_steps(&commands),
+                    no_bodies,
+                    &mut tail,
+                ));
+                commands.clear();
+                self.depth_commands = commands;
+            }
+        } else {
+            stats.accumulate(self.draw_read_write(
+                encoder, color, depth, batch, atlas, buffer, instances, &mut tail,
+            ));
+            stats.accumulate(
+                self.draw_read_only(encoder, color, depth, batch, atlas, buffer, &mut tail),
+            );
+        }
         (stats, tail)
     }
 
@@ -1083,15 +1193,14 @@ impl TerrainDrawRenderer {
         tactical: [u32; 4],
         draw_body: impl FnMut(&mut wgpu::RenderPass<'_>, u32),
     ) -> (TerrainBatchStats, Option<LiveTail>) {
-        let steps: Vec<_> = draws
-            .iter()
-            .filter_map(|&draw| match draw {
-                IntervalDraw::Body(body) => Some(DepthStep::Body(body)),
-                IntervalDraw::Edit(edit) => self
-                    .admit_edit(edit, atlas, instances, tactical)
-                    .map(|(command, wraps)| DepthStep::Edit(command, wraps)),
-            })
-            .collect();
+        let mut steps = std::mem::take(&mut self.interval_steps_scratch);
+        steps.clear();
+        steps.extend(draws.iter().filter_map(|&draw| match draw {
+            IntervalDraw::Body(body) => Some(DepthStep::Body(body)),
+            IntervalDraw::Edit(edit) => self
+                .admit_edit(edit, atlas, instances, tactical)
+                .map(|(command, wraps)| DepthStep::Edit(command, wraps)),
+        }));
         let mut tail = None;
         let stats = self.draw_depth_run(
             encoder,
@@ -1104,6 +1213,8 @@ impl TerrainDrawRenderer {
             draw_body,
             &mut tail,
         );
+        steps.clear();
+        self.interval_steps_scratch = steps;
         (stats, tail)
     }
 
@@ -1246,12 +1357,14 @@ impl TerrainDrawRenderer {
             pass.set_bind_group(0, batch.camera_bind_group(), &[]);
             pass.set_vertex_buffer(0, buffer.slice(..));
             let mut bound_atlas = None;
+            let mut bound_pipeline: Option<u8> = None;
             for step in steps.clone() {
                 let (command, wraps) = match step {
                     DepthStep::Edit(command, wraps) => (command, wraps),
                     DepthStep::Body(body) => {
                         draw_body(&mut pass, body);
                         bound_atlas = None;
+                        bound_pipeline = None;
                         continue;
                     }
                 };
@@ -1264,20 +1377,35 @@ impl TerrainDrawRenderer {
                 }
                 let [x, y, width, height] = command.rect;
                 pass.set_scissor_rect(x, y, width, height);
-                let pipelines = if draw.render_z == RenderZPolicy::ReadOnly {
+                let is_ro = draw.render_z == RenderZPolicy::ReadOnly;
+                let pipelines = if is_ro {
                     &gpu.read_only
                 } else {
                     &gpu.read_write
                 };
-                let (pipeline, wrapped) = match draw.piece {
-                    TerrainPiece::Body => (&pipelines.body, &pipelines.body_wrapped),
-                    TerrainPiece::Shadow => (&pipelines.shadow, &pipelines.shadow_wrapped),
+                let (pipeline_key, pipeline, wrapped_key, wrapped) = match draw.piece {
+                    TerrainPiece::Body => (
+                        u8::from(is_ro) * 4,
+                        &pipelines.body,
+                        u8::from(is_ro) * 4 + 1,
+                        &pipelines.body_wrapped,
+                    ),
+                    TerrainPiece::Shadow => (
+                        u8::from(is_ro) * 4 + 2,
+                        &pipelines.shadow,
+                        u8::from(is_ro) * 4 + 3,
+                        &pipelines.shadow_wrapped,
+                    ),
                 };
-                pass.set_pipeline(pipeline);
+                if bound_pipeline != Some(pipeline_key) {
+                    pass.set_pipeline(pipeline);
+                    bound_pipeline = Some(pipeline_key);
+                }
                 pass.draw(0..6, draw.index..draw.index + 1);
                 // The two variants admit disjoint rows of the same piece.
                 if wraps {
                     pass.set_pipeline(wrapped);
+                    bound_pipeline = Some(wrapped_key);
                     pass.draw(0..6, draw.index..draw.index + 1);
                 }
             }

@@ -433,3 +433,158 @@ fn a_route_search_starts_at_the_cell_of_the_live_head() {
         .to_vec();
     assert_eq!(directions.len(), 3, "from the head at (11,10) to (14,10)");
 }
+
+/// Regression guard for Hover OOB drift:
+/// 1. When `HoverRuntime::head()` is `None` while speed is non-zero, `hover_move`
+///    zeroes horizontal speeds instead of stepping against a phantom `(0, 0)` head.
+/// 2. When an in-playfield, non-mission-only Hover unit steps across a cell border
+///    out of `PlayfieldBounds` (even when `blocks_hover_slide_into_impassable` is off),
+///    `hover_step` rejects the OOB step before releasing cell occupation.
+#[test]
+fn hover_without_head_zeroes_speed_and_border_guard_blocks_oob_step() {
+    use crate::rules::ini_parser::IniFile;
+    use crate::sim::cell_rect::{PlayfieldBounds, cell_is_in_playfield_height_aware};
+    use crate::sim::components::DriveCoord;
+    use crate::sim::world::{FrameEffects, Simulation};
+    use crate::util::native_x87::NativeF64Bits;
+
+    let rules = crate::rules::ruleset::RuleSet::from_ini(&IniFile::from_str(
+        "[VehicleTypes]\n0=HOVR\n[HOVR]\nStrength=300\nArmor=heavy\nSpeed=12\n\
+         MovementZone=Amphibious\nSpeedType=Hover\n\
+         Locomotor={4A582742-9839-11d1-B709-00A024DDAFD1}\n",
+    ))
+    .expect("hover rules");
+    let mut sim = Simulation::with_seed(19);
+    crate::sim::arena_fixture::supply_native_map(&mut sim);
+    let bounds = PlayfieldBounds::from_raw_local_size(24, 24, [2, 2, 20, 20]);
+    sim.set_playfield_bounds_for_test(Some(bounds));
+
+    // Part 1: Ramp an active Hover unit to real positive speed_current > 0, then drop its
+    // `head` to `None` (modeling failed pathfinding while coasting). `hover_move` must zero
+    // horizontal speeds instead of stepping against phantom `(0, 0)`.
+    let id1 = sim
+        .spawn_object("HOVR", "Americans", 24, 24, 64, &rules)
+        .expect("spawn hover 1");
+    assert!(sim.set_unit_destination(
+        id1,
+        crate::sim::components::NavTargetRef::cell(28, 24),
+        &rules,
+        true,
+        &mut FrameEffects::default(),
+    ));
+    for _ in 0..8 {
+        sim.process_hover_locomotor(id1, &rules, None, &mut FrameEffects::default())
+            .expect("ramp hover speed");
+    }
+    assert!(
+        sim.substrate
+            .entities
+            .get(id1)
+            .unwrap()
+            .locomotor
+            .as_ref()
+            .unwrap()
+            .hover_runtime()
+            .unwrap()
+            .step_leptons(12)
+            > 0,
+        "hover unit must have real residual speed_current > 0 before clearing head"
+    );
+    let start_xy1 = {
+        let p = &sim.substrate.entities.get(id1).unwrap().position;
+        (p.rx(), p.ry(), p.sub_x(), p.sub_y())
+    };
+    {
+        let hover = sim
+            .substrate
+            .entities
+            .get_mut(id1)
+            .unwrap()
+            .locomotor
+            .as_mut()
+            .unwrap()
+            .hover_runtime_mut()
+            .unwrap();
+        hover.set_head(None);
+    }
+    sim.process_hover_locomotor(id1, &rules, None, &mut FrameEffects::default())
+        .expect("hover tick without head");
+    let end_xy1 = {
+        let p = &sim.substrate.entities.get(id1).unwrap().position;
+        (p.rx(), p.ry(), p.sub_x(), p.sub_y())
+    };
+    assert_eq!(
+        end_xy1, start_xy1,
+        "hover unit with head == None and residual speed must not drift horizontally against phantom (0, 0)"
+    );
+    let hover1 = sim
+        .substrate
+        .entities
+        .get(id1)
+        .unwrap()
+        .locomotor
+        .as_ref()
+        .unwrap()
+        .hover_runtime()
+        .unwrap();
+    assert_eq!(
+        hover1.step_leptons(12),
+        0,
+        "hover unit with head == None must zero horizontal speeds"
+    );
+
+    // Part 2: In-playfield Hover unit at a border cell facing outward into an out-of-playfield
+    // cell must be stopped before leaving PlayfieldBounds and keep foot occupation intact.
+    // Find a valid border cell whose +X neighbor is outside PlayfieldBounds.
+    let mut border_cell = None;
+    for ry in 2..60i32 {
+        for rx in 2..60i32 {
+            if cell_is_in_playfield_height_aware((rx, ry), Some(bounds), sim.resolved_terrain())
+                && !cell_is_in_playfield_height_aware(
+                    (rx + 1, ry),
+                    Some(bounds),
+                    sim.resolved_terrain(),
+                )
+            {
+                border_cell = Some((rx as u16, ry as u16));
+                break;
+            }
+        }
+        if border_cell.is_some() {
+            break;
+        }
+    }
+    let (bx, by) = border_cell.expect("must find a playfield border cell with OOB +X neighbor");
+    let id2 = sim
+        .spawn_object("HOVR", "Americans", bx, by, 64, &rules)
+        .expect("spawn border hover");
+    // Place near the +X edge of the border cell so a single step crosses into (bx + 1, by).
+    {
+        let e = sim.substrate.entities.get_mut(id2).unwrap();
+        e.position.put_location(DriveCoord {
+            x: i32::from(bx) * 256 + 250,
+            y: i32::from(by) * 256 + 128,
+            z: 64,
+        });
+        let hover = e.locomotor.as_mut().unwrap().hover_runtime_mut().unwrap();
+        let oob_head = DriveCoord::cell(bx + 1, by, 0);
+        hover.assign_destination(Some(oob_head));
+        hover.set_head(Some(oob_head));
+        hover.set_speed_request_for_test(NativeF64Bits::ONE);
+    }
+    for _ in 0..8 {
+        sim.process_hover_locomotor(id2, &rules, None, &mut FrameEffects::default())
+            .expect("border hover tick");
+    }
+    let e2 = sim.substrate.entities.get(id2).unwrap();
+    assert!(
+        cell_is_in_playfield_height_aware(
+            (i32::from(e2.position.rx()), i32::from(e2.position.ry())),
+            Some(bounds),
+            sim.resolved_terrain()
+        ),
+        "border hover unit must never step outside PlayfieldBounds, ended at ({}, {})",
+        e2.position.rx(),
+        e2.position.ry()
+    );
+}

@@ -1,3 +1,4 @@
+// Modified for IronSandbox (2026-12-17) — GPLv3-only
 //! Entry-layer in-game input and chat driver (`Layer::Entry`).
 //!
 //! Coordinates cross-layer routing for in-game mouse buttons, keyboard edges,
@@ -9,7 +10,7 @@
 //! (`Layer::Input`).
 
 use winit::event::{ElementState, MouseButton};
-use winit::keyboard::{Key, NamedKey};
+use winit::keyboard::{Key, KeyCode, NamedKey};
 
 use crate::app::AppState;
 use crate::app::PlatformState;
@@ -983,6 +984,7 @@ fn cancel_skirmish_spawn(
     shell_rules: &crate::app::shell_rules::ShellRules,
     settings: &RetailOptionsProfile,
 ) -> bool {
+    crate::app::sw_formation::clear_multi_point_order();
     if match_state.input.skirmish_spawn_slot_mut().take().is_none() {
         return false;
     }
@@ -1012,7 +1014,7 @@ fn skirmish_spawn_mouse(state: &mut AppState, button: MouseButton, pressed: bool
     match (button, pressed) {
         (MouseButton::Left, _) if mouse.right_held() => {}
         (MouseButton::Left, true) => {
-            if crate::app::input::camera::spawn_pointer_world_point(
+            if let Some((wx, wy)) = crate::app::input::camera::spawn_pointer_world_point(
                 &state.platform,
                 &state.renderer,
                 state.frontend.chrome.screen(),
@@ -1020,9 +1022,21 @@ fn skirmish_spawn_mouse(state: &mut AppState, button: MouseButton, pressed: bool
                 state.match_state.match_presentation.sidebar_layout_spec(),
                 &state.settings,
                 state.match_state.pointer_over_chrome(),
-            )
-            .is_some()
-            {
+            ) {
+                if let Some(sim) = state
+                    .match_state
+                    .sim_runtime
+                    .home_runtime()
+                    .map(|rt| &rt.simulation)
+                    && let Some(terrain) = crate::app::match_runtime::sim_tick::tactical_cells(sim)
+                {
+                    let start_cell = crate::app::match_runtime::sim_tick::world_point_to_cell(
+                        wx,
+                        wy,
+                        Some(terrain),
+                    );
+                    crate::app::sw_formation::begin_multi_point_press(start_cell);
+                }
                 state.match_state.input.tactical_mouse_mut().begin_left_press();
             } else {
                 let rules_source = crate::app::shell_rules::RulesSource::of(
@@ -1045,9 +1059,32 @@ fn skirmish_spawn_mouse(state: &mut AppState, button: MouseButton, pressed: bool
             }
         }
         (MouseButton::Left, false) if mouse.end_left_press() => {
-            let result = place_skirmish_spawn(state);
+            let shift = is_shift_held(&state.match_state.input);
+            let drag_start = crate::app::sw_formation::take_multi_point_press_start();
+            let supports_shift_multi = state
+                .match_state
+                .input
+                .skirmish_spawn()
+                .is_some_and(|order| {
+                    matches!(
+                        order.type_id(),
+                        crate::app::cheat_panel_runtime::MAP_ORDER_DEPLOY_HELPER_AI
+                            | crate::app::cheat_panel_runtime::MAP_ORDER_HELPER_ATTACK_BEACON
+                            | crate::app::cheat_panel_runtime::MAP_ORDER_HELPER_DEFEND_BEACON
+                            | crate::app::cheat_panel_runtime::MAP_ORDER_HELPER_AIR_BEACON
+                            | crate::app::cheat_panel_runtime::MAP_ORDER_HELPER_AIR_STRIKE
+                            | crate::app::cheat_panel_runtime::MAP_ORDER_PROTECT_ENTITY
+                            | crate::app::cheat_panel_runtime::MAP_ORDER_STRATEGIC_AIRDROP
+                    )
+                });
+            let result = place_skirmish_spawn(state, shift, drag_start);
             if !matches!(result, Err("VERA:CheatPointAtMap")) {
-                *state.match_state.input.skirmish_spawn_slot_mut() = None;
+                if shift && supports_shift_multi && result.is_ok() {
+                    crate::app::sw_formation::mark_shift_multi_placed();
+                } else {
+                    *state.match_state.input.skirmish_spawn_slot_mut() = None;
+                    crate::app::sw_formation::clear_multi_point_order();
+                }
             }
             let feedback = result.unwrap_or_else(crate::i18n::tr);
             state
@@ -1116,7 +1153,11 @@ fn offline_trainer_spawn_available(
         && match_state.scenario_outcome.is_none()
 }
 
-fn place_skirmish_spawn(state: &mut AppState) -> Result<String, &'static str> {
+fn place_skirmish_spawn(
+    state: &mut AppState,
+    shift: bool,
+    drag_start: Option<(u16, u16)>,
+) -> Result<String, &'static str> {
     use crate::app::match_runtime::sim_tick;
     // Preserve the point in the displayed camera before joining an outstanding tick.
     let (x, y) = crate::app::input::camera::spawn_pointer_world_point(
@@ -1133,12 +1174,42 @@ fn place_skirmish_spawn(state: &mut AppState) -> Result<String, &'static str> {
     // through the offline trainer, while self-targeted offline Skirmish spawns
     // preserve the replay-recorded SkirmishCheat path.
     let is_campaign = state.match_state.session_mode() == SessionMode::Campaign;
+    let special_order = state
+        .match_state
+        .input
+        .skirmish_spawn()
+        .map(|order| order.type_id().to_owned());
+    let is_helper_deploy = special_order.as_deref()
+        == Some(crate::app::cheat_panel_runtime::MAP_ORDER_DEPLOY_HELPER_AI);
+    let is_teleport_selected = special_order.as_deref()
+        == Some(crate::app::cheat_panel_runtime::MAP_ORDER_TELEPORT_SELECTED);
+    let is_beacon_attack = special_order.as_deref()
+        == Some(crate::app::cheat_panel_runtime::MAP_ORDER_HELPER_ATTACK_BEACON);
+    let is_beacon_air = special_order.as_deref()
+        == Some(crate::app::cheat_panel_runtime::MAP_ORDER_HELPER_AIR_BEACON);
+    let is_beacon_air_strike = special_order.as_deref()
+        == Some(crate::app::cheat_panel_runtime::MAP_ORDER_HELPER_AIR_STRIKE);
+    let is_beacon_defend = special_order.as_deref()
+        == Some(crate::app::cheat_panel_runtime::MAP_ORDER_HELPER_DEFEND_BEACON);
+    let is_protect_entity = special_order.as_deref()
+        == Some(crate::app::cheat_panel_runtime::MAP_ORDER_PROTECT_ENTITY);
+    let is_strategic_airdrop = special_order.as_deref()
+        == Some(crate::app::cheat_panel_runtime::MAP_ORDER_STRATEGIC_AIRDROP);
     let has_target_house = state
         .match_state
         .input
         .skirmish_spawn()
         .is_some_and(|order| order.target_house().is_some());
-    let use_trainer = is_campaign || has_target_house;
+    let use_trainer = is_campaign
+        || has_target_house
+        || is_helper_deploy
+        || is_teleport_selected
+        || is_beacon_attack
+        || is_beacon_air
+        || is_beacon_air_strike
+        || is_beacon_defend
+        || is_protect_entity
+        || is_strategic_airdrop;
     if use_trainer {
         if !offline_trainer_spawn_available(&state.match_state, &state.settings) {
             return Err("VERA:CheatUnavailable");
@@ -1158,6 +1229,304 @@ fn place_skirmish_spawn(state: &mut AppState) -> Result<String, &'static str> {
         .simulation;
     let terrain = sim_tick::tactical_cells(sim).ok_or("VERA:CheatPointAtMap")?;
     let cell = sim_tick::world_point_to_cell(x, y, Some(terrain));
+    if is_helper_deploy {
+        if !sim.trainer_modified() {
+            sim_tick::close_home_replay_segment_for_new_timeline(
+                &state.match_state.sim_runtime,
+                &mut state.match_state.match_diagnostics,
+                state.match_state.control.frame_stopped(),
+            );
+        }
+        let Some(rt) = state
+            .match_state
+            .sim_runtime
+            .write_sim(crate::app::match_runtime::sim_host::SimWrite::Debug)
+        else {
+            return Err("VERA:CheatUnavailable");
+        };
+        let doctrine = rt.simulation.trainer_ai_doctrine().clone();
+        let allegiance = doctrine.selected_allegiance;
+        let side = doctrine.selected_side;
+        let doctrine_id = doctrine.selected_doctrine_id.clone();
+        let preset_name = doctrine.selected_preset().name_zh;
+        let drop_cells: Vec<(u16, u16)> = if shift
+            && let Some(start_cell) = drag_start
+        {
+            let raw = crate::app::sw_formation::generate_ai_drop_cells(
+                start_cell,
+                cell,
+                crate::app::sw_formation::DEFAULT_AI_DROP_SPACING,
+                crate::app::sw_formation::MAX_AI_DROP_PER_DRAG,
+            );
+            let bounds = rt.simulation.playfield_bounds();
+            let terrain_opt = rt.simulation.resolved_terrain();
+            let filtered: Vec<(u16, u16)> = raw
+                .into_iter()
+                .filter(|&(cx, cy)| {
+                    bounds.is_none()
+                        || crate::sim::cell_rect::cell_is_in_playfield_height_aware(
+                            (i32::from(cx), i32::from(cy)),
+                            bounds,
+                            terrain_opt,
+                        )
+                })
+                .collect();
+            if filtered.is_empty() {
+                vec![cell]
+            } else {
+                filtered
+            }
+        } else {
+            vec![cell]
+        };
+        let (house_colors, _) = state
+            .match_state
+            .match_presentation
+            .house_colors_and_gadgets_mut();
+        if drop_cells.len() >= 2 {
+            let spawned = rt
+                .simulation
+                .trainer_spawn_dynamic_ais_at_cells(
+                    &drop_cells,
+                    allegiance,
+                    side,
+                    Some(&doctrine_id),
+                    &rt.resources.rules,
+                )
+                .map_err(|_| "VERA:CheatUnavailable")?;
+            for (house_key, _) in &spawned {
+                crate::app::cheat_panel_runtime::assign_helper_ai_color(
+                    house_colors,
+                    &rt.resources.rules,
+                    house_key,
+                );
+            }
+            return Ok(format!(
+                "已拖动批量投放 {} 家{}（{}）[Shift连投中，松开Shift/右键退出]",
+                drop_cells.len(),
+                allegiance.short_label_zh(),
+                preset_name,
+            ));
+        }
+        let target_cell = drop_cells[0];
+        let (house_key, mcv_type) = rt
+            .simulation
+            .trainer_spawn_dynamic_ai_at_cell(
+                Some(target_cell),
+                allegiance,
+                side,
+                Some(&doctrine_id),
+                &rt.resources.rules,
+            )
+            .map_err(|_| "VERA:CheatUnavailable")?;
+        crate::app::cheat_panel_runtime::assign_helper_ai_color(
+            house_colors,
+            &rt.resources.rules,
+            &house_key,
+        );
+        return Ok(format!(
+            "已在 ({},{}) 投放{} ({house_key} / {preset_name} / {mcv_type}){}",
+            target_cell.0,
+            target_cell.1,
+            allegiance.short_label_zh(),
+            if shift {
+                " [Shift连投中，松开Shift/右键退出]"
+            } else {
+                ""
+            },
+        ));
+    }
+    if is_beacon_air_strike {
+        if !sim.trainer_modified() {
+            sim_tick::close_home_replay_segment_for_new_timeline(
+                &state.match_state.sim_runtime,
+                &mut state.match_state.match_diagnostics,
+                state.match_state.control.frame_stopped(),
+            );
+        }
+        let Some(rt) = state
+            .match_state
+            .sim_runtime
+            .write_sim(crate::app::match_runtime::sim_host::SimWrite::Debug)
+        else {
+            return Err("VERA:CheatUnavailable");
+        };
+        let res = rt
+            .simulation
+            .trainer_add_air_strike_beacon(
+                (i32::from(cell.0), i32::from(cell.1)),
+                &rt.resources.rules,
+            )
+            .map_err(|_| "VERA:CheatUnavailable")?;
+        if !res.found_target {
+            return Ok(
+                "点击附近未找到敌方地面建筑/地面单位/舰船（空袭斩首不锁空中目标）".to_owned(),
+            );
+        }
+        let target_lbl = res.target_name.as_deref().unwrap_or("敌方目标");
+        let bid = res.beacon.map_or(0, |b| b.id);
+        return Ok(if res.dispatched > 0 {
+            format!(
+                "【特种机队斩首 #{bid}】锁定 [{target_lbl}]：已派出 {} 架对地空军/飞行单位突击（不影响地面主力）",
+                res.dispatched
+            )
+        } else {
+            format!(
+                "【特种机队斩首 #{bid}】已锁定 [{target_lbl}]，但当前辅助 AI 无就绪对地空军/飞行单位（30秒内有空军就绪将自动出击）"
+            )
+        });
+    }
+    if is_beacon_attack || is_beacon_air || is_beacon_defend {
+        if !sim.trainer_modified() {
+            sim_tick::close_home_replay_segment_for_new_timeline(
+                &state.match_state.sim_runtime,
+                &mut state.match_state.match_diagnostics,
+                state.match_state.control.frame_stopped(),
+            );
+        }
+        let Some(rt) = state
+            .match_state
+            .sim_runtime
+            .write_sim(crate::app::match_runtime::sim_host::SimWrite::Debug)
+        else {
+            return Err("VERA:CheatUnavailable");
+        };
+        let kind = if is_beacon_air {
+            crate::sim::ai_doctrine::AiBeaconKind::AirSuperiority
+        } else if is_beacon_attack {
+            crate::sim::ai_doctrine::AiBeaconKind::GroundAttack
+        } else {
+            crate::sim::ai_doctrine::AiBeaconKind::DefendRally
+        };
+        let beacon = rt
+            .simulation
+            .trainer_add_tactical_beacon(kind, (i32::from(cell.0), i32::from(cell.1)))
+            .map_err(|_| "VERA:CheatUnavailable")?;
+        let count = rt.simulation.trainer_ai_doctrine().beacons.len();
+        return Ok(format!(
+            "已部署【{} #{}】至 ({},{})（当前 {count}/{}{}）",
+            kind.label_zh(),
+            beacon.id,
+            cell.0,
+            cell.1,
+            crate::sim::ai_doctrine::MAX_AI_TACTICAL_BEACONS,
+            if shift { " · Shift连标中" } else { "" },
+        ));
+    }
+    if is_protect_entity {
+        if !sim.trainer_modified() {
+            sim_tick::close_home_replay_segment_for_new_timeline(
+                &state.match_state.sim_runtime,
+                &mut state.match_state.match_diagnostics,
+                state.match_state.control.frame_stopped(),
+            );
+        }
+        let Some(rt) = state
+            .match_state
+            .sim_runtime
+            .write_sim(crate::app::match_runtime::sim_host::SimWrite::Debug)
+        else {
+            return Err("VERA:CheatUnavailable");
+        };
+        let toggled = rt
+            .simulation
+            .trainer_toggle_protect_at_cell(cell, &rt.resources.rules)
+            .map_err(|_| "VERA:CheatUnavailable")?;
+        let total = rt.simulation.trainer_protected_entity_count();
+        return Ok(match toggled {
+            Some((id, type_id, true)) => format!(
+                "已为 [{type_id} #{id}] 开启【免伤+防友军AI误伤保护】（共保护 {total} 个{}）",
+                if shift { " · Shift连选" } else { "" }
+            ),
+            Some((id, type_id, false)) => format!(
+                "已解除 [{type_id} #{id}] 的免伤保护（剩余保护 {total} 个{}）",
+                if shift { " · Shift连选" } else { "" }
+            ),
+            None => format!("点击格 ({},{}) 附近未找到可保护的存活建筑或单位", cell.0, cell.1),
+        });
+    }
+    if is_strategic_airdrop {
+        let (plane_count, use_custom_squad) = state
+            .match_state
+            .input
+            .skirmish_spawn()
+            .map_or_else(
+                || {
+                    let panel = state.match_state.cheat_panel();
+                    (
+                        panel.strategic_airdrop_planes(),
+                        panel.strategic_airdrop_use_custom_squad(),
+                    )
+                },
+                crate::app::cheat_panel_runtime::decode_strategic_airdrop_spawn_order,
+            );
+        if !sim.trainer_modified() {
+            sim_tick::close_home_replay_segment_for_new_timeline(
+                &state.match_state.sim_runtime,
+                &mut state.match_state.match_diagnostics,
+                state.match_state.control.frame_stopped(),
+            );
+        }
+        let Some(rt) = state
+            .match_state
+            .sim_runtime
+            .write_sim(crate::app::match_runtime::sim_host::SimWrite::Debug)
+        else {
+            return Err("VERA:CheatUnavailable");
+        };
+        let spawned_planes = rt
+            .simulation
+            .trainer_launch_strategic_airdrop(
+                plane_count,
+                use_custom_squad,
+                cell,
+                &rt.resources.rules,
+            )
+            .map_err(|_| "VERA:CheatUnavailable")?;
+        let mode_lbl = if use_custom_squad {
+            "自定义编队"
+        } else {
+            "默认 3:1 轻装师"
+        };
+        return Ok(if spawned_planes > 0 {
+            format!(
+                "【战略空降师团】已锁定 ({},{})：呼入 {spawned_planes} 架运输机梯队 ({mode_lbl}){}！",
+                cell.0,
+                cell.1,
+                if shift { " [Shift连投中]" } else { "" }
+            )
+        } else {
+            format!(
+                "目标 ({},{}) 附近无可用干燥陆地落点或当前规则无可空降运输机",
+                cell.0, cell.1
+            )
+        });
+    }
+    if is_teleport_selected {
+        if !sim.trainer_modified() {
+            sim_tick::close_home_replay_segment_for_new_timeline(
+                &state.match_state.sim_runtime,
+                &mut state.match_state.match_diagnostics,
+                state.match_state.control.frame_stopped(),
+            );
+        }
+        let Some(rt) = state
+            .match_state
+            .sim_runtime
+            .write_sim(crate::app::match_runtime::sim_host::SimWrite::Debug)
+        else {
+            return Err("VERA:CheatUnavailable");
+        };
+        let count = rt
+            .simulation
+            .trainer_teleport_selected_to(cell, &rt.resources.rules)
+            .map_err(|_| "VERA:CheatUnavailable")?;
+        return Ok(if count > 0 {
+            format!("已超时空瞬移 {count} 个选中单位至 ({},{})", cell.0, cell.1)
+        } else {
+            "未选中可瞬移的己方地面单位".to_owned()
+        });
+    }
     let order = state
         .match_state
         .input
@@ -1349,6 +1718,17 @@ pub(crate) fn in_game_key_edge(
             state.match_state.input.release_held_key(scroll_key);
         }
     }
+    // Releasing Shift after committing one or more Shift+Click/Drag multi-AI
+    // or multi-beacon placements cleanly exits targeting mode. This is
+    // independent of `ClearHeldScrollKeysOnPause`, so it never depends on the
+    // mod's INI settings.
+    if !edge.state.is_pressed()
+        && matches!(edge.physical, KeyCode::ShiftLeft | KeyCode::ShiftRight)
+        && crate::app::sw_formation::take_shift_multi_placed()
+    {
+        *state.match_state.input.skirmish_spawn_slot_mut() = None;
+        state.match_state.input.tactical_mouse_mut().release();
+    }
     // Floating offline Cheat Panel text inputs own keys while focused so
     // typing numbers or unit IDs never triggers gameplay hotkeys, while
     // respecting the match's pause/lock/menu gates and still allowing the
@@ -1447,6 +1827,38 @@ pub(crate) fn in_game_key_edge(
         )
     {
         return;
+    }
+    // Global offline tactical trainer hotkeys (F6-F11 & Ctrl+Alt+T/H/V/I/G/B/M).
+    if edge.state.is_pressed()
+        && !edge.repeat
+        && !locked
+        && !paused_at_event
+        && !state.match_state.menus.is_open()
+    {
+        let mods = state.match_state.input.hotkey_modifiers();
+        if let Some(msg) = crate::app::cheat_panel_runtime::handle_trainer_hotkey(
+            state.match_state.cheat_panel_mut(),
+            edge.physical,
+            mods.control_key(),
+            mods.alt_key(),
+            mods.shift_key(),
+        ) {
+            let rules_source = crate::app::shell_rules::RulesSource::of(
+                state.frontend.chrome.shell_route(),
+                state.frontend.chrome.screen(),
+            );
+            let mut ctx = state.match_state.message_ctx(
+                &state.platform,
+                &state.renderer,
+                &state.diag,
+                &state.frontend,
+                rules_source,
+                &state.shell_rules,
+                &state.settings,
+            );
+            crate::app::input::messages::post_selection_navigation_text(&mut ctx, &msg);
+            return;
+        }
     }
     let binding_key = hotkeys::binding_logical_key(edge.logical, edge.unmodified, edge.location);
     let mut resolution = state.match_state.input.hotkey_bindings().resolve_event(
@@ -1834,6 +2246,8 @@ fn handle_mouse_input_inner(state: &mut AppState, button: MouseButton, btn_state
     // Back here and CONSUME the click so it never reaches the tactical viewport or
     // a gadget (no unit orders behind the overlay). KD-6.
     if state.match_state.paused() {
+        crate::app::sw_formation::cancel_active_drag();
+        crate::app::sw_formation::clear_multi_point_order();
         if !pressed {
             state.match_state.input.cancel_tactical_drag();
             crate::app::input::chrome_input::cancel(&mut state.match_state.match_presentation);
@@ -1879,6 +2293,8 @@ fn handle_mouse_input_inner(state: &mut AppState, button: MouseButton, btn_state
     // ScrollHandleMouse6930A0 refuses ordinary pointer messages while the
     // Scenario input lock is active; capture cancellation already ran in46.
     if state.match_state.is_input_locked() {
+        crate::app::sw_formation::cancel_active_drag();
+        crate::app::sw_formation::clear_multi_point_order();
         state.match_state.cheat_panel_mut().cancel_gesture();
         return;
     }
@@ -1935,6 +2351,9 @@ fn handle_mouse_input_inner(state: &mut AppState, button: MouseButton, btn_state
     // MessageList::Input 0x005D4510 ends an open chat edit on the right
     // button, press or release, and leaves the click to the game.
     if button == MouseButton::Right {
+        if pressed {
+            crate::app::sw_formation::cancel_active_drag();
+        }
         let effects = collect_chat_right_button(
             &state.platform,
             &state.renderer,
@@ -1948,6 +2367,15 @@ fn handle_mouse_input_inner(state: &mut AppState, button: MouseButton, btn_state
         apply_chat_effects(state, effects);
     }
     if skirmish_spawn_mouse(state, button, pressed) {
+        return;
+    }
+    // Finish an active Shift+Left-Drag Superweapon Formation gesture on left
+    // button release even if the cursor drifted near a HUD edge.
+    if button == MouseButton::Left
+        && !pressed
+        && crate::app::sw_formation::is_drag_active()
+    {
+        finish_sw_formation_drag(state);
         return;
     }
     // VERA `PerFactoryQueues=yes`: the bottom production bar lies over the
@@ -2047,6 +2475,17 @@ fn handle_mouse_input_inner(state: &mut AppState, button: MouseButton, btn_state
             pressed,
         ) {
             ChromeRoute::Tactical => {
+                // Shift + Left-Drag Superweapon Formation Launcher: intercept
+                // ONLY when Shift is held with an armed superweapon on the
+                // tactical battlefield; plain single left-click remains 100%
+                // vanilla single-shot behavior.
+                if button == MouseButton::Left
+                    && pressed
+                    && shift
+                    && try_begin_sw_formation_drag(state)
+                {
+                    return;
+                }
                 // On pointer release, chrome/minimap captures already ran above;
                 // swallow non-drag releases over the left bar while letting
                 // active tactical/minimap drags release cleanly.
@@ -2426,6 +2865,12 @@ pub(crate) fn handle_cursor_moved_in_game(state: &mut AppState) {
         ),
     );
 
+    // Shift + Left-Drag Superweapon Formation Launcher (Mode 0: Freehand Brush).
+    if crate::app::sw_formation::is_drag_active() {
+        step_sw_formation_drag(state, clamped_endpoint);
+        return;
+    }
+
     // VERA formation line: the drag adds to the line, clamped to the
     // battlefield like the band box's corner.
     if state.match_state.input.formation_line().drawing() {
@@ -2668,6 +3113,249 @@ pub(crate) fn begin_replay_observer_view(
     ) {
         apply_watch_view_switched(platform, match_state, sfx_player, switched);
     }
+}
+
+/// Count total available shots (ready primary + banked `stored_charges` +
+/// ready per-building silos) for `section` owned by the local command house.
+fn sw_formation_available_shots(
+    match_state: &crate::app::match_runtime::state::MatchState,
+    section: &str,
+) -> usize {
+    let Some(rt) = match_state.sim_runtime.runtime() else {
+        return 0;
+    };
+    let Some(owner_name) =
+        crate::app::input::commands::preferred_command_owner(&match_state.sim_runtime)
+    else {
+        return 0;
+    };
+    let sim = &rt.simulation;
+    let Some(owner_id) = sim.interner().get(&owner_name) else {
+        return 0;
+    };
+    let Some(sw_id) = sim.interner().get(section) else {
+        return 0;
+    };
+    let Some(inst) = sim
+        .super_weapons()
+        .get(&owner_id)
+        .and_then(|supers| supers.get(&sw_id))
+    else {
+        return 0;
+    };
+    if !inst.is_active() || inst.is_suspended() {
+        return 0;
+    }
+    inst.ready_shots()
+}
+
+fn sw_formation_cell_in_bounds(
+    match_state: &crate::app::match_runtime::state::MatchState,
+    cell: (u16, u16),
+) -> bool {
+    let Some(rt) = match_state.sim_runtime.runtime() else {
+        return false;
+    };
+    let sim = &rt.simulation;
+    if sim.playfield_bounds().is_none() {
+        return true;
+    }
+    crate::sim::cell_rect::cell_is_in_playfield_height_aware(
+        (i32::from(cell.0), i32::from(cell.1)),
+        sim.playfield_bounds(),
+        sim.resolved_terrain(),
+    )
+}
+
+fn sw_formation_launch_cell(state: &mut AppState, section: &str, cell: (u16, u16)) -> bool {
+    if !sw_formation_cell_in_bounds(&state.match_state, cell) {
+        return false;
+    }
+    let rules_source = crate::app::shell_rules::RulesSource::of(
+        state.frontend.chrome.shell_route(),
+        state.frontend.chrome.screen(),
+    );
+    let Some(action) = crate::app::shell_rules::active_rules(
+        rules_source,
+        &state.shell_rules,
+        state.match_state.sim_runtime.rules(),
+    )
+    .and_then(|rules| rules.super_weapon(section))
+    .map(|sw| sw.action.as_deref().unwrap_or("None").to_owned()) else {
+        return false;
+    };
+    // Clear single-silo pinning so formation salvos consume stored charges and
+    // ready multi-silo slots seamlessly in order.
+    state
+        .match_state
+        .input
+        .armed_super_weapon_building_mut()
+        .clear();
+    crate::app::input::commands::launch_super_weapon_at_cell(
+        &mut state.match_state.input,
+        &mut state.match_state.sim_runtime,
+        &state.match_state.match_diagnostics,
+        state.match_state.live_network.as_ref(),
+        rules_source,
+        &state.shell_rules,
+        section,
+        crate::app::input::commands::PlaceAction::Stock(&action),
+        cell,
+    );
+    true
+}
+
+fn try_begin_sw_formation_drag(state: &mut AppState) -> bool {
+    let Some(section) = state
+        .match_state
+        .input
+        .armed_super_weapon_type()
+        .map(str::to_owned)
+    else {
+        return false;
+    };
+    let rules_source = crate::app::shell_rules::RulesSource::of(
+        state.frontend.chrome.shell_route(),
+        state.frontend.chrome.screen(),
+    );
+    let is_single_stage = crate::app::shell_rules::active_rules(
+        rules_source,
+        &state.shell_rules,
+        state.match_state.sim_runtime.rules(),
+    )
+    .and_then(|rules| rules.super_weapon(&section))
+    .is_some_and(|sw| !sw.pre_click && !sw.post_click);
+    if !is_single_stage {
+        return false;
+    }
+    let Some((mode, spacing)) = state.match_state.sim_runtime.runtime().and_then(|rt| {
+        if rt.simulation.debug_session_context()
+            != crate::sim::cheats::DebugSessionContext::Offline
+        {
+            return None;
+        }
+        let flags = rt.simulation.cheat_flags();
+        Some((
+            crate::app::sw_formation::SwFormationMode::from_u8(flags.sw_formation_mode),
+            flags.effective_sw_formation_spacing(),
+        ))
+    }) else {
+        return false;
+    };
+    let available_shots = sw_formation_available_shots(&state.match_state, &section);
+    if available_shots == 0 {
+        return false;
+    }
+    let start_cell = crate::app::input::camera::screen_point_to_world_cell(
+        &state.match_state.input,
+        &state.match_state.sim_runtime,
+        state.match_state.input.cursor_x(),
+        state.match_state.input.cursor_y(),
+    );
+    let immediate = crate::app::sw_formation::begin_active_drag(
+        section.clone(),
+        mode,
+        spacing,
+        start_cell,
+        available_shots,
+    );
+    if let Some(first_cell) = immediate {
+        sw_formation_launch_cell(state, &section, first_cell);
+        if available_shots <= 1 {
+            crate::app::sw_formation::cancel_active_drag();
+            state.match_state.input.clear_targeting_mode();
+        } else {
+            state.match_state.input.arm_super_weapon(section);
+        }
+    }
+    true
+}
+
+fn step_sw_formation_drag(state: &mut AppState, clamped_endpoint: (f32, f32)) {
+    let Some(section) = crate::app::sw_formation::active_drag_section() else {
+        return;
+    };
+    let live_shots = sw_formation_available_shots(&state.match_state, &section);
+    if live_shots == 0 {
+        crate::app::sw_formation::cancel_active_drag();
+        state.match_state.input.clear_targeting_mode();
+        return;
+    }
+    let cursor_cell = crate::app::input::camera::screen_point_to_world_cell(
+        &state.match_state.input,
+        &state.match_state.sim_runtime,
+        clamped_endpoint.0,
+        clamped_endpoint.1,
+    );
+    if let Some((drag_section, cell, remaining)) =
+        crate::app::sw_formation::step_active_freehand(cursor_cell, live_shots)
+    {
+        sw_formation_launch_cell(state, &drag_section, cell);
+        if remaining > 0 && live_shots > 1 {
+            state.match_state.input.arm_super_weapon(drag_section);
+        } else {
+            crate::app::sw_formation::cancel_active_drag();
+            state.match_state.input.clear_targeting_mode();
+        }
+    }
+}
+
+fn finish_sw_formation_drag(state: &mut AppState) {
+    let Some(drag) = crate::app::sw_formation::finish_active_drag() else {
+        return;
+    };
+    let clamped_endpoint = clamp_tactical_drag_endpoint(
+        state.match_state.input.cursor_x(),
+        state.match_state.input.cursor_y(),
+        crate::app::input::camera::tactical_viewport_px(
+            &state.platform,
+            &state.renderer,
+            state.frontend.chrome.screen(),
+            state.match_state.match_presentation.sidebar_layout_spec(),
+            &state.settings,
+        ),
+    );
+    let end_cell = crate::app::input::camera::screen_point_to_world_cell(
+        &state.match_state.input,
+        &state.match_state.sim_runtime,
+        clamped_endpoint.0,
+        clamped_endpoint.1,
+    );
+    let section = drag.section.clone();
+    let live_shots = sw_formation_available_shots(&state.match_state, &section);
+    let cells = drag.finish(end_cell, live_shots);
+    let mut launched = 0usize;
+    for cell in cells {
+        if sw_formation_launch_cell(state, &section, cell) {
+            launched += 1;
+        }
+    }
+    if live_shots <= launched {
+        state.match_state.input.clear_targeting_mode();
+    } else if launched == 0 {
+        // FreehandBrush release while shots still remain: disarm on mouse release.
+        state.match_state.input.clear_targeting_mode();
+    }
+    let rules_source = crate::app::shell_rules::RulesSource::of(
+        state.frontend.chrome.shell_route(),
+        state.frontend.chrome.screen(),
+    );
+    let frontend_view = state
+        .frontend
+        .presentation_view(state.match_state.session_mode());
+    crate::app::presentation::sidebar_render::refresh_sidebar_projection(
+        &state.platform,
+        &state.renderer,
+        &state.diag,
+        frontend_view,
+        &mut state.match_state.presentation_mut(),
+        rules_source,
+        &state.shell_rules,
+        &state.process_assets,
+        &state.strings,
+        &mut state.audio,
+        &state.settings,
+    );
 }
 
 #[cfg(all(test, tests_app_input_d_z))]

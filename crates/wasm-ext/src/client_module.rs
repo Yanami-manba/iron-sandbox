@@ -126,7 +126,7 @@ impl<R: Runtime> ClientModuleOn<R> {
         for (slot, export) in exports.iter_mut().zip(ClientExport::ALL) {
             *slot = export_fits(&rewritten.exports, export.name(), export.params())?;
         }
-        let mut ctx = Ctx::new(Arc::new(sections));
+        let mut ctx = Ctx::new(Arc::new(sections), limits.memory_bytes);
         ctx.rng = seed(bytes);
         let rt =
             R::instantiate(&rewritten.bytes, ctx, World::Client).map_err(LoadError::Invalid)?;

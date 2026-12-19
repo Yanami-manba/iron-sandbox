@@ -236,7 +236,10 @@ pub fn decompress_chunks(data: &[u8], maximum_output: usize) -> Result<Vec<u8>, 
         let dst_len: usize = u16::from_le_bytes([data[offset + 2], data[offset + 3]]) as usize;
         offset += 4;
 
-        if offset + src_len > data.len() {
+        if src_len == 0 && dst_len == 0 {
+            break;
+        }
+        if src_len == 0 || offset + src_len > data.len() {
             return Err(LcwError::InputTruncated);
         }
 
@@ -256,6 +259,9 @@ pub fn decompress_chunks(data: &[u8], maximum_output: usize) -> Result<Vec<u8>, 
             })?;
         result.resize(end, 0);
         let written = lcw_decompress(&data[offset..offset + src_len], &mut result[start..end])?;
+        if dst_len > 0 && written == 0 {
+            return Err(LcwError::InputTruncated);
+        }
         result.truncate(start + written);
         offset += src_len;
     }

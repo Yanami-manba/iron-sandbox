@@ -1,3 +1,4 @@
+// Modified for IronSandbox (2026-12-17) — GPLv3-only
 //! Paid Walk75BFA9..75C0CB step, between admission/completion and placement.
 //!
 //! RESIDUAL: the EMP term of the gate in front of it is not ported. With the
@@ -67,6 +68,7 @@ pub(super) fn advance_pure(
     native_frame: u32,
     terrain: Option<&ResolvedTerrainGrid>,
     grid: Option<&PathGrid>,
+    refit_speed_pct: u32,
 ) -> PureWalkStep {
     let head = entity
         .locomotor
@@ -84,6 +86,7 @@ pub(super) fn advance_pure(
         crate::sim::infantry::apply_prone_speed(SimFixed::from_num(speed), crawls, prone_multiplier)
             .to_num::<i32>()
     });
+    let speed = super::foot_speed::apply_trainer_refit_speed_pct(speed, refit_speed_pct);
     let current = super::ground_pose::position_world_xy(&entity.position);
     let desired = crate::util::direction_tables::facing16_from_delta(
         head.x.wrapping_sub(current[0]),
@@ -127,6 +130,7 @@ pub(super) fn advance(
     native_frame: u32,
     terrain: Option<&ResolvedTerrainGrid>,
     grid: Option<&PathGrid>,
+    refit_speed_pct: u32,
 ) {
     let step = advance_pure(
         entity,
@@ -137,6 +141,7 @@ pub(super) fn advance(
         native_frame,
         terrain,
         grid,
+        refit_speed_pct,
     );
     entity.foot_speed.set_speed_fraction(SIM_ONE); // owner +578 / Foot4D3710
     entity.navigation.path_runtime_mut().clear_blockage(); //75BFD1; retain grace timer.

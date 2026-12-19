@@ -324,8 +324,8 @@ class TestPrFastPlan(unittest.TestCase):
             self.assertTrue(plan.run_rust, path)
             self.assertTrue(plan.run_python_tools, path)
 
-    def test_skill_mirror_source_edit_runs_python_tools_without_rust(self):
-        plan = pr_fast_plan.plan_for_files(self.root, ['.agents/skills/review-pr/SKILL.md'])
+    def test_tools_edit_runs_python_tools_without_rust(self):
+        plan = pr_fast_plan.plan_for_files(self.root, ['tools/README.md'])
         self.assertFalse(plan.run_rust)
         self.assertTrue(plan.run_python_tools)
 

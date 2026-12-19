@@ -129,6 +129,8 @@ pub use self::production_types::*;
 // Re-exports for external consumers (files outside production/ that previously
 // imported private submodules directly).
 pub use self::can_build::ares_build_limit_remaining;
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) use self::can_build::{ai_order_within_build_limit, check_build_limit};
 pub use self::can_build::can_build;
 pub use self::can_build::find_factory;
 pub(crate) use self::can_build::object_find_factory;

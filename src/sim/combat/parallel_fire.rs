@@ -1,3 +1,4 @@
+// Modified for IronSandbox (2026-12-17) — GPLv3-only
 // Copyright (c) 2026 Halvor Nikolai Rusten and VERA20K contributors.
 // SPDX-License-Identifier: GPL-3.0-only
 // Additional GPLv3 Section 7 terms apply where applicable; see LEGAL.md.
@@ -1091,12 +1092,13 @@ fn compute_pure_unit(
                 target: Some(target),
                 weapon_index,
             };
-            let code = subject.fire_error_with_resolved_hints(
+            let code = subject.fire_error_with_resolved_hints_for_trainer(
                 Some(slot),
                 resolved_entity,
                 selected
                     .as_ref()
                     .map(|s| (s.index, s.weapon, Some(s.warhead))),
+                Some(view.debug_tools),
                 true,
             );
             if let Some(web) = selected

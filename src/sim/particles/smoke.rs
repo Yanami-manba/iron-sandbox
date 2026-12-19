@@ -200,7 +200,15 @@ pub(super) fn tick_system(sim: &mut Simulation, rules: &RuleSet, id: u64) {
     //62F080..62F098: the tube test skips emission BEFORE its
     //offset/constructor RNG draws. Existing particles, spawn
     //accumulator and system lifetime still advance.
-    if !owner_in_tube(&sim.substrate.entities, owner) {
+    let decorative_throttled = super::spawn::should_throttle_decorative_particle_emission(
+        &sim.substrate,
+        rules,
+        sim.substrate
+            .particle_systems
+            .get(id)
+            .map_or(crate::rules::particle_system_type::ParticleSystemTypeId(0), |s| s.type_id),
+    );
+    if !decorative_throttled && !owner_in_tube(&sim.substrate.entities, owner) {
         // gamemd traps on `SpawnRadius=-1`; the helper's zero modulus
         // makes VERA spawn at the system's own X and Y, with no draw.
         let radius = pst.spawn_radius.wrapping_add(1);

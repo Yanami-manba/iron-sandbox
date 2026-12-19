@@ -1,3 +1,4 @@
+// Modified for IronSandbox (2026-12-17) — GPLv3-only
 //! The macOS title bar: near black, with VERA's emblem and "20K" wordmark
 //! after the window buttons.
 //!
@@ -31,7 +32,7 @@ const LOGO_1X_PNG: &[u8] = include_bytes!("title_bar_logo.png");
 /// Retina (`@2x`) counterpart of [`LOGO_1X_PNG`]; same branding rules apply.
 const LOGO_2X_PNG: &[u8] = include_bytes!("title_bar_logo@2x.png");
 /// The part of the window title the logo stands for.
-const LOGO_TITLE: &str = "VERA20K";
+const LOGO_TITLE: &str = "IronSandbox";
 /// The gap between the window buttons and the logo, and between the logo
 /// and any title text after it, in points.
 const BUTTONS_GAP: f64 = 14.0;

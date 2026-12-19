@@ -11,7 +11,7 @@ use super::{AnimId, AnimObject, AnimRemap};
 use crate::sim::intern::InternedId;
 use crate::sim::touch_log::{TouchLogs, Touched};
 use crate::util::dense_id_map::DenseIdMap;
-use crate::util::lookup_hash::LookupMap;
+use crate::util::lookup_hash::{LookupMap, LookupSet};
 
 /// Animation objects by id. Every `&mut AnimObject` goes through the store,
 /// which notes it in a touch log for each [`AnimTouchReader`].
@@ -51,11 +51,25 @@ pub struct AnimStore {
     /// ([`Self::drain_local_deletes`]): the shared pending-delete queue is
     /// hashed, so they stay out of it.
     local_deletes: Vec<AnimId>,
+    /// O(1) membership index for `local_deletes` so high-load retirement never
+    /// degrades to O(M^2).
+    local_deletes_set: LookupSet<AnimId>,
+    /// Deterministic ticket counter for high-load decorative presentation anim
+    /// throttling (never saved or hashed).
+    presentation_throttle_counter: u32,
     /// What the anims' constructors and Starts left for the world, in the
     /// order they left it ([`AnimFollowUp`]). Empty between frames: never
     /// saved, compared or hashed.
     follow_ups: Vec<AnimFollowUp>,
 }
+
+/// High-load decorative presentation anim soft/hard caps.
+/// Only purely visual `AnimConstructorInput::Presentation` anims (proven by
+/// `ArtRegistry::anim_presentation_only` to have zero gameplay hooks) consult
+/// these bounds.
+const PRESENTATION_ANIM_SOFT_CAP: usize = 128;
+const PRESENTATION_ANIM_MID_CAP: usize = 192;
+const PRESENTATION_ANIM_HARD_CAP: usize = 256;
 
 /// How a world makes the effect anims (muzzle flashes, impacts, trailers)
 /// that change nothing but their own picture: in native order, as a new world
@@ -317,7 +331,35 @@ impl AnimStore {
             presented_owners: BTreeSet::new(),
             next_local: LOCAL_ANIM_ID_BASE,
             local_deletes: Vec::new(),
+            local_deletes_set: LookupSet::default(),
+            presentation_throttle_counter: 0,
             follow_ups: Vec::new(),
+        }
+    }
+
+    /// Number of currently live local/presentation anims.
+    #[inline]
+    pub(crate) fn local_len(&self) -> usize {
+        self.local.len()
+    }
+
+    /// Deterministic high-load soft/hard throttle for purely decorative
+    /// presentation anims. Below [`PRESENTATION_ANIM_SOFT_CAP`] every anim is
+    /// admitted unmodified.
+    pub(crate) fn should_throttle_presentation_anim(&mut self) -> bool {
+        let live = self.local.len();
+        if live < PRESENTATION_ANIM_SOFT_CAP {
+            return false;
+        }
+        if live >= PRESENTATION_ANIM_HARD_CAP {
+            return true;
+        }
+        let ticket = self.presentation_throttle_counter;
+        self.presentation_throttle_counter = ticket.wrapping_add(1);
+        if live >= PRESENTATION_ANIM_MID_CAP {
+            (ticket & 3) != 0
+        } else {
+            (ticket & 1) != 0
         }
     }
 
@@ -398,20 +440,21 @@ impl AnimStore {
 
     /// Retire the local anim `id` for the end-of-frame drain.
     pub(crate) fn queue_local_delete(&mut self, id: AnimId) {
-        if !self.local_deletes.contains(&id) {
+        if self.local_deletes_set.insert(id) {
             self.local_deletes.push(id);
         }
     }
 
     /// Whether Destroy has retired the local anim `id`.
     pub(crate) fn local_delete_queued(&self, id: AnimId) -> bool {
-        self.local_deletes.contains(&id)
+        self.local_deletes_set.contains(&id)
     }
 
     /// Remove the retired local anims. Their Destroy already released the
     /// sound and left Display; the destructor's `0x00422A69` takes each out
     /// of the local list.
     pub(crate) fn drain_local_deletes(&mut self) -> Vec<AnimId> {
+        self.local_deletes_set.clear();
         let drained = std::mem::take(&mut self.local_deletes);
         for &id in &drained {
             self.remove(id);
@@ -492,6 +535,8 @@ impl Clone for AnimStore {
             presented_owners: self.presented_owners.clone(),
             next_local: self.next_local,
             local_deletes: self.local_deletes.clone(),
+            local_deletes_set: self.local_deletes_set.clone(),
+            presentation_throttle_counter: self.presentation_throttle_counter,
             follow_ups: self.follow_ups.clone(),
             ..Self::from_anims(self.anims.clone())
         }

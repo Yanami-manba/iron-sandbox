@@ -1,3 +1,4 @@
+// Modified for IronSandbox (2026-12-17) — GPLv3-only
 //! The standard snow extension. Its two installed files must match the build
 //! before any of their tile IDs, land types or movement data enter a match.
 use std::io;
@@ -37,20 +38,18 @@ fn terrain_directory() -> io::Result<PathBuf> {
     if let Some(packaged) = crate::util::platform_dir::packaged_resource_dir(program, DIRECTORY) {
         return Ok(packaged);
     }
-    // When Cargo runs the uninstalled game or tools, use the pack from the
-    // checkout that compiled them: from the checkout itself, or from `src/` or
-    // a crate folder under it, where Cargo runs the library tests. This
-    // crate's manifest sits in the checkout's `src/assets/`. Labeled games
-    // carry their own Terrain.
-    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let source = manifest.parent().unwrap_or(manifest);
-    let checkout = source.parent().unwrap_or(source);
-    if program
-        .ancestors()
-        .any(|dir| dir.join(".rustc_info.json").is_file())
-        || std::env::current_dir().is_ok_and(|dir| dir == checkout || dir.starts_with(source))
+    #[cfg(any(test, debug_assertions))]
     {
-        return Ok(checkout.join("data").join(DIRECTORY));
+        let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let source = manifest.parent().unwrap_or(manifest);
+        let checkout = source.parent().unwrap_or(source);
+        if program
+            .ancestors()
+            .any(|dir| dir.join(".rustc_info.json").is_file())
+            || std::env::current_dir().is_ok_and(|dir| dir == checkout || dir.starts_with(source))
+        {
+            return Ok(checkout.join("data").join(DIRECTORY));
+        }
     }
     Ok(program.join(DIRECTORY))
 }

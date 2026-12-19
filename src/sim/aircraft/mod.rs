@@ -1,3 +1,4 @@
+// Modified for IronSandbox (2026-12-17) — GPLv3-only
 //! `AircraftClass`'s missions. `MissionClass::AI @ 0x005B3060` runs an
 //! aircraft's current mission handler (jump table `0x005B34E8`) once its
 //! mission timer is due and restarts the timer with the frames the handler
@@ -271,23 +272,44 @@ pub(crate) fn dispatch_mission(
         }
         Some(MissionType::Attack) => {
             let state = handler_state(entity);
-            let Some((next, delay)) = attack_visit(sim, id, state, rules, &mut ctx.effects) else {
-                // The strike writes its own state and epilogue
-                // (`combat::aircraft_release`).
-                return Some(sim.commit_fire_visit(
-                    crate::sim::combat::world_fire::FireVisit::AircraftStrike(id),
-                    rules,
-                    registry,
-                    &mut ctx.effects,
-                ));
-            };
-            write_state(&mut sim.substrate, id, state, next);
-            delay
+            if let Some(delay) =
+                crate::sim::air_interception::try_execute_boosted_aa_strike(sim, id, rules, ctx)
+            {
+                delay
+            } else {
+                let Some((next, delay)) = attack_visit(sim, id, state, rules, &mut ctx.effects)
+                else {
+                    // The strike writes its own state and epilogue
+                    // (`combat::aircraft_release`).
+                    return Some(sim.commit_fire_visit(
+                        crate::sim::combat::world_fire::FireVisit::AircraftStrike(id),
+                        rules,
+                        registry,
+                        &mut ctx.effects,
+                    ));
+                };
+                write_state(&mut sim.substrate, id, state, next);
+                delay
+            }
         }
         Some(MissionType::Guard | MissionType::Sticky) => {
-            sim.aircraft_mission_guard(id, rules, ctx)
+            if let Some(delay) =
+                crate::sim::air_interception::try_intercept_or_patrol(sim, id, rules, ctx)
+            {
+                delay
+            } else {
+                sim.aircraft_mission_guard(id, rules, ctx)
+            }
         }
-        Some(MissionType::AreaGuard) => sim.aircraft_mission_area_guard(id, rules, ctx),
+        Some(MissionType::AreaGuard) => {
+            if let Some(delay) =
+                crate::sim::air_interception::try_intercept_or_patrol(sim, id, rules, ctx)
+            {
+                delay
+            } else {
+                sim.aircraft_mission_area_guard(id, rules, ctx)
+            }
+        }
         Some(MissionType::Sleep) => idle_entry::aircraft_mission_sleep(
             entity.navigation.nav_com(),
             entity.ammo().and_then(|ammo| ammo.dock()),
@@ -296,8 +318,24 @@ pub(crate) fn dispatch_mission(
             },
         ),
         Some(MissionType::Enter) => sim.aircraft_mission_enter(id, rules, &mut ctx.effects),
-        Some(MissionType::Hunt) => sim.aircraft_mission_hunt(id, rules, ctx),
-        Some(MissionType::Patrol) => sim.aircraft_mission_patrol(id, rules, ctx),
+        Some(MissionType::Hunt) => {
+            if let Some(delay) =
+                crate::sim::air_interception::try_intercept_or_patrol(sim, id, rules, ctx)
+            {
+                delay
+            } else {
+                sim.aircraft_mission_hunt(id, rules, ctx)
+            }
+        }
+        Some(MissionType::Patrol) => {
+            if let Some(delay) =
+                crate::sim::air_interception::try_intercept_or_patrol(sim, id, rules, ctx)
+            {
+                delay
+            } else {
+                sim.aircraft_mission_patrol(id, rules, ctx)
+            }
+        }
         Some(MissionType::Retreat) => {
             let delay = retreat_mission::retreat(
                 sim.playfield_bounds(),
@@ -470,6 +508,7 @@ fn attack_visit(
                 &mut sim.scenario_rng,
                 &sim.fog,
                 sim.map.resolved_terrain.as_ref(),
+                &sim.houses,
                 id,
                 rules,
             );

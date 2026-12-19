@@ -1,5 +1,5 @@
 name: Platform report
-description: Tell us how VERA20k runs on your device, good or bad.
+description: Tell us how IronSandbox runs on your device, good or bad.
 labels: ["area:platform"]
 body:
   - type: markdown

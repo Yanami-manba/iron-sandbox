@@ -1,3 +1,4 @@
+// Modified for IronSandbox (2026-12-17) — GPLv3-only
 //! In-game input dispatch primitives (`Layer::Input`): selection policies and
 //! ordered-selection mutations, unit-order hotkeys (`Stop`, `Guard`, `Scatter`,
 //! `Deploy`), control groups, selection navigation, pure click/band/silo
@@ -237,7 +238,7 @@ pub fn mask_view_for_silo(
     let Some(bid) = building_id else {
         return;
     };
-    if view.building_shots.len() < 2 {
+    if view.building_shots.len() < 2 || view.stored_charges > 0 {
         return;
     }
     let shot_ready = view
@@ -494,6 +495,7 @@ mod context_click_route_tests {
             constraints_blocked: false,
             ares_refusal: None,
             ready_shots: 1,
+            stored_charges: 0,
             building_shots: vec![
                 SuperWeaponBuildingShot {
                     building_id: 101,

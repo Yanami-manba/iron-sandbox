@@ -1,3 +1,4 @@
+// Modified for IronSandbox (2026-12-17) — GPLv3-only
 //! The nuclear missile's launch: `SuperClass::Launch @ 0x006CC390` case 0
 //! (`Type=MultiMissile`, `0x006CDA67`), including the one-time payload drop.
 //! The silo's flight (`BuildingClass::Mission_Missile @ 0x0044C980`) and
@@ -396,7 +397,7 @@ pub(super) fn launch(
     sw_type_id: InternedId,
     sw: &SuperWeaponType,
     cell: (u16, u16),
-    trainer_bypass_silo: bool,
+    sandbox_multi_silo: bool,
 ) -> bool {
     if !super::is_charged(super_weapons, owner, sw_type_id) {
         return false;
@@ -446,9 +447,10 @@ pub(super) fn launch(
             sw_type_id,
             sw,
             cell,
+            sandbox_multi_silo,
         )
     };
-    if strike.is_none() && !one_time && trainer_bypass_silo {
+    if strike.is_none() && !one_time && sandbox_multi_silo {
         // Offline trainer-granted Nuclear Missiles still fire when the player
         // owns no idle Nuke Silo by dropping the payload onto the target cell.
         direct_drop = true;
@@ -531,6 +533,7 @@ fn launch_from_silo(
     sw_type_id: InternedId,
     sw: &SuperWeaponType,
     cell: (u16, u16),
+    sandbox_multi_silo: bool,
 ) -> Option<DriveCoord> {
     let index = rules.super_weapon_index(&sw.id)?;
     let fires = |object: &ObjectType| {
@@ -544,32 +547,48 @@ fn launch_from_silo(
                 })
     };
     let ids = rules.type_array_ids(ObjectCategory::Building);
-    let (silo_type, silo_object) = (0..ids.len())
-        .find_map(|slot| {
-            rules
-                .building_type_at(slot as i32)
-                .filter(|object| fires(object))
-                .map(|object| (slot, object))
-        })
-        .and_then(|(slot, object)| Some((interner.get(&ids[slot])?, object)))?;
+    let mut silo_types: Vec<InternedId> = Vec::new();
+    let mut any_per_building = false;
+    for slot in 0..ids.len() {
+        if let Some(object) = rules
+            .building_type_at(slot as i32)
+            .filter(|object| fires(object))
+            && let Some(type_id) = interner.get(&ids[slot])
+        {
+            any_per_building |= object.super_weapon_per_building;
+            silo_types.push(type_id);
+        }
+    }
+    if silo_types.is_empty() {
+        return None;
+    }
     // VERA's Superweapon Limit: each `SuperWeaponPerBuilding=` silo fires its
     // own shot, so a launch takes the silo whose charge the ready shot is and
     // gives it its own target; gamemd's first silo and NukeTarget otherwise.
-    let per_building = silo_object.super_weapon_per_building;
-    let silo = if per_building {
-        find_charged_silo(
+    let per_building = any_per_building
+        || super_weapons
+            .get(&owner)
+            .and_then(|supers| supers.get(&sw_type_id))
+            .is_some_and(|instance| instance.charge_owner().is_some());
+    let silo = if per_building || sandbox_multi_silo {
+        let primary = find_charged_silo_in_types(
             &substrate.entities,
             &*houses,
             super_weapons,
             binary_frame,
             owner,
             sw_type_id,
-            silo_type,
+            &silo_types,
         )
-        .or_else(|| find_idle_silo(&substrate.entities, &*houses, owner, silo_type))
-        .or_else(|| find_building_of_type(&substrate.entities, &*houses, owner, silo_type))
+        .or_else(|| find_idle_silo_in_types(&substrate.entities, &*houses, owner, &silo_types));
+        if sandbox_multi_silo {
+            primary
+        } else {
+            primary
+                .or_else(|| find_building_of_types(&substrate.entities, &*houses, owner, &silo_types))
+        }
     } else {
-        find_building_of_type(&substrate.entities, &*houses, owner, silo_type)
+        find_building_of_types(&substrate.entities, &*houses, owner, &silo_types)
     }?;
     crate::sim::world::queue_and_commence(
         substrate,
@@ -588,7 +607,7 @@ fn launch_from_silo(
         entity
             .mission_leaf
             .set_building_firing_super_weapon(sw.kind.native_index());
-        if per_building {
+        if per_building || sandbox_multi_silo {
             entity.mission_leaf.set_building_own_nuke_target(cell);
         }
     }
@@ -602,20 +621,19 @@ fn launch_from_silo(
     ))
 }
 
-/// `HouseClass::Find_Building_Of_Type @ 0x004FD060` with no edge (`-1`):
-/// when the house's owned-type counter (`+0x5500`, `0x0049FAE0`) holds the
-/// type, its first building (`+0x68` order) of that type outside Limbo.
-fn find_building_of_type(
+/// `HouseClass::Find_Building_Of_Type @ 0x004FD060` across all silo types that
+/// provide the same superweapon: when the house's owned-type counter holds any
+/// matching type, its first building (`+0x68` order) of those types outside Limbo.
+fn find_building_of_types(
     entities: &EntityStore,
     houses: &Houses,
     owner: InternedId,
-    type_id: InternedId,
+    type_ids: &[InternedId],
 ) -> Option<u64> {
     let house = houses.get(&owner)?;
-    if house
-        .tracking()
-        .owned_count(EntityCategory::Structure, type_id)
-        <= 0
+    if !type_ids
+        .iter()
+        .any(|&type_id| house.tracking().owned_count(EntityCategory::Structure, type_id) > 0)
     {
         return None;
     }
@@ -626,31 +644,28 @@ fn find_building_of_type(
         .copied()
         .find(|&id| {
             entities.get(id).is_some_and(|building| {
-                !building.lifecycle.in_limbo() && building.type_ref() == type_id
+                !building.lifecycle.in_limbo() && type_ids.contains(&building.type_ref())
             })
         })
 }
 
-/// Superweapon Limit: the silo the House's ready shot belongs to. The Super
-/// keeps one native timer, which is one building's charge
-/// ([`SuperWeaponInstance::charge_owner`]) and the one whose `SuperAnim` opens;
-/// the missile has to leave that building, not the first silo in building
-/// order. Falls back to the most charged idle silo when the holder is gone or
-/// already firing.
-pub(super) fn find_charged_silo(
+/// Superweapon Limit: the silo the House's ready shot belongs to across all
+/// matching silo building types. Falls back to the most charged idle silo when
+/// the holder is gone or already firing.
+fn find_charged_silo_in_types(
     entities: &EntityStore,
     houses: &Houses,
     super_weapons: &SuperWeapons,
     binary_frame: u32,
     owner: InternedId,
     sw_type: InternedId,
-    type_id: InternedId,
+    type_ids: &[InternedId],
 ) -> Option<u64> {
     let instance = super_weapons.get(&owner)?.get(&sw_type)?;
     let idle = |id: u64| {
         entities.get(id).is_some_and(|building| {
             !building.lifecycle.in_limbo()
-                && building.type_ref() == type_id
+                && type_ids.contains(&building.type_ref())
                 && building.mission.current().known() != Some(MissionType::Missile)
         })
     };
@@ -677,13 +692,12 @@ pub(super) fn find_charged_silo(
         })
 }
 
-/// Superweapon Limit: the house's first silo of `type_id`, as
-/// [`find_building_of_type`] orders them, whose mission is not Missile.
-pub(super) fn find_idle_silo(
+/// Superweapon Limit: the house's first idle silo of any type in `type_ids`.
+fn find_idle_silo_in_types(
     entities: &EntityStore,
     houses: &Houses,
     owner: InternedId,
-    type_id: InternedId,
+    type_ids: &[InternedId],
 ) -> Option<u64> {
     let house = houses.get(&owner)?;
     house
@@ -694,10 +708,49 @@ pub(super) fn find_idle_silo(
         .find(|&id| {
             entities.get(id).is_some_and(|building| {
                 !building.lifecycle.in_limbo()
-                    && building.type_ref() == type_id
+                    && type_ids.contains(&building.type_ref())
                     && building.mission.current().known() != Some(MissionType::Missile)
             })
         })
+}
+
+/// Superweapon Limit: the silo the House's ready shot belongs to. The Super
+/// keeps one native timer, which is one building's charge
+/// ([`SuperWeaponInstance::charge_owner`]) and the one whose `SuperAnim` opens;
+/// the missile has to leave that building, not the first silo in building
+/// order. Falls back to the most charged idle silo when the holder is gone or
+/// already firing.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) fn find_charged_silo(
+    entities: &EntityStore,
+    houses: &Houses,
+    super_weapons: &SuperWeapons,
+    binary_frame: u32,
+    owner: InternedId,
+    sw_type: InternedId,
+    type_id: InternedId,
+) -> Option<u64> {
+    find_charged_silo_in_types(
+        entities,
+        houses,
+        super_weapons,
+        binary_frame,
+        owner,
+        sw_type,
+        &[type_id],
+    )
+}
+
+/// Superweapon Limit: the house's first silo of `type_id`, as
+/// [`find_building_of_types`] orders them, whose mission is not Missile.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) fn find_idle_silo(
+    entities: &EntityStore,
+    houses: &Houses,
+    owner: InternedId,
+    type_id: InternedId,
+) -> Option<u64> {
+    find_idle_silo_in_types(entities, houses, owner, &[type_id])
 }
 
 /// SW_NuclearMissile::GetWarhead (Ares 3.0 `10073320`) and GetDamage
@@ -782,6 +835,8 @@ pub(super) fn begin_ares_launch(
     sw_type_id: InternedId,
     sw: &SuperWeaponType,
     cell: (u16, u16),
+    sandbox_multi_silo: bool,
+    ignore_range: bool,
 ) -> Option<AresNukeLaunch> {
     if !super::is_charged(super_weapons, owner, sw_type_id) {
         return None;
@@ -796,9 +851,10 @@ pub(super) fn begin_ares_launch(
         .is_some_and(|instance| instance.is_active && instance.one_time);
     let mut fired = false;
     let mut needs_drain = false;
+    let mut fallback_attacker_id: Option<u64> = None;
     if !one_time_grant && nuke.silo_launch {
         let range = metadata.targeting().range();
-        let silo = super::targeting::launch_sites(
+        let eligible_silos: Vec<(u64, bool)> = super::targeting::launch_sites(
             &substrate.entities,
             interner,
             session,
@@ -811,20 +867,80 @@ pub(super) fn begin_ares_launch(
             sw,
         )
         .into_iter()
-        .find(|(id, site)| {
-            substrate
+        .filter_map(|(id, site)| {
+            let object = substrate
                 .entities
-                .get(*id)
-                .and_then(|building| interner.object_type(building.type_ref(), rules))
-                .is_some_and(|object| object.nuke_silo)
-                && site.admits((i32::from(cell.0), i32::from(cell.1)), range)
+                .get(id)
+                .and_then(|building| interner.object_type(building.type_ref(), rules))?;
+            let admits = if ignore_range {
+                site.eligible
+            } else {
+                site.admits((i32::from(cell.0), i32::from(cell.1)), range)
+            };
+            (object.nuke_silo && admits).then_some((id, object.super_weapon_per_building))
         })
-        .map(|(id, _)| id);
+        .collect();
+        if sandbox_multi_silo {
+            fallback_attacker_id = eligible_silos.first().map(|&(id, _)| id);
+        }
+        let is_idle = |id: u64| {
+            substrate.entities.get(id).is_some_and(|b| {
+                !b.lifecycle.in_limbo() && b.mission.current().known() != Some(MissionType::Missile)
+            })
+        };
+        let per_building = eligible_silos.iter().any(|&(_, pb)| pb)
+            || super_weapons
+                .get(&owner)
+                .and_then(|supers| supers.get(&sw_type_id))
+                .is_some_and(|instance| instance.charge_owner().is_some());
+        let silo = if per_building {
+            let frame = session.binary_frame() as i32;
+            let instance = super_weapons
+                .get(&owner)
+                .and_then(|weapons| weapons.get(&sw_type_id));
+            // Prefer the idle silo holding the ready shot (`charge_owner`),
+            // else the idle silo closest to ready. When `sandbox_multi_silo` is
+            // active (stockpile/salvo) and all silos are busy, leave `silo = None`
+            // so extra salvo missiles drop directly via `drop_payload`.
+            let primary = instance
+                .and_then(|inst| inst.charge_owner())
+                .filter(|&id| eligible_silos.iter().any(|&(eid, _)| eid == id) && is_idle(id))
+                .or_else(|| {
+                    eligible_silos
+                        .iter()
+                        .copied()
+                        .filter(|&(id, _)| is_idle(id))
+                        .min_by_key(|&(id, _)| {
+                            (
+                                instance
+                                    .and_then(|inst| inst.building_charge_remaining(id, frame))
+                                    .unwrap_or(i32::MAX),
+                                id,
+                            )
+                        })
+                        .map(|(id, _)| id)
+                });
+            if sandbox_multi_silo {
+                primary
+            } else {
+                primary.or_else(|| eligible_silos.first().map(|&(id, _)| id))
+            }
+        } else if sandbox_multi_silo {
+            eligible_silos
+                .iter()
+                .find(|&&(id, _)| is_idle(id))
+                .map(|&(id, _)| id)
+        } else {
+            eligible_silos.first().map(|&(id, _)| id)
+        };
         if let (Some(silo), Some(index)) = (silo, rules.super_weapon_index(&sw.id)) {
             if let Some(entity) = substrate.entities.get_mut(silo) {
                 entity
                     .mission_leaf
                     .set_building_firing_super_weapon(index as i32);
+                if per_building || sandbox_multi_silo {
+                    entity.mission_leaf.set_building_own_nuke_target(cell);
+                }
             }
             crate::sim::world::queue_and_commence(
                 substrate,
@@ -867,6 +983,7 @@ pub(super) fn begin_ares_launch(
             warhead,
             damage,
             cell,
+            fallback_attacker_id,
         );
         needs_drain = true;
     }
@@ -939,6 +1056,7 @@ fn drop_payload(
     warhead: Option<&crate::rules::warhead_type::WarheadType>,
     damage: i32,
     cell: (u16, u16),
+    attacker_id: Option<u64>,
 ) -> bool {
     use crate::sim::projectile::{ProjectileCoord, ProjectilePayload, ProjectileTarget};
     let Some(projectile) = weapon
@@ -1024,7 +1142,7 @@ fn drop_payload(
         &map.shared_cell_dummy,
         rules,
         native_id,
-        crate::sim::combat::RAD_NO_ATTACKER,
+        attacker_id.unwrap_or(crate::sim::combat::RAD_NO_ATTACKER),
         target,
         payload,
         weapon.speed,

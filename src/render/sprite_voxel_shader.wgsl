@@ -255,6 +255,35 @@ fn fs_main(in: VertexOutput) -> FragOutput {
     return voxel_pixel(in, byte, max(z, 0));
 }
 
+// An opaque voxel body inside a depth-tested edit interval (terrain_depth.wgsl):
+// identical store to `fs_main`, also restarting the pixel's shadow count.
+struct CountedFragOutput {
+    @location(0) color: vec4f,
+    @location(1) shadows: vec4f,
+    @builtin(frag_depth) depth: f32,
+};
+
+@fragment
+fn fs_counted(in: VertexOutput) -> CountedFragOutput {
+    if ((in.fx_flags & 128u) != 0u && in.world_pos.y >= in.sinking_row) {
+        discard;
+    }
+    let byte = voxel_byte(in);
+    if (byte == 0u) {
+        discard;
+    }
+    let z = native_candidate(in);
+    if (z > 65535) {
+        discard;
+    }
+    let pixel = voxel_pixel(in, byte, max(z, 0));
+    var out: CountedFragOutput;
+    out.color = pixel.color;
+    out.shadows = vec4f(0.0);
+    out.depth = pixel.depth;
+    return out;
+}
+
 // The colour/A-only pipeline (compare Always): no Z decision to make.
 @fragment
 fn fs_unread(in: VertexOutput) -> FragOutput {

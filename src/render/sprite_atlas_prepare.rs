@@ -151,8 +151,36 @@ pub fn prepare_sprite_atlas(
     // Frozen DrawAll4D1890 uses a saved body frame and the physical image's
     // second half as its shadow, even when the live Building no longer exists.
     // Reuse the decoded-source owner for both registration and rendering.
-    needed.extend(additional_keys.iter().cloned());
+    let resolved = |key: &ShpSpriteKey| {
+        previous_atlas.is_some_and(|atlas| {
+            atlas.entries.contains_key(key) || atlas.unrenderable.contains(key)
+        })
+    };
     for key in additional_keys {
+        if resolved(key) {
+            let is_building_object = key.palette_context.image_kind() == ShpImageKind::Object
+                && rules
+                    .and_then(|rules| rules.object(&key.type_id))
+                    .is_some_and(|object| {
+                        object.category == crate::rules::object_type::ObjectCategory::Building
+                    });
+            if !is_building_object {
+                if key.palette_context == ShpPaletteContext::GlobalAnim {
+                    needed.insert(key.clone());
+                }
+                continue;
+            }
+            if let Some(&count) = object_shp_frame_counts.get(&key.type_id.to_ascii_uppercase()) {
+                if let Some(shadow) = fogged_shadow_key(key, count)
+                    && !resolved(&shadow)
+                {
+                    needed.insert(shadow);
+                }
+                continue;
+            }
+        } else {
+            needed.insert(key.clone());
+        }
         // VERA-only, experimental (docs/en/picture-model-art.md): a picture key
         // counts its picture's frames; its SHP is never opened.
         if let Some(routes) = picture_routes.as_mut()
@@ -216,16 +244,27 @@ pub fn prepare_sprite_atlas(
     let mut projectile_files = previous_atlas
         .map(|atlas| atlas.projectile_files.clone())
         .unwrap_or_default();
-    register_projectile_frames(
-        &mut needed,
-        &mut projectile_files,
-        asset_manager,
-        rules,
-        house_colors,
-        theater_ext,
-        theater_name,
-        picture_routes.as_mut(),
-    );
+    let mut projectile_colors = previous_atlas
+        .map(|atlas| atlas.projectile_colors.clone())
+        .unwrap_or_default();
+    let all_projectile_colors_covered = previous_atlas.is_some_and(|atlas| {
+        house_colors
+            .values()
+            .all(|color| atlas.projectile_colors.contains(color))
+    });
+    if !all_projectile_colors_covered {
+        register_projectile_frames(
+            &mut needed,
+            &mut projectile_files,
+            asset_manager,
+            rules,
+            house_colors,
+            theater_ext,
+            theater_name,
+            picture_routes.as_mut(),
+        );
+        projectile_colors.extend(house_colors.values().copied());
+    }
 
     // Step 1b: Collect every declared building animation frame required by art
     // metadata. Runtime owns timing; atlas construction only ensures that a
@@ -890,11 +929,6 @@ pub fn prepare_sprite_atlas(
     // Step 2: the keys to render — every one at map load, afterwards only those
     // the atlas neither holds nor has found unrenderable. Sorting groups each
     // type's keys so its SHP is decoded whole once.
-    let resolved = |key: &ShpSpriteKey| {
-        previous_atlas.is_some_and(|atlas| {
-            atlas.entries.contains_key(key) || atlas.unrenderable.contains(key)
-        })
-    };
     let mut new_keys: Vec<ShpSpriteKey> = needed
         .iter()
         .filter(|key| !resolved(key))
@@ -1379,6 +1413,7 @@ pub fn prepare_sprite_atlas(
             building_type_bounds,
             shp_files,
             projectile_files,
+            projectile_colors,
             new_objects,
             new_remaps,
             load_harvest_overlay,

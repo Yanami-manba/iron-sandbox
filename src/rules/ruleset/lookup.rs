@@ -258,9 +258,19 @@ impl RuleSet {
         {
             return Some(block.tilt_frames.wrapping_add(block.pause_frames).max(0) as u32);
         }
-        self.missile_spawn
-            .family_of(type_name)
-            .map(|family| self.missile_spawn.kamikaze_wait_frames(family))
+        if let Some(family) = self.missile_spawn.family_of(type_name) {
+            return Some(self.missile_spawn.kamikaze_wait_frames(family));
+        }
+        if self
+            .object_in_category(ObjectCategory::Aircraft, type_name)
+            .is_some_and(|obj| obj.missile_spawn)
+        {
+            return Some(
+                self.missile_spawn
+                    .kamikaze_wait_frames(crate::rules::missile_spawn::MissileFamily::DMisl),
+            );
+        }
+        None
     }
 
     fn ares_missile(
@@ -693,6 +703,65 @@ impl RuleSet {
             warhead.project_resolved_debris(debris);
         }
         self.radiation_site_warhead = self.warhead_handle(&self.radiation.site_warhead);
+        let mut spawner_child_types = std::collections::BTreeSet::new();
+        for cat in [
+            ObjectCategory::Building,
+            ObjectCategory::Vehicle,
+            ObjectCategory::Aircraft,
+            ObjectCategory::Infantry,
+        ] {
+            let count = self.type_array_ids(cat).len();
+            for i in 0..count {
+                if let Some(parent) = self.type_array_at(cat, i as i32)
+                    && let Some(ref child_id) = parent.spawns
+                {
+                    spawner_child_types.insert(child_id.to_ascii_uppercase());
+                }
+            }
+        }
+        self.spawner_child_types = spawner_child_types;
+        self.spawner_child_types_resolved = true;
+    }
+
+    /// Whether `type_id` is referenced as a `Spawns=` child by any object in
+    /// the four registries (Building/Vehicle/Aircraft/Infantry). Uses the
+    /// precomputed set from [`Self::resolve_handles`] in O(log S) with zero
+    /// heap allocation for ASCII names `<= 64` bytes.
+    pub fn is_spawner_child_type(&self, type_id: &str) -> bool {
+        if self.spawner_child_types_resolved {
+            if self.spawner_child_types.is_empty() {
+                return false;
+            }
+            if type_id.len() <= 64 && type_id.is_ascii() {
+                let mut buf = [0u8; 64];
+                for (dst, &src) in buf.iter_mut().zip(type_id.as_bytes()) {
+                    *dst = src.to_ascii_uppercase();
+                }
+                if let Ok(upper) = std::str::from_utf8(&buf[..type_id.len()]) {
+                    return self.spawner_child_types.contains(upper);
+                }
+            }
+            return self
+                .spawner_child_types
+                .contains(&type_id.to_ascii_uppercase());
+        }
+        for cat in [
+            ObjectCategory::Building,
+            ObjectCategory::Vehicle,
+            ObjectCategory::Aircraft,
+            ObjectCategory::Infantry,
+        ] {
+            let count = self.type_array_ids(cat).len();
+            for i in 0..count {
+                if let Some(parent) = self.type_array_at(cat, i as i32)
+                    && let Some(ref child_id) = parent.spawns
+                    && child_id.eq_ignore_ascii_case(type_id)
+                {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     /// The warhead `[Radiation] RadSiteWarhead=` names, as

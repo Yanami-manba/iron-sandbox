@@ -1,3 +1,4 @@
+// Modified for IronSandbox (2026-12-17) — GPLv3-only
 //! A computer house's superweapon use: `HouseClass::AI_TryFireSW @
 //! 0x005098F0`, which AI_Building_Strategy runs (`sim::house_strategy`), and
 //! the target pickers of its arms.
@@ -234,6 +235,9 @@ pub(crate) fn try_fire(
     let Some(house) = sim.houses.get(&owner) else {
         return;
     };
+    if super::sw_cooldown_rate_for(sim, owner) == super::SwCooldownRate::Disabled {
+        return;
+    }
     let human = house.is_controlled_by_human(sim.session.rule_policy());
     if !ares && human {
         return;
@@ -352,7 +356,7 @@ pub(crate) fn try_fire(
             // that many.
             AiFireArm::LightningStorm
                 if sim.lightning_storm.count_raging()
-                    < rules.general.lightning_storm_max_concurrent =>
+                    < super::effective_concurrent_storm_cap(sim, rules) =>
             {
                 rally_target(
                     sim.playfield_bounds(),
@@ -419,6 +423,7 @@ pub(crate) fn try_fire(
                 sim.session.binary_frame(),
                 rules,
                 owner,
+                super::effective_concurrent_dominator_cap(sim, rules),
             ),
             AiFireArm::GeneticMutator => genetic_mutator_target(
                 sim.playfield_bounds(),
@@ -441,6 +446,7 @@ pub(crate) fn try_fire(
                 &sim.interner,
                 &sim.production,
                 &mut sim.scenario_rng,
+                &sim.house_alliances,
                 &sim.houses,
                 sim.map.resolved_terrain.as_ref(),
                 rules,
@@ -476,6 +482,7 @@ fn extension_constraints(
     policy: crate::rules::superweapon_targeting::AresSuperWeaponTargetingState,
     manual: bool,
     lightning_capacity: i32,
+    dominator_capacity: i32,
 ) -> bool {
     let Some(house) = houses.get(&owner) else {
         return false;
@@ -492,7 +499,7 @@ fn extension_constraints(
             // The native IsActive byte (`0x0053A100`); under VERA's
             // `LightningStormMaxConcurrent=`, that many storms rage.
             lightning_storm_active: lightning_storm.count_raging() >= lightning_capacity,
-            dominator_active: super::psychic_dominator::active(psychic_dominator),
+            dominator_active: psychic_dominator.count_active() >= dominator_capacity,
             last_building_attack_frame: house.strategy_emergency().last_building_attack_frame(),
             frame: binary_frame as i32,
             power_output: power.map_or(0, |power| power.total_output()),
@@ -574,7 +581,8 @@ pub(super) fn fire_extension_automatic(
         owner,
         policy,
         manual,
-        rules.general.lightning_storm_max_concurrent,
+        super::effective_concurrent_storm_cap(sim, rules),
+        super::effective_concurrent_dominator_cap(sim, rules),
     ) {
         return false;
     }
@@ -673,8 +681,24 @@ fn extension_target(
         sw,
     );
     let house = houses.get(&owner)?;
+    let offensive_blast_radius = offensive_sw_friendly_fire_radius(rules, sw, policy);
     if policy.preference() == P::Offensive && house.preferred_super_weapon_target() != (0, 0) {
-        return Some(house.preferred_super_weapon_target());
+        let preferred = house.preferred_super_weapon_target();
+        if offensive_blast_radius == 0
+            || offensive_cell_is_safe_from_friendly_fire(
+                &substrate.entities,
+                interner,
+                houses,
+                alliances,
+                terrain,
+                rules,
+                owner,
+                preferred,
+                offensive_blast_radius,
+            )
+        {
+            return Some(preferred);
+        }
     }
     // Defensive preference reads +54F8, which gamemd never sets (0x0050DA40).
     let kind = house.preferred_super_weapon_target_kind();
@@ -685,6 +709,7 @@ fn extension_target(
             &substrate.occupancy,
             &substrate.entities,
             interner,
+            houses,
             terrain_objects,
             fog,
             alliances,
@@ -696,11 +721,13 @@ fn extension_target(
             policy,
             &data,
             false,
+            offensive_blast_radius,
         ),
         M::GeneticMutator => ares_spread_target(
             &substrate.occupancy,
             &substrate.entities,
             interner,
+            houses,
             terrain_objects,
             fog,
             alliances,
@@ -712,6 +739,7 @@ fn extension_target(
             policy,
             &data,
             true,
+            offensive_blast_radius,
         ),
         M::Offensive => offensive_target(
             playfield_bounds,
@@ -729,6 +757,7 @@ fn extension_target(
             sw,
             policy,
             &data,
+            offensive_blast_radius,
         ),
         M::Nuke | M::LightningStorm => {
             //100386CE: type1 uses the shared rating selector. Team quarry
@@ -750,6 +779,7 @@ fn extension_target(
                     sw,
                     policy,
                     &data,
+                    offensive_blast_radius.max(7),
                 )
             } else {
                 let cell = find_team_target(
@@ -778,7 +808,41 @@ fn extension_target(
                     kind,
                     registry,
                 );
-                (cell != NO_CELL).then_some((cell.0 as u16, cell.1 as u16))
+                let radius = offensive_blast_radius.max(7);
+                if cell != NO_CELL {
+                    let cand = (cell.0 as u16, cell.1 as u16);
+                    if offensive_cell_is_safe_from_friendly_fire(
+                        &substrate.entities,
+                        interner,
+                        houses,
+                        alliances,
+                        terrain,
+                        rules,
+                        owner,
+                        cand,
+                        radius,
+                    ) {
+                        return Some(cand);
+                    }
+                }
+                offensive_target(
+                    playfield_bounds,
+                    &substrate.occupancy,
+                    &substrate.entities,
+                    interner,
+                    production,
+                    &mut *rng,
+                    fog,
+                    alliances,
+                    houses,
+                    terrain,
+                    rules,
+                    owner,
+                    sw,
+                    policy,
+                    &data,
+                    radius,
+                )
             }
         }
         M::ParaDrop => {
@@ -1029,7 +1093,19 @@ fn rally_target(
     let preferred = house.preferred_super_weapon_target();
     let kind = house.preferred_super_weapon_target_kind();
     //509968..5099E6 /509E00: the enemy gate precedes this preference.
-    if preferred != (0, 0) {
+    if preferred != (0, 0)
+        && offensive_cell_is_safe_from_friendly_fire(
+            &substrate.entities,
+            interner,
+            houses,
+            alliances,
+            terrain,
+            rules,
+            owner,
+            preferred,
+            7,
+        )
+    {
         return Some(preferred);
     }
     let (x, y) = if kind == 1 {
@@ -1041,6 +1117,7 @@ fn rally_target(
             interner,
             production,
             &mut *rng,
+            alliances,
             houses,
             terrain,
             rules,
@@ -1049,7 +1126,7 @@ fn rally_target(
             RallyLadder::BestRally,
         )
     } else {
-        find_team_target(
+        let team_cell = find_team_target(
             playfield_bounds,
             playfield_size_height,
             object_placement_scope_depth,
@@ -1074,7 +1151,37 @@ fn rally_target(
             owner,
             kind,
             registry,
-        )
+        );
+        if team_cell != NO_CELL
+            && offensive_cell_is_safe_from_friendly_fire(
+                &substrate.entities,
+                interner,
+                houses,
+                alliances,
+                terrain,
+                rules,
+                owner,
+                (team_cell.0 as u16, team_cell.1 as u16),
+                7,
+            )
+        {
+            team_cell
+        } else {
+            find_best_rally_target(
+                playfield_bounds,
+                &substrate.entities,
+                interner,
+                production,
+                &mut *rng,
+                alliances,
+                houses,
+                terrain,
+                rules,
+                owner,
+                enemy,
+                RallyLadder::BestRally,
+            )
+        }
     };
     // A cell left of or above the map wraps like the native CellStruct.
     ((x, y) != NO_CELL).then_some((x as u16, y as u16))
@@ -1187,6 +1294,7 @@ fn find_best_rally_target(
     interner: &StringInterner,
     production: &ProductionState,
     rng: &mut SimRng,
+    alliances: &HouseAlliances,
     houses: &crate::sim::houses::Houses,
     terrain: Option<&ResolvedTerrainGrid>,
     rules: &RuleSet,
@@ -1197,10 +1305,11 @@ fn find_best_rally_target(
     let Some(house) = houses.get(&owner) else {
         return NO_CELL;
     };
+    let mut safety_grid: Option<OffensiveSafetyGrid> = None;
     let entries: Vec<RallyEntry> = entities
         .values()
         .map(|entity| {
-            rally_entry(
+            let mut entry = rally_entry(
                 playfield_bounds,
                 entities,
                 interner,
@@ -1211,7 +1320,19 @@ fn find_best_rally_target(
                 Some(enemy),
                 entity,
                 ladder,
-            )
+            );
+            if entry.candidate
+                && !safety_grid
+                    .get_or_insert_with(|| {
+                        OffensiveSafetyGrid::build(
+                            entities, interner, houses, alliances, terrain, rules, owner,
+                        )
+                    })
+                    .is_safe((entry.cell.0 as u16, entry.cell.1 as u16), 7)
+            {
+                entry.candidate = false;
+            }
+            entry
         })
         .collect();
     let ares = ladder == RallyLadder::BestRally && rules.ares_form();
@@ -1239,6 +1360,7 @@ fn ion_cannon_target(
     interner: &StringInterner,
     production: &ProductionState,
     rng: &mut SimRng,
+    alliances: &HouseAlliances,
     houses: &crate::sim::houses::Houses,
     terrain: Option<&ResolvedTerrainGrid>,
     rules: &RuleSet,
@@ -1251,6 +1373,7 @@ fn ion_cannon_target(
         interner,
         production,
         rng,
+        alliances,
         houses,
         terrain,
         rules,
@@ -1259,6 +1382,195 @@ fn ion_cannon_target(
         RallyLadder::IonCannon,
     );
     ((x, y) != NO_CELL).then_some((x as u16, y as u16))
+}
+
+/// Blast radius (in Chebyshev cells) used to veto friendly/allied base & unit
+/// collateral damage for offensive AI superweapons (`0` when the superweapon
+/// is a friendly/self support power rather than an offensive strike).
+fn offensive_sw_friendly_fire_radius(
+    rules: &RuleSet,
+    sw: &crate::rules::superweapon_type::SuperWeaponType,
+    policy: crate::rules::superweapon_targeting::AresSuperWeaponTargetingState,
+) -> i32 {
+    use crate::rules::superweapon_targeting::{AiTargetingMode as M, HouseMask as H};
+    let auto_house = policy.automatic().house;
+    if auto_house != H::NONE && !auto_house.intersects(H::ENEMIES) {
+        return 0;
+    }
+    if let Some(gw) = sw.generic_warhead.as_ref()
+        && let Some(wh) = gw.warhead.as_deref().and_then(|id| rules.warhead(id))
+    {
+        if let Some(ext) = wh.ares_rules()
+            && !ext.can_affect_house(true, false, false, wh.affects_allies)
+            && gw.damage <= 0
+        {
+            return 0;
+        }
+        let spread = if wh.cell_spread_f64.is_finite() {
+            (wh.cell_spread_f64.ceil() as i32).clamp(3, 256)
+        } else {
+            256
+        };
+        return spread;
+    }
+    match sw.kind {
+        SuperWeaponKind::MultiMissile
+        | SuperWeaponKind::LightningStorm
+        | SuperWeaponKind::PsychicDominator
+        | SuperWeaponKind::IonCannon => 7,
+        SuperWeaponKind::GeneticConverter => 3,
+        _ => match policy.mode() {
+            M::Nuke | M::LightningStorm | M::PsychicDominator => 7,
+            M::GeneticMutator | M::Offensive => 3,
+            _ => 0,
+        },
+    }
+}
+
+/// Strict friendly/allied collateral-damage veto for offensive AI superweapon
+/// target pickers:
+/// - NEVER drop an offensive superweapon on a cell that has ANY live
+///   non-insignificant friendly or allied `Structure` within `blast_radius`;
+/// - NEVER drop an offensive superweapon where friendly/allied unit value
+///   within `blast_radius` exceeds hostile unit + structure value.
+fn offensive_cell_is_safe_from_friendly_fire(
+    entities: &EntityStore,
+    interner: &StringInterner,
+    houses: &crate::sim::houses::Houses,
+    alliances: &HouseAlliances,
+    terrain: Option<&ResolvedTerrainGrid>,
+    rules: &RuleSet,
+    owner: InternedId,
+    cell: (u16, u16),
+    blast_radius: i32,
+) -> bool {
+    if blast_radius <= 0 {
+        return true;
+    }
+    let cx = i32::from(cell.0 as i16);
+    let cy = i32::from(cell.1 as i16);
+    let mut friendly_unit_value = 0i64;
+    let mut hostile_value = 0i64;
+
+    for entity in entities.values() {
+        if !entity.is_object_alive() || entity.lifecycle.in_limbo() || entity.death.is_dying() {
+            continue;
+        }
+        let coord = crate::sim::movement::ground_pose::object_get_coords(entity, terrain);
+        let ex = i32::from(lepton_to_cell_packed(coord.x));
+        let ey = i32::from(lepton_to_cell_packed(coord.y));
+        let dist = (ex - cx).abs().max((ey - cy).abs());
+        if dist > blast_radius {
+            continue;
+        }
+        let obj = interner.object_type(entity.type_ref(), rules);
+        if obj.is_some_and(|o| {
+            o.insignificant || o.bridge_repair_hut || o.immune || !o.legal_target
+        }) {
+            continue;
+        }
+        let ent_owner = entity.owner();
+        let is_friendly = ent_owner == owner || alliances.is_allied(interner, owner, ent_owner);
+        let val = i64::from(obj.map_or(100, |o| o.cost.max(o.strength).max(100)));
+        if is_friendly {
+            if entity.category() == EntityCategory::Structure {
+                return false;
+            }
+            friendly_unit_value += val;
+        } else if !crate::sim::cheats::house_is_effective_passive(
+            houses, interner, rules, ent_owner,
+        ) {
+            hostile_value += val;
+        }
+    }
+    friendly_unit_value <= hostile_value
+}
+
+/// Pre-indexed 8x8 spatial buckets for `offensive_target`'s repeated friendly-fire
+/// safety checks, turning `O(E * N)` entity scans into `O(N + E * k)` with identical
+/// safety results.
+struct OffensiveSafetyGrid {
+    buckets: std::collections::BTreeMap<(i32, i32), Vec<(i32, i32, bool, bool, i64)>>,
+}
+
+impl OffensiveSafetyGrid {
+    fn build(
+        entities: &EntityStore,
+        interner: &StringInterner,
+        houses: &crate::sim::houses::Houses,
+        alliances: &HouseAlliances,
+        terrain: Option<&ResolvedTerrainGrid>,
+        rules: &RuleSet,
+        owner: InternedId,
+    ) -> Self {
+        let mut buckets: std::collections::BTreeMap<(i32, i32), Vec<(i32, i32, bool, bool, i64)>> =
+            std::collections::BTreeMap::new();
+        for entity in entities.values() {
+            if !entity.is_object_alive() || entity.lifecycle.in_limbo() || entity.death.is_dying() {
+                continue;
+            }
+            let obj = interner.object_type(entity.type_ref(), rules);
+            if obj.is_some_and(|o| {
+                o.insignificant || o.bridge_repair_hut || o.immune || !o.legal_target
+            }) {
+                continue;
+            }
+            let ent_owner = entity.owner();
+            let is_friendly = ent_owner == owner || alliances.is_allied(interner, owner, ent_owner);
+            if !is_friendly
+                && crate::sim::cheats::house_is_effective_passive(
+                    houses, interner, rules, ent_owner,
+                )
+            {
+                continue;
+            }
+            let coord = crate::sim::movement::ground_pose::object_get_coords(entity, terrain);
+            let ex = i32::from(lepton_to_cell_packed(coord.x));
+            let ey = i32::from(lepton_to_cell_packed(coord.y));
+            let is_structure = entity.category() == EntityCategory::Structure;
+            let val = i64::from(obj.map_or(100, |o| o.cost.max(o.strength).max(100)));
+            buckets
+                .entry((ex >> 3, ey >> 3))
+                .or_default()
+                .push((ex, ey, is_friendly, is_structure, val));
+        }
+        Self { buckets }
+    }
+
+    fn is_safe(&self, cell: (u16, u16), blast_radius: i32) -> bool {
+        if blast_radius <= 0 {
+            return true;
+        }
+        let cx = i32::from(cell.0 as i16);
+        let cy = i32::from(cell.1 as i16);
+        let min_bx = (cx - blast_radius) >> 3;
+        let max_bx = (cx + blast_radius) >> 3;
+        let min_by = (cy - blast_radius) >> 3;
+        let max_by = (cy + blast_radius) >> 3;
+        let mut friendly_unit_value = 0i64;
+        let mut hostile_value = 0i64;
+        for bx in min_bx..=max_bx {
+            for by in min_by..=max_by {
+                let Some(bucket) = self.buckets.get(&(bx, by)) else {
+                    continue;
+                };
+                for &(ex, ey, is_friendly, is_structure, val) in bucket {
+                    if (ex - cx).abs().max((ey - cy).abs()) > blast_radius {
+                        continue;
+                    }
+                    if is_friendly {
+                        if is_structure {
+                            return false;
+                        }
+                        friendly_unit_value += val;
+                    } else {
+                        hostile_value += val;
+                    }
+                }
+            }
+        }
+        friendly_unit_value <= hostile_value
+    }
 }
 
 /// Ares Hooks.Targeting.cpp: OffensiveTargetSelector/ PickIonCannonTarget.
@@ -1280,11 +1592,13 @@ fn offensive_target(
     sw: &crate::rules::superweapon_type::SuperWeaponType,
     policy: crate::rules::superweapon_targeting::AresSuperWeaponTargetingState,
     data: &super::targeting::TargetingData,
+    offensive_blast_radius: i32,
 ) -> Option<(u16, u16)> {
     let house = houses.get(&owner)?;
     let enemy = house.enemy_house();
     let mut best = 0;
     let mut picks = Vec::new();
+    let mut safety_grid: Option<OffensiveSafetyGrid> = None;
     let mask = policy.automatic().target;
     for entity in potential_targets(entities, mask) {
         if enemy.is_some_and(|enemy| entity.owner() != enemy) {
@@ -1307,6 +1621,21 @@ fn offensive_target(
             || !entry.in_playfield
             || entry.cloaked
             || entry.value < best
+        {
+            continue;
+        }
+        let safe = if offensive_blast_radius <= 0 {
+            true
+        } else {
+            safety_grid
+                .get_or_insert_with(|| {
+                    OffensiveSafetyGrid::build(
+                        entities, interner, houses, alliances, terrain, rules, owner,
+                    )
+                })
+                .is_safe(cell, offensive_blast_radius)
+        };
+        if !safe
             || super::targeting::check_with_data(
                 occupancy, entities, interner, fog, alliances, terrain, rules, owner, sw, cell,
                 true, data,
@@ -1337,6 +1666,7 @@ fn ares_spread_target(
     occupancy: &OccupancyGrid,
     entity_store: &EntityStore,
     interner: &StringInterner,
+    houses: &crate::sim::houses::Houses,
     terrain_objects: &TerrainObjectStore,
     fog: &FogState,
     alliances: &HouseAlliances,
@@ -1348,6 +1678,7 @@ fn ares_spread_target(
     policy: crate::rules::superweapon_targeting::AresSuperWeaponTargetingState,
     data: &super::targeting::TargetingData,
     genetic: bool,
+    offensive_blast_radius: i32,
 ) -> Option<(u16, u16)> {
     let terrain = resolved_terrain?;
     let entities = entity_store;
@@ -1400,8 +1731,20 @@ fn ares_spread_target(
                 })
                 .count()
         },
-        |cell| {
-            super::targeting::check_with_data(
+        |centre, cell| {
+            let at = crate::sim::movement::ground_pose::object_get_coords(centre, Some(terrain));
+            let strike_cell = ((at.x / 256) as u16, (at.y / 256) as u16);
+            offensive_cell_is_safe_from_friendly_fire(
+                entity_store,
+                interner,
+                houses,
+                alliances,
+                resolved_terrain,
+                rules,
+                owner,
+                strike_cell,
+                offensive_blast_radius,
+            ) && super::targeting::check_with_data(
                 occupancy,
                 entity_store,
                 interner,
@@ -1866,6 +2209,19 @@ fn genetic_mutator_target(
                 })
                 .count()
         },
+        |cell| {
+            offensive_cell_is_safe_from_friendly_fire(
+                entity_store,
+                interner,
+                houses,
+                alliances,
+                resolved_terrain,
+                rules,
+                owner,
+                cell,
+                3,
+            )
+        },
     )
 }
 
@@ -1893,8 +2249,9 @@ fn psychic_dominator_target(
     binary_frame: u32,
     rules: &RuleSet,
     owner: InternedId,
+    dominator_cap: i32,
 ) -> Option<(u16, u16)> {
-    if super::psychic_dominator::active(psychic_dominator) {
+    if psychic_dominator.count_active() >= dominator_cap {
         return None;
     }
     houses.get(&owner)?.enemy_house()?;
@@ -1937,6 +2294,19 @@ fn psychic_dominator_target(
                 })
                 .count()
         },
+        |cell| {
+            offensive_cell_is_safe_from_friendly_fire(
+                entity_store,
+                interner,
+                houses,
+                alliances,
+                resolved_terrain,
+                rules,
+                owner,
+                cell,
+                7,
+            )
+        },
     )
 }
 
@@ -1960,6 +2330,7 @@ fn densest_spread_cell<'a>(
     band: usize,
     list: impl Fn(&GameEntity) -> MovementLayer,
     count: impl FnMut((u16, u16), MovementLayer) -> usize,
+    accept: impl Fn((u16, u16)) -> bool,
 ) -> Option<(u16, u16)> {
     let (_, at) = best_spread_center(
         terrain,
@@ -1967,7 +2338,7 @@ fn densest_spread_cell<'a>(
         crate::sim::combat::cell_spread::inclusive_sweep(band),
         list,
         count,
-        |_| true,
+        |_, cell| accept(cell),
     )?;
     (at != NO_CELL
         && crate::sim::cell_rect::cell_is_in_playfield_height_aware_in_query(
@@ -1987,7 +2358,7 @@ fn best_spread_center<'a>(
     offsets: &[(i16, i16)],
     list: impl Fn(&GameEntity) -> MovementLayer,
     mut count: impl FnMut((u16, u16), MovementLayer) -> usize,
-    accept: impl Fn((u16, u16)) -> bool,
+    accept: impl Fn(&GameEntity, (u16, u16)) -> bool,
 ) -> Option<(u64, (i16, i16))> {
     let cells = crate::map::resolved_terrain::NativeCellQuery::canonical(terrain);
     // Per real cell, its ground and bridge counts once read.
@@ -2013,7 +2384,7 @@ fn best_spread_center<'a>(
                 count((x as u16, y as u16), layer)
             });
         }
-        if total > best && accept((at.0 as u16, at.1 as u16)) {
+        if total > best && accept(centre, (at.0 as u16, at.1 as u16)) {
             best = total;
             best_cell = at;
             best_id = Some(centre.stable_id());

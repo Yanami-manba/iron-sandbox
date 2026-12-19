@@ -608,8 +608,27 @@ impl WarheadType {
         self.ares_verses.is_none() && self.verses_f64[4] == 0.0 && self.verses_f64[6] == 0.0
     }
 
-    pub(crate) fn install_ares_verses(&mut self, state: Option<&AresWarheadVerses>) {
-        self.ares_verses = state.cloned();
+    pub(crate) fn install_ares_verses(
+        &mut self,
+        state: Option<&AresWarheadVerses>,
+        catalog: Option<&crate::rules::ares_armor::ArmorCatalog>,
+    ) {
+        self.ares_verses = state.map(|verses| {
+            let mut extended = verses.clone();
+            if let Some(catalog) = catalog {
+                extended.extend_missing_armors(catalog);
+            }
+            extended
+        });
+    }
+
+    pub(crate) fn extend_ares_verses_from_catalog(
+        &mut self,
+        catalog: &crate::rules::ares_armor::ArmorCatalog,
+    ) {
+        if let Some(verses) = &mut self.ares_verses {
+            verses.extend_missing_armors(catalog);
+        }
     }
 
     pub(crate) fn ares_verses_hash_state(&self) -> Option<&AresWarheadVerses> {

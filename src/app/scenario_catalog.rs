@@ -110,7 +110,7 @@ impl ScenarioCatalog {
             })?;
         let loaded = crate::map::source::load_network_map_ini(root, &record.file_name, assets)?;
         let room_limit = crate::skirmish_launch::NETWORK_PLAYER_SLOT_COUNT as i32;
-        let digest = if crate::map::rmg::is_seed_selection(file) {
+        let (digest, player_capacity) = if crate::map::rmg::is_seed_selection(file) {
             let mut options = crate::map::rmg::RmgOptions::default();
             options.apply_sed(&loaded.ini, ares);
             anyhow::ensure!(
@@ -120,9 +120,12 @@ impl ScenarioCatalog {
             );
             // Seeds carry the generator's option digest (0x005E84D0); the
             // guest reads the same options when it verifies the transferred file.
-            options.native_digest()
+            (options.native_digest(), options.num_players.min(room_limit))
         } else {
-            network_map_digest(&loaded.ini)
+            (
+                network_map_digest(&loaded.ini),
+                record.player_capacity.min(room_limit),
+            )
         };
         let (length, source_sha256) = loaded
             .source
@@ -130,7 +133,7 @@ impl ScenarioCatalog {
             .ok_or_else(|| anyhow::anyhow!("selected map has no file identity: {file}"))?;
         Ok(NetworkMapMetadata {
             display_name: network_map_title(&record.display_name, file),
-            player_capacity: record.player_capacity.min(room_limit),
+            player_capacity,
             official: record.official,
             byte_length: length as i32,
             digest,

@@ -129,7 +129,7 @@ fn original_ai_is_a_skirmish_rule_requiring_a_new_agreement() {
 
 #[test]
 fn spawned_match_values_survive_restart_but_never_replace_preferences() {
-    let mut profile = read(b"[Options]\nGameSpeed=8\nDifficulty=2\n");
+    let mut profile = read(b"[Options]\nGameSpeed=8\nDifficulty=2\n[VERA]\nSkirmishCheats=no\n");
     profile.use_launch_speed(0);
     profile.use_launch_difficulty(0);
     profile.use_launch_cheats(Some(true));

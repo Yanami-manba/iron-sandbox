@@ -64,6 +64,7 @@ pub(super) fn begin_launch(
     sw: &SuperWeaponType,
     cell: (u16, u16),
     overlays_present: bool,
+    bypass_range: bool,
 ) -> Option<EmpPulseLaunch> {
     let emp = rules
         .super_weapon_metadata(&sw.id)
@@ -72,7 +73,7 @@ pub(super) fn begin_launch(
         house.aim_emp_cannons(cell);
     }
     let count = usize::try_from(emp.max_count).unwrap_or(usize::MAX);
-    let ignore_range = emp.linked || emp.target_self;
+    let ignore_range = emp.linked || emp.target_self || bypass_range;
     let target = (i32::from(cell.0), i32::from(cell.1));
     let super_target = map
         .resolved_terrain

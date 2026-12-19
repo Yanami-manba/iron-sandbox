@@ -1,3 +1,4 @@
+// Modified for IronSandbox (2026-12-17) — GPLv3-only
 //! Ares EMP for every Foot mover and for every EMP-prone building.
 //! The Techno+504 counter and held Anim have one private owner; the existing powered-unit owner keeps +1C8.
 //! Installed Bullet46920B ->100536E0/10062320 and AI6FAF0D ->10053DF0.
@@ -112,6 +113,14 @@ impl GameEntity {
             self.emp.remaining = remaining;
         }
     }
+
+    /// Offline trainer / Armory 2.0 refit EMP stun: raises EMP remaining frames to at least `frames`.
+    /// Non-positive durations are ignored so invalid inputs cannot leave a stuck counter.
+    pub(crate) fn apply_trainer_emp(&mut self, frames: i32) {
+        if frames > 0 && frames > self.emp.remaining {
+            self.emp.remaining = frames;
+        }
+    }
     pub(crate) fn emp_sparkle(&self) -> Option<u64> {
         self.emp.sparkle
     }
@@ -161,6 +170,7 @@ mod receiver {
     use crate::sim::{
         anim_class::AnimWorldCoord,
         components::AnimClassSpawnDescriptor,
+        intern::InternedId,
         mission::MissionType,
         world::{FrameEffects, Simulation},
     };
@@ -172,6 +182,12 @@ mod receiver {
         Applied,
         /// Deliberate later mechanisms; never represented by a generic offline bool.
         Unsupported,
+    }
+
+    #[cfg(test)]
+    thread_local! {
+        static TEST_OFFLINE_EMP_OVERRIDE: std::cell::Cell<Option<(&'static str, i32, i32)>> =
+            const { std::cell::Cell::new(None) };
     }
     /// Installed10062476..100624B4: the shared getCappedDuration branches
     /// (signed32 addition wraps), then max0.
@@ -204,6 +220,15 @@ mod receiver {
             let Some(kind) = object.emp_rules() else {
                 return true;
             };
+            self.ares_emp_immune_with_kind(object, kind, rules)
+        }
+
+        pub(super) fn ares_emp_immune_with_kind(
+            &self,
+            object: &ObjectType,
+            kind: &crate::rules::ares_emp::EmpTypeRules,
+            rules: &RuleSet,
+        ) -> bool {
             let default_immune = match self.category() {
                 EntityCategory::Infantry => !object.cyborg,
                 // IsTypeEMPProne: every other Foot type is prone unless Organic.
@@ -308,7 +333,65 @@ mod receiver {
         });
         square[0] + square[1] + square[2] <= cutoff * cutoff
     }
+    #[inline]
+    fn resolve_warhead_emp_duration_cap(
+        session_context: crate::sim::cheats::DebugSessionContext,
+        is_lockstep: bool,
+        warhead: &WarheadType,
+        rules: &RuleSet,
+    ) -> Option<(i32, i32, bool)> {
+        if let Some(settings) = warhead.ares_rules().filter(|emp| emp.duration() != 0) {
+            return Some((settings.duration(), settings.cap(), false));
+        }
+        if session_context == crate::sim::cheats::DebugSessionContext::Offline && !is_lockstep {
+            #[cfg(test)]
+            let ovr = TEST_OFFLINE_EMP_OVERRIDE
+                .with(|slot| slot.get())
+                .filter(|(id, _, _)| warhead.id.eq_ignore_ascii_case(id))
+                .map(|(_, dur, cap)| (dur, cap))
+                .or_else(|| {
+                    crate::sim::ai_doctrine::find_warhead_emp_override(rules, &warhead.id)
+                });
+            #[cfg(not(test))]
+            let ovr = crate::sim::ai_doctrine::find_warhead_emp_override(rules, &warhead.id);
+            if let Some((ovr_dur, ovr_cap)) = ovr
+                && ovr_dur != 0
+            {
+                return Some((ovr_dur, ovr_cap, true));
+            }
+        }
+        None
+    }
+
     impl Simulation {
+        #[inline]
+        pub(crate) fn has_offline_warhead_emp_override(
+            &self,
+            warhead: &WarheadType,
+            rules: &RuleSet,
+        ) -> bool {
+            resolve_warhead_emp_duration_cap(
+                self.debug_session_context(),
+                self.session.execution_topology().is_lockstep(),
+                warhead,
+                rules,
+            )
+            .is_some_and(|(_, _, is_override)| is_override)
+        }
+
+        #[inline]
+        pub(crate) fn entity_needs_offline_ares_emp_tick(&self, id: u64) -> bool {
+            self.debug_session_context() == crate::sim::cheats::DebugSessionContext::Offline
+                && !self.session.execution_topology().is_lockstep()
+                && self.substrate.entities.get(id).is_some_and(|e| {
+                    e.emp.remaining > 0
+                        && (e.deactivated.is_offline()
+                            || e.emp.sparkle.is_some()
+                            || e.emp.last_mission != -1
+                            || e.category() == crate::map::entities::EntityCategory::Structure)
+                })
+        }
+
         /// Installed Bullet46920B calls this pre-effect even when Damage=0.
         /// The victims are getCellSpreadItems' (ground lists and the in-air
         /// FootClass pass); the airborne ones are mostly Fly/Jumpjet movers,
@@ -317,11 +400,19 @@ mod receiver {
             &mut self,
             impact: crate::sim::projectile::ProjectileCoord,
             source: Option<u64>,
+            source_house: Option<InternedId>,
             warhead: &WarheadType,
             rules: &RuleSet,
             effects: &mut FrameEffects<'_>,
         ) {
-            if !warhead.ares_rules().is_some_and(|emp| emp.duration() != 0) {
+            if resolve_warhead_emp_duration_cap(
+                self.debug_session_context(),
+                self.session.execution_topology().is_lockstep(),
+                warhead,
+                rules,
+            )
+            .is_none()
+            {
                 return;
             }
             for target in ares_cell_spread_items(
@@ -335,7 +426,8 @@ mod receiver {
                 warhead.cell_spread_f64,
                 rules,
             ) {
-                let result = self.deliver_ares_emp(target, source, warhead, rules, effects);
+                let result =
+                    self.deliver_ares_emp(target, source, source_house, warhead, rules, effects);
                 if result == EmpDelivery::Unsupported {
                     log::debug!("Ares EMP victim {target} requires a later dependency chain");
                 }
@@ -492,15 +584,23 @@ mod receiver {
             &mut self,
             target: u64,
             source: Option<u64>,
+            source_house: Option<InternedId>,
             warhead: &WarheadType,
             rules: &RuleSet,
             effects: &mut FrameEffects<'_>,
         ) -> EmpDelivery {
-            let Some(settings) = warhead
-                .ares_rules()
-                .filter(|settings| settings.duration() != 0)
+            let session_ctx = self.debug_session_context();
+            let is_lockstep = self.session.execution_topology().is_lockstep();
+            let Some((emp_duration, emp_cap, from_offline_override)) =
+                resolve_warhead_emp_duration_cap(session_ctx, is_lockstep, warhead, rules)
             else {
                 return EmpDelivery::Rejected;
+            };
+            let fallback_ares_wh = crate::rules::ares_warhead::AresWarheadRules::default();
+            let settings = match warhead.ares_rules() {
+                Some(settings) => settings,
+                None if from_offline_override => &fallback_ares_wh,
+                None => return EmpDelivery::Rejected,
             };
             let Some(victim) = self.substrate.entities.get(target) else {
                 return EmpDelivery::Rejected;
@@ -508,12 +608,17 @@ mod receiver {
             let Some(object) = self.interner.object_type(victim.type_ref(), rules) else {
                 return EmpDelivery::Rejected;
             };
-            let Some(kind) = object.emp_rules() else {
-                return EmpDelivery::Rejected;
+            let fallback_emp_kind = crate::rules::ares_emp::EmpTypeRules::default();
+            let kind = match object.emp_rules() {
+                Some(kind) => kind,
+                None if from_offline_override => &fallback_emp_kind,
+                None => return EmpDelivery::Rejected,
             };
-            let source_owner = source
-                .and_then(|source| self.substrate.entities.get(source))
-                .map(|source| source.owner());
+            let source_owner = source_house.or_else(|| {
+                source
+                    .and_then(|source| self.substrate.entities.get(source))
+                    .map(|source| source.owner())
+            });
             let allied = source_owner.is_some_and(|owner| {
                 crate::sim::combat::combat_weapon::is_ally_by_object(
                     Some(&self.house_alliances),
@@ -543,7 +648,10 @@ mod receiver {
                 return EmpDelivery::Rejected;
             }
             // A module's `ImmunityFlags` bit 5 replaces the type and rank terms.
-            if victim.module_immune(Immunity::Emp, victim.ares_emp_immune(object, rules)) {
+            if victim.module_immune(
+                Immunity::Emp,
+                victim.ares_emp_immune_with_kind(object, kind, rules),
+            ) {
                 return EmpDelivery::Rejected;
             }
             if source_owner == Some(victim.owner()) && object.type_immune {
@@ -559,8 +667,10 @@ mod receiver {
                     })
                     .and_then(|name| rules.weapon(name))
                     .and_then(|weapon| rules.weapon_warhead(weapon))
-                    .and_then(|wh| wh.ares_rules())
-                    .is_some_and(|emp| emp.duration() != 0)
+                    .is_some_and(|wh| {
+                        resolve_warhead_emp_duration_cap(session_ctx, is_lockstep, wh, rules)
+                            .is_some()
+                    })
                 }) {
                     return EmpDelivery::Rejected;
                 }
@@ -601,10 +711,10 @@ mod receiver {
             ) {
                 return EmpDelivery::Rejected;
             }
-            let delta = duration_delta(settings.duration(), kind.modifier());
+            let delta = duration_delta(emp_duration, kind.modifier());
             let threshold = kind.threshold();
             let old = victim.emp.remaining;
-            let remaining = capped_duration(old, delta, settings.cap());
+            let remaining = capped_duration(old, delta, emp_cap);
             //10062625 first activation may select Type/General fallback;
             //1006256D refresh only supplies the explicit WH pointer. Preserve
             // that provenance when a prior held Anim has expired.
@@ -1465,6 +1575,49 @@ mod receiver {
                 self.techno_deactivate(target, rules, effects);
             }
         }
+
+        /// Offline-trainer EMP decay for non-Ares rules (`!rules.ares()`).
+        ///
+        /// In Ares rules, `common_body` calls [`Self::tick_ares_emp`] every Techno AI frame.
+        /// In non-Ares rules that slot is skipped, so [`GameEntity::apply_trainer_emp`] would
+        /// otherwise leave `emp.remaining > 0` permanently. Strictly offline-trainer gated:
+        /// no-op when `rules.ares()` or when the offline trainer is unavailable.
+        pub(crate) fn decay_non_ares_trainer_emp(&mut self, rules: &RuleSet) {
+            if rules.ares()
+                || !crate::sim::cheats::trainer_available(
+                    &self.session,
+                    &self.debug_tools,
+                    &self.houses,
+                )
+            {
+                return;
+            }
+            // Scan read-only first so we never call `entities.values_mut()` (which
+            // triggers `wake_all() + touched.note_all() + looks.note_all()` on 3,500+
+            // sleeping entities every frame even when 0 units are trainer-EMPed).
+            let emp_ids: Vec<u64> = self
+                .substrate
+                .entities
+                .iter_sorted()
+                .filter_map(|(id, entity)| {
+                    if entity.emp.remaining <= 0 {
+                        return None;
+                    }
+                    let managed_by_ares_emp = entity.deactivated.is_offline()
+                        || entity.emp.sparkle.is_some()
+                        || entity.emp.last_mission != -1
+                        || entity.category() == crate::map::entities::EntityCategory::Structure;
+                    (!managed_by_ares_emp).then_some(id)
+                })
+                .collect();
+            for id in emp_ids {
+                if let Some(entity) = self.substrate.entities.get_mut(id)
+                    && entity.emp.remaining > 0
+                {
+                    entity.emp.remaining -= 1;
+                }
+            }
+        }
     }
 
     fn ares_emp_sparkle(
@@ -1819,6 +1972,7 @@ mod receiver {
                 let result = sim.deliver_ares_emp(
                     target,
                     Some(source),
+                    None,
                     rules.warhead("EMPWH").unwrap(),
                     &rules,
                     &mut FrameEffects::empty(),
@@ -2063,6 +2217,7 @@ mod receiver {
                             sim.deliver_ares_emp(
                                 target,
                                 Some(source),
+                                None,
                                 rules.warhead("EMPWH").unwrap(),
                                 &rules,
                                 &mut FrameEffects::empty()
@@ -2435,6 +2590,7 @@ mod receiver {
                 sim.deliver_ares_emp(
                     target,
                     Some(source),
+                    None,
                     rules.warhead("EMPWH").unwrap(),
                     &rules,
                     &mut FrameEffects::empty()
@@ -2550,6 +2706,7 @@ mod receiver {
                 sim.deliver_ares_emp(
                     target,
                     Some(source),
+                    None,
                     rules.warhead("EMPWH").unwrap(),
                     &rules,
                     &mut FrameEffects::empty()
@@ -2680,6 +2837,7 @@ mod receiver {
             sim.apply_ares_emp_detonation(
                 impact,
                 Some(source),
+                None,
                 rules.warhead("EMPWH").unwrap(),
                 &rules,
                 &mut FrameEffects::empty(),
@@ -2881,7 +3039,14 @@ mod receiver {
                 }
                 let wh = rules.warhead("EMPWH").unwrap();
                 assert_eq!(
-                    sim.deliver_ares_emp(jet, Some(source), wh, &rules, &mut FrameEffects::empty()),
+                    sim.deliver_ares_emp(
+                        jet,
+                        Some(source),
+                        None,
+                        wh,
+                        &rules,
+                        &mut FrameEffects::empty()
+                    ),
                     EmpDelivery::Applied
                 );
                 assert!(destroyed(&sim.substrate.entities, jet), "{extra}");
@@ -2889,6 +3054,7 @@ mod receiver {
                     sim.deliver_ares_emp(
                         jumpjet,
                         Some(source),
+                        None,
                         wh,
                         &rules,
                         &mut FrameEffects::empty()
@@ -2963,6 +3129,7 @@ mod receiver {
                 sim.deliver_ares_emp(
                     spawner,
                     Some(source),
+                    None,
                     wh,
                     &rules,
                     &mut FrameEffects::empty()
@@ -2992,6 +3159,483 @@ mod receiver {
                 0
             );
             assert_eq!(timer(&sim), (105, 20));
+        }
+
+        #[test]
+        fn trainer_emp_decays_cleanly_in_non_ares_rules_and_skips_ares_and_non_offline() {
+            use crate::rules::ini_parser::IniFile;
+            use crate::sim::cheats::DebugSessionContext;
+
+            let non_ares_rules = {
+                let _ares = crate::rules::ares_switch::read_ares_way(false);
+                RuleSet::from_ini(&IniFile::from_str(
+                    "[Countries]\n0=Americans\n[VehicleTypes]\n0=MTNK\n[MTNK]\nStrength=300\n",
+                ))
+                .unwrap()
+            };
+            assert!(!non_ares_rules.ares());
+
+            let mut sim = Simulation::new();
+            sim.resolve_type_handles(&non_ares_rules);
+            let americans = sim.interner.intern("Americans");
+            sim.houses.register(crate::sim::house_state::HouseState::new(
+                americans, 0, None, true, 0, 10,
+            ));
+            sim.session.set_current_house_for_test(Some(americans));
+            sim.set_debug_session_context(DebugSessionContext::Offline);
+
+            let id = sim
+                .spawn_object("MTNK", "Americans", 5, 5, 0, &non_ares_rules)
+                .unwrap();
+
+            // Non-positive durations are ignored.
+            sim.substrate
+                .entities
+                .get_mut(id)
+                .unwrap()
+                .apply_trainer_emp(0);
+            sim.substrate
+                .entities
+                .get_mut(id)
+                .unwrap()
+                .apply_trainer_emp(-10);
+            assert_eq!(sim.substrate.entities.get(id).unwrap().emp_remaining(), 0);
+
+            // Positive trainer EMP in non-Ares rules decays cleanly to 0 (never permanent).
+            sim.substrate
+                .entities
+                .get_mut(id)
+                .unwrap()
+                .apply_trainer_emp(3);
+            assert_eq!(sim.substrate.entities.get(id).unwrap().emp_remaining(), 3);
+            assert!(sim.substrate.entities.is_under_emp(id));
+
+            sim.decay_non_ares_trainer_emp(&non_ares_rules);
+            assert_eq!(sim.substrate.entities.get(id).unwrap().emp_remaining(), 2);
+            sim.decay_non_ares_trainer_emp(&non_ares_rules);
+            assert_eq!(sim.substrate.entities.get(id).unwrap().emp_remaining(), 1);
+            sim.decay_non_ares_trainer_emp(&non_ares_rules);
+            assert_eq!(sim.substrate.entities.get(id).unwrap().emp_remaining(), 0);
+            assert!(!sim.substrate.entities.is_under_emp(id));
+            // Further ticks keep it at 0 (no underflow).
+            sim.decay_non_ares_trainer_emp(&non_ares_rules);
+            assert_eq!(sim.substrate.entities.get(id).unwrap().emp_remaining(), 0);
+
+            // In Ares rules, decay_non_ares_trainer_emp is a no-op so tick_ares_emp owns decay.
+            let ares_rules = {
+                let _ares = crate::rules::ares_switch::read_ares_way(true);
+                RuleSet::from_ini(&IniFile::from_str(
+                    "[Countries]\n0=Americans\n[VehicleTypes]\n0=MTNK\n[MTNK]\nStrength=300\n",
+                ))
+                .unwrap()
+            };
+            assert!(ares_rules.ares());
+            sim.substrate
+                .entities
+                .get_mut(id)
+                .unwrap()
+                .apply_trainer_emp(4);
+            sim.decay_non_ares_trainer_emp(&ares_rules);
+            assert_eq!(sim.substrate.entities.get(id).unwrap().emp_remaining(), 4);
+
+            // In Network context (offline trainer disabled), decay_non_ares_trainer_emp is a no-op.
+            sim.set_debug_session_context(DebugSessionContext::Network);
+            sim.decay_non_ares_trainer_emp(&non_ares_rules);
+            assert_eq!(sim.substrate.entities.get(id).unwrap().emp_remaining(), 4);
+        }
+
+        enum EmpOrigin {
+            Direct,
+            Projectile,
+            DeathWeapon,
+            Area,
+            HouseOnly,
+        }
+
+        fn check_owner_only_emp(origin: EmpOrigin) {
+            use crate::sim::combat::world_receiver;
+            use crate::sim::projectile::{
+                ProjectileDetonation, ProjectileDetonationReason, ProjectilePayload, ProjectileTarget,
+            };
+
+            let _ares = crate::rules::ares_switch::read_ares_way(true);
+            let ini = crate::sim::arena_fixture::clear_ground_ini(
+                "[VehicleTypes]\n0=TANK\n1=EMITTER\n\
+                 [BuildingTypes]\n0=TOWER\n\
+                 [Warheads]\n0=EMPWH\n\
+                 [TANK]\nStrength=400\nArmor=heavy\nSpeed=6\n\
+                 Locomotor={4A582741-9839-11d1-B709-00A024DDAFD1}\nMovementZone=Normal\n\
+                 [EMITTER]\nStrength=1\nArmor=light\nSpeed=6\n\
+                 Locomotor={4A582741-9839-11d1-B709-00A024DDAFD1}\nMovementZone=Normal\n\
+                 [TOWER]\nStrength=500\nArmor=steel\nImmuneToEMP=no\n\
+                 [EMPWH]\nAffectsOwner=yes\nAffectsAllies=no\nAffectsEnemies=no\n\
+                 CellSpread=512\nEMP.Duration=60\nEMP.Cap=60\n\
+                 Verses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%\n",
+            );
+            let rules = RuleSet::from_ini(&ini).unwrap();
+            let mut sim = crate::sim::arena_fixture::rival_arena(&rules, 17);
+            for name in ["French", "Neutral"] {
+                let id = sim.interner.intern(name);
+                sim.houses.register(crate::sim::house_state::HouseState::new(
+                    id, 0, None, false, 0, 10,
+                ));
+            }
+            crate::sim::world::intern_rule_type_ids(&mut sim.interner, &rules);
+            sim.resolve_type_handles(&rules);
+            let alliances = sim.house_alliances.as_map_mut_for_test();
+            for (from, to) in [("AMERICANS", "FRENCH"), ("FRENCH", "AMERICANS")] {
+                alliances.entry(from.into()).or_default().insert(to.into());
+            }
+
+            let owner = sim.spawn_object("TANK", "Americans", 10, 10, 0, &rules).unwrap();
+            let ally = sim.spawn_object("TANK", "French", 11, 10, 0, &rules).unwrap();
+            let enemy = sim.spawn_object("TANK", "Russians", 12, 10, 0, &rules).unwrap();
+            let neutral = sim.spawn_object("TOWER", "Neutral", 13, 10, 0, &rules).unwrap();
+            sim.substrate.entities.finish_building_construction_for_test(neutral);
+            let source_id = sim.spawn_object("EMITTER", "Americans", 9, 10, 0, &rules).unwrap();
+            let source = sim.substrate.entities.get(source_id).unwrap();
+            assert_eq!(source.health.current(), 1);
+            let owner_house = source.owner();
+            let coord = crate::sim::movement::ground_pose::object_get_coords(
+                source,
+                sim.map.resolved_terrain.as_ref(),
+            );
+            let impact = ProjectileCoord::new(coord.x, coord.y, coord.z);
+            let wh_ref = sim.interner.intern("EMPWH");
+            let warhead = rules.warhead("EMPWH").unwrap();
+            let payload = ProjectilePayload::new(0, wh_ref, None, false);
+            let target = ProjectileTarget::None;
+            let bullet = matches!(origin, EmpOrigin::Projectile)
+                .then(|| sim.construct_projectile(source_id, target, payload, &rules));
+            sim.substrate.entities.remove(source_id);
+            assert!(sim.substrate.entities.get(source_id).is_none());
+
+            match origin {
+                EmpOrigin::Direct => sim.apply_ares_emp_detonation(
+                    impact,
+                    Some(source_id),
+                    Some(owner_house),
+                    warhead,
+                    &rules,
+                    &mut FrameEffects::empty(),
+                ),
+                EmpOrigin::Projectile | EmpOrigin::DeathWeapon => {
+                    let detonation = if let Some(projectile_id) = bullet {
+                        let projectile = sim.projectiles.get(projectile_id).unwrap();
+                        assert_eq!(projectile.phobos_firer_house(), Some(owner_house));
+                        assert_eq!(projectile.payload().source_house(), None);
+                        ProjectileDetonation {
+                            projectile_id,
+                            source_id,
+                            target,
+                            impact,
+                            payload,
+                            reason: ProjectileDetonationReason::ReachedTarget,
+                        }
+                    } else {
+                        ProjectileDetonation {
+                            projectile_id: source_id,
+                            source_id,
+                            target: ProjectileTarget::Entity(source_id),
+                            impact,
+                            payload: payload.with_source_house(Some(owner_house)),
+                            reason: ProjectileDetonationReason::DeathWeapon,
+                        }
+                    };
+                    let mut run = world_receiver::ReceiverRun::default();
+                    world_receiver::commit_projectiles(&mut sim, &mut run, &[detonation], &rules, None);
+                    run.finish();
+                }
+                EmpOrigin::Area | EmpOrigin::HouseOnly => {
+                    let attacker = if matches!(origin, EmpOrigin::HouseOnly) {
+                        crate::sim::combat::RAD_NO_ATTACKER
+                    } else {
+                        source_id
+                    };
+                    world_receiver::apply_area_damage(
+                        &mut sim,
+                        &rules,
+                        None,
+                        impact,
+                        0,
+                        warhead,
+                        false,
+                        (attacker, Some(owner_house), wh_ref),
+                        &mut FrameEffects::empty(),
+                    );
+                }
+            }
+
+            let unit = sim.substrate.entities.get(owner).unwrap();
+            assert_eq!(unit.emp_remaining(), 60);
+            assert!(unit.deactivated.is_offline());
+            for (house, id) in [("French", ally), ("Russians", enemy), ("Neutral", neutral)] {
+                let victim = sim.substrate.entities.get(id).unwrap();
+                assert_eq!(victim.emp_remaining(), 0, "{house}");
+                assert!(!victim.deactivated.is_offline(), "{house}");
+            }
+        }
+
+        #[test]
+        fn ares_emp_filters_by_owner_after_source_removal() {
+            check_owner_only_emp(EmpOrigin::Direct);
+        }
+
+        #[test]
+        fn ares_emp_uses_projectile_firer_house_after_source_removal() {
+            check_owner_only_emp(EmpOrigin::Projectile);
+        }
+
+        #[test]
+        fn ares_emp_uses_death_weapon_payload_house_after_source_removal() {
+            check_owner_only_emp(EmpOrigin::DeathWeapon);
+        }
+
+        #[test]
+        fn ares_emp_uses_area_damage_house_after_source_removal() {
+            check_owner_only_emp(EmpOrigin::Area);
+        }
+
+        #[test]
+        fn ares_emp_filters_area_damage_with_only_a_house() {
+            check_owner_only_emp(EmpOrigin::HouseOnly);
+        }
+
+        #[test]
+        fn offline_warhead_emp_override_stuns_enemies_only_in_offline_context() {
+            use crate::sim::cheats::DebugSessionContext;
+
+            struct OverrideGuard;
+            impl Drop for OverrideGuard {
+                fn drop(&mut self) {
+                    TEST_OFFLINE_EMP_OVERRIDE.with(|slot| slot.set(None));
+                }
+            }
+
+            let _ares = crate::rules::ares_switch::read_ares_way(true);
+            let ini = crate::sim::arena_fixture::clear_ground_ini(
+                "[InfantryTypes]\n0=RIFLE\n\
+                 [VehicleTypes]\n0=TANK\n1=SHIELDED\n\
+                 [Warheads]\n0=TestFragWH\n\
+                 [RIFLE]\nStrength=120\nArmor=none\nSpeed=4\n\
+                 Locomotor={4A582744-9839-11d1-B709-00A024DDAFD1}\nMovementZone=Infantry\n\
+                 [TANK]\nStrength=400\nArmor=heavy\nSpeed=6\n\
+                 Locomotor={4A582741-9839-11d1-B709-00A024DDAFD1}\nMovementZone=Normal\n\
+                 [SHIELDED]\nStrength=400\nArmor=heavy\nSpeed=6\nImmuneToEMP=yes\n\
+                 Locomotor={4A582741-9839-11d1-B709-00A024DDAFD1}\nMovementZone=Normal\n\
+                 [TestFragWH]\nCellSpread=2\nAffectsAllies=no\n\
+                 Verses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%\n",
+            );
+            let layers = crate::rules::native_processing::RulesLayerStack::new(ini);
+            let processed = layers
+                .process_with_fixed_art(&IniFile::from_str(""))
+                .unwrap();
+            let rules = RuleSet::from_processed_rules(&processed).unwrap();
+            let wh = rules.warhead("TestFragWH").unwrap();
+            assert_eq!(wh.ares_rules().unwrap().duration(), 0);
+
+            let mut sim = crate::sim::arena_fixture::rival_arena(&rules, 17);
+            crate::sim::world::intern_rule_type_ids(&mut sim.interner, &rules);
+            sim.resolve_type_handles(&rules);
+            let attacker = sim
+                .spawn_object("TANK", "Americans", 8, 10, 0, &rules)
+                .unwrap();
+            let ally_tank = sim
+                .spawn_object("TANK", "Americans", 10, 10, 0, &rules)
+                .unwrap();
+            let enemy_tank = sim
+                .spawn_object("TANK", "Russians", 10, 11, 0, &rules)
+                .unwrap();
+            let enemy_immune = sim
+                .spawn_object("SHIELDED", "Russians", 11, 10, 0, &rules)
+                .unwrap();
+            let enemy_inf = sim
+                .spawn_object("RIFLE", "Russians", 11, 11, 0, &rules)
+                .unwrap();
+            let impact = crate::sim::movement::ground_pose::object_location(
+                sim.substrate.entities.get(enemy_tank).unwrap(),
+                sim.map.resolved_terrain.as_ref(),
+            );
+            let impact_coord = ProjectileCoord {
+                x: impact.x,
+                y: impact.y,
+                z: impact.z,
+            };
+
+            let _guard = OverrideGuard;
+            TEST_OFFLINE_EMP_OVERRIDE.with(|slot| slot.set(Some(("TestFragWH", 90, 150))));
+
+            // 1. Non-offline contexts (`Disabled`, `Network`, `Replay`) must ignore the override.
+            for ctx in [
+                DebugSessionContext::Disabled,
+                DebugSessionContext::Network,
+                DebugSessionContext::Replay,
+            ] {
+                let mut check_sim = sim.clone();
+                check_sim.set_debug_session_context(ctx);
+                check_sim.apply_ares_emp_detonation(
+                    impact_coord,
+                    Some(attacker),
+                    None,
+                    wh,
+                    &rules,
+                    &mut FrameEffects::empty(),
+                );
+                assert_eq!(
+                    check_sim
+                        .substrate
+                        .entities
+                        .get(enemy_tank)
+                        .unwrap()
+                        .emp_remaining(),
+                    0,
+                    "context {ctx:?} must ignore offline warhead EMP override"
+                );
+            }
+
+            // 2. Offline context activates `(90, 150)` stun on enemy vehicle, while sparing
+            // allies (`AffectsAllies=no`), `ImmuneToEMP=yes` vehicles, and organic infantry.
+            sim.set_debug_session_context(DebugSessionContext::Offline);
+            sim.apply_ares_emp_detonation(
+                impact_coord,
+                Some(attacker),
+                None,
+                wh,
+                &rules,
+                &mut FrameEffects::empty(),
+            );
+            assert_eq!(
+                sim.substrate.entities.get(enemy_tank).unwrap().emp_remaining(),
+                90
+            );
+            assert!(
+                sim.substrate
+                    .entities
+                    .get(enemy_tank)
+                    .unwrap()
+                    .deactivated
+                    .is_offline()
+            );
+            assert_eq!(
+                sim.substrate.entities.get(ally_tank).unwrap().emp_remaining(),
+                0
+            );
+            assert_eq!(
+                sim.substrate
+                    .entities
+                    .get(enemy_immune)
+                    .unwrap()
+                    .emp_remaining(),
+                0
+            );
+            assert_eq!(
+                sim.substrate.entities.get(enemy_inf).unwrap().emp_remaining(),
+                0
+            );
+
+            // Second detonation caps remaining duration at `ovr_cap = 150`.
+            sim.apply_ares_emp_detonation(
+                impact_coord,
+                Some(attacker),
+                None,
+                wh,
+                &rules,
+                &mut FrameEffects::empty(),
+            );
+            assert_eq!(
+                sim.substrate.entities.get(enemy_tank).unwrap().emp_remaining(),
+                150
+            );
+
+            // 3. Non-Ares (`!rules.ares()`, `warhead.ares_rules().is_none()`) ruleset also stuns
+            // and reactivates cleanly via `entity_needs_offline_ares_emp_tick` + `tick_ares_emp`.
+            let _non_ares = crate::rules::ares_switch::read_ares_way(false);
+            let non_ares_ini = crate::sim::arena_fixture::clear_ground_ini(
+                "[VehicleTypes]\n0=TANK\n\
+                 [Warheads]\n0=TestFragWH\n\
+                 [TANK]\nStrength=400\nArmor=heavy\nSpeed=6\n\
+                 Locomotor={4A582741-9839-11d1-B709-00A024DDAFD1}\nMovementZone=Normal\n\
+                 [TestFragWH]\nCellSpread=2\nAffectsAllies=no\n\
+                 Verses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%\n",
+            );
+            let non_ares_rules = RuleSet::from_processed_rules(
+                &crate::rules::native_processing::RulesLayerStack::new(non_ares_ini)
+                    .process_with_fixed_art(&IniFile::from_str(""))
+                    .unwrap(),
+            )
+            .unwrap();
+            assert!(!non_ares_rules.ares());
+            let non_ares_wh = non_ares_rules.warhead("TestFragWH").unwrap();
+            assert!(non_ares_wh.ares_rules().is_none());
+            TEST_OFFLINE_EMP_OVERRIDE.with(|slot| slot.set(Some(("TestFragWH", 2, 10))));
+
+            let mut na_sim = crate::sim::arena_fixture::rival_arena(&non_ares_rules, 23);
+            crate::sim::world::intern_rule_type_ids(&mut na_sim.interner, &non_ares_rules);
+            na_sim.resolve_type_handles(&non_ares_rules);
+            na_sim.set_debug_session_context(DebugSessionContext::Offline);
+            let na_attacker = na_sim
+                .spawn_object("TANK", "Americans", 8, 10, 0, &non_ares_rules)
+                .unwrap();
+            let na_victim = na_sim
+                .spawn_object("TANK", "Russians", 10, 10, 0, &non_ares_rules)
+                .unwrap();
+            assert!(na_sim.has_offline_warhead_emp_override(non_ares_wh, &non_ares_rules));
+            let na_loc = crate::sim::movement::ground_pose::object_location(
+                na_sim.substrate.entities.get(na_victim).unwrap(),
+                na_sim.map.resolved_terrain.as_ref(),
+            );
+            na_sim.apply_ares_emp_detonation(
+                ProjectileCoord {
+                    x: na_loc.x,
+                    y: na_loc.y,
+                    z: na_loc.z,
+                },
+                Some(na_attacker),
+                None,
+                non_ares_wh,
+                &non_ares_rules,
+                &mut FrameEffects::empty(),
+            );
+            assert_eq!(
+                na_sim.substrate.entities.get(na_victim).unwrap().emp_remaining(),
+                2
+            );
+            assert!(
+                na_sim
+                    .substrate
+                    .entities
+                    .get(na_victim)
+                    .unwrap()
+                    .deactivated
+                    .is_offline()
+            );
+            assert!(na_sim.entity_needs_offline_ares_emp_tick(na_victim));
+            // `decay_non_ares_trainer_emp` must leave deactivated Ares-EMP victims to `tick_ares_emp`.
+            na_sim.decay_non_ares_trainer_emp(&non_ares_rules);
+            assert_eq!(
+                na_sim.substrate.entities.get(na_victim).unwrap().emp_remaining(),
+                2
+            );
+            na_sim.tick_ares_emp(na_victim, &non_ares_rules, &mut FrameEffects::empty());
+            assert_eq!(
+                na_sim.substrate.entities.get(na_victim).unwrap().emp_remaining(),
+                1
+            );
+            na_sim.tick_ares_emp(na_victim, &non_ares_rules, &mut FrameEffects::empty());
+            assert_eq!(
+                na_sim.substrate.entities.get(na_victim).unwrap().emp_remaining(),
+                0
+            );
+            assert!(
+                !na_sim
+                    .substrate
+                    .entities
+                    .get(na_victim)
+                    .unwrap()
+                    .deactivated
+                    .is_offline(),
+                "victim must reactivate cleanly when offline EMP expires in !rules.ares()"
+            );
         }
     }
 }

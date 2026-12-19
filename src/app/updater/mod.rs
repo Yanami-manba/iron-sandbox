@@ -1,3 +1,4 @@
+// Modified for IronSandbox (2026-12-17) — GPLv3-only
 //! The desktop updater.
 //!
 //! A game built by the Release workflow (`VERA20K_COMMIT`) and started from
@@ -57,7 +58,7 @@ const MENU_HOLD: Duration = Duration::from_secs(2);
 const UNATTENDED: bool = option_env!("VERA20K_UPDATE_UNATTENDED").is_some();
 
 /// Where [`Offer::NewKey`] sends the player.
-const GITHUB_RELEASES: &str = "https://github.com/YuriPlanet/vera20k/releases";
+const GITHUB_RELEASES: &str = "https://github.com/Yanami-manba/iron-sandbox/releases";
 
 /// Host effect requested by [`poll`].
 #[derive(Clone, Copy)]
@@ -456,30 +457,10 @@ fn advance(
 }
 
 fn start(asked: bool) -> Result<Phase, &'static str> {
-    if option_env!("VERA20K_COMMIT").is_none_or(str::is_empty) {
-        return Err("VERA:UpdateFromSource");
-    }
-    let (Some(platform), Some(package)) = (manifest::platform(), install::package()) else {
-        return Err("VERA:UpdateNotInstalled");
-    };
-    let (sender, result) = mpsc::channel();
-    let spawned = std::thread::Builder::new()
-        .name("vera-update-check".into())
-        .spawn(move || {
-            let _ = sender.send(fetch::check(Version::current(), platform));
-        });
-    match spawned {
-        Ok(_) => Ok(Phase::Checking {
-            package,
-            result,
-            asked,
-            menu_hold: None,
-        }),
-        Err(error) => {
-            log::warn!("Updater: cannot start the check: {error}");
-            Err(CHECK_FAILED)
-        }
-    }
+    // IronSandbox is an offline-only derivative: never spawn remote update
+    // check threads or probe upstream installer manifests.
+    let _ = asked;
+    Err("VERA:UpdateNotInstalled")
 }
 
 const CHECK_FAILED: &str = "VERA:UpdateCheckFailed";

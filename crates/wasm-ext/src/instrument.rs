@@ -263,6 +263,31 @@ pub(crate) fn rewrite(bytes: &[u8], max_pages: u64) -> Result<Rewritten, String>
                 wrote_exports = true;
                 continue;
             }
+            Payload::TableSection(reader) => {
+                let mut section = wasm_encoder::TableSection::new();
+                for table in reader.clone() {
+                    let table = table.map_err(err)?;
+                    let max_elems = crate::module::MAX_TABLE_ELEMENTS;
+                    if table.ty.initial > max_elems {
+                        return Err(format!(
+                            "table starts at {} elements, limit {max_elems}",
+                            table.ty.initial
+                        ));
+                    }
+                    let element_type = reencoder
+                        .ref_type(table.ty.element_type)
+                        .map_err(|e| format!("{e}"))?;
+                    section.table(wasm_encoder::TableType {
+                        element_type,
+                        minimum: table.ty.initial,
+                        maximum: Some(table.ty.maximum.map_or(max_elems, |m| m.min(max_elems))),
+                        table64: false,
+                        shared: false,
+                    });
+                }
+                out.section(&section);
+                continue;
+            }
             Payload::MemorySection(reader) => {
                 let mut section = wasm_encoder::MemorySection::new();
                 for memory in reader.clone() {

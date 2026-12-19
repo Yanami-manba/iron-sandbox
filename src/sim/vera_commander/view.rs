@@ -36,7 +36,8 @@ pub(crate) struct Own {
     pub cell: (u16, u16),
     pub hp: i32,
     pub mission: Option<MissionType>,
-    /// A member of a team (a map's own AI team): not the commander's.
+    /// A member of a team (a map's own AI team) or staged Chrono ambush grid:
+    /// not the commander's.
     pub in_team: bool,
     pub category: EntityCategory,
     pub ammo_full: bool,
@@ -292,7 +293,7 @@ impl View {
         let interner = sim.interner();
         let houses = sim.houses();
         let house = houses.get(&owner)?;
-        let relations = Relations::new(sim, owner);
+        let relations = Relations::new(sim, rules, owner);
         // Heights above the ground, read without touching the map's shared
         // query state.
         let cells = sim
@@ -305,11 +306,12 @@ impl View {
         };
         let mut own = Vec::new();
         let mut allies = Vec::new();
+        let owner_preset = super::army::strikes::active_doctrine_preset(sim, rules, owner);
         let civilian_owner = if garrisons {
             crate::sim::commander_bridge::civilian_house(sim, rules).filter(|id| {
                 houses
                     .get(id)
-                    .is_some_and(|house| house.multiplay_passive())
+                    .is_some_and(|house| Relations::house_is_effective_passive(house, sim.interner(), rules))
             })
         } else {
             None
@@ -366,7 +368,16 @@ impl View {
                 cell,
                 hp: entity.health.current(),
                 mission: entity.mission.effective().known(),
-                in_team: crate::sim::commander_bridge::in_team(sim, entity.stable_id()),
+                in_team: crate::sim::commander_bridge::in_team(sim, entity.stable_id())
+                    || sim.is_general_ai_special_controlled_unit_with_preset(
+                        entity.stable_id(),
+                        owner_preset,
+                    )
+                    || owner_preset.is_some_and(|preset| {
+                        preset
+                            .ext
+                            .is_special_micro_aircraft(interner.resolve(entity.type_ref()))
+                    }),
                 category: entity.category(),
                 ammo_full: entity
                     .ammo()
@@ -447,6 +458,9 @@ impl View {
         let fog = sim.fog();
         let alliances = sim.house_alliances();
         let binary_frame = session.binary_frame();
+        let is_helper_ai = sim.trainer_is_helper_ai_house_id(owner);
+        let playfield_bounds = sim.playfield_bounds();
+        let resolved_terrain = sim.resolved_terrain();
         let hits = crate::sim::parallel::filter_map_indices(slot_count, |idx| {
             let object = entities.live_slot(idx)?;
             let ent_owner = object.owner();
@@ -459,11 +473,30 @@ impl View {
             }
             let cell = (entity.position.rx(), entity.position.ry());
             let allied = relations.allied(ent_owner);
+            // Ignore hidden off-map campaign structures/units outside `LocalSize`
+            // playfield bounds so neither air wings nor ground waves lock onto
+            // unreachable off-map power/dummy actors.
+            if !allied
+                && playfield_bounds.is_some()
+                && !crate::sim::cell_rect::cell_is_in_playfield_height_aware(
+                    (i32::from(cell.0), i32::from(cell.1)),
+                    playfield_bounds,
+                    resolved_terrain,
+                )
+            {
+                return None;
+            }
             let in_sight = sight.sees(cell);
-            let explored_landmark_possible = !fog_of_war
-                && memory.is_some_and(|mem| mem.is_explored(cell) || mem.seen_frame(cell) > 0)
-                && !sight.in_hostile_gap(cell);
-            if !allied && !in_sight && !explored_landmark_possible {
+            let mut explored_landmark_possible: Option<bool> = None;
+            let mut check_explored_landmark = || -> bool {
+                *explored_landmark_possible.get_or_insert_with(|| {
+                    !fog_of_war
+                        && memory
+                            .is_some_and(|mem| mem.is_explored(cell) || mem.seen_frame(cell) > 0)
+                        && !sight.in_hostile_gap(cell)
+                })
+            };
+            if !allied && !in_sight && fog_of_war {
                 return None;
             }
             let profile = profiles.get(entity.type_ref())?;
@@ -484,7 +517,7 @@ impl View {
                     seen: None,
                 });
             }
-            let known = in_sight || (landmark && explored_landmark_possible);
+            let known = in_sight || (landmark && check_explored_landmark());
             if !known
                 || !crate::sim::commander_bridge::object_visible_on_known_cell(
                     sim, entity, rules, owner,
@@ -500,6 +533,15 @@ impl View {
                 });
             }
             let sid = entity.stable_id();
+            if is_helper_ai && sim.trainer_is_entity_protected(sid) {
+                return allied_obj.map(|allied| OtherHit {
+                    allied: Some(allied),
+                    tech: None,
+                    hut_candidate: None,
+                    neutral_garrison: None,
+                    seen: None,
+                });
+            }
             let tech = (profile.capturable_tech && !allied).then_some((sid, cell));
             let hut_candidate = profile.bridge_hut.then_some((sid, cell));
             let neutral_garrison = (in_sight
@@ -511,7 +553,16 @@ impl View {
                         crate::sim::commander_bridge::garrison_passes_ownership(sim, entity, ty)
                     }))
             .then_some((sid, cell));
-            let seen = (in_sight && enemy).then(|| Seen {
+            let combat_targetable = !profile.bridge_hut
+                && interner
+                    .object_type(entity.type_ref(), rules)
+                    .is_none_or(|ty| {
+                        !ty.bridge_repair_hut
+                            && !ty.immune
+                            && ty.legal_target
+                            && !ty.invisible_in_game
+                    });
+            let seen = (in_sight && enemy && combat_targetable).then(|| Seen {
                 id: sid,
                 owner: ent_owner,
                 type_id: entity.type_ref(),
@@ -582,7 +633,6 @@ impl View {
             .ai_rules(rules)
             .vera_brain_tuning()
             .is_some_and(|t| t.next_gen);
-        let starts = start_places(sim, owner, coordinated);
         // RA2 Mode keeps cell (0,0) as a house's centre when no passable
         // cell lies near its buildings, as game.exe does; the commander
         // reads that as no centre, as Yuri's Revenge's projection gives.
@@ -596,7 +646,7 @@ impl View {
             })
             .or_else(|| own.first().map(|object| object.cell))?;
         neutral_garrisons.sort_by_key(|&(id, cell)| (distance_sq(cell, base_center), id));
-        let mut starts = starts;
+        let mut starts = start_places(sim, rules, owner, coordinated, &relations, base_center);
         // The house's own start place first.
         if let Some(index) =
             (0..starts.len()).min_by_key(|&index| distance_sq(starts[index], base_center))
@@ -727,6 +777,26 @@ impl View {
             if object.seen == frame {
                 return true;
             }
+            // If an enemy object (building or mobile unit) was captured or
+            // mind-controlled into our own/visible-allied force, drop the stale
+            // enemy sighting without crediting a permanent destruction kill.
+            if let Some(entity) = sim.entities().get(id)
+                && entity.is_alive()
+                && !entity.in_limbo()
+                && (entity.owner() == self.owner
+                    || (sim.house_alliances().is_allied(
+                        sim.interner(),
+                        self.owner,
+                        entity.owner(),
+                    ) && self
+                        .sight
+                        .sees((entity.position.rx(), entity.position.ry()))))
+            {
+                if object.building {
+                    forgotten.push((object.type_id, object.cell));
+                }
+                return false;
+            }
             // Its cell well in sight and it not seen there: a building is
             // gone. Keep a missing mobile unit as a last sighting unless we
             // witnessed its death or captured it.
@@ -735,7 +805,8 @@ impl View {
                     .iter()
                     .any(|&(cell, reach)| distance_sq(cell, object.cell) <= reach * reach);
             if object.building {
-                if in_sight {
+                let building_seen_clear = in_sight || self.sight.sees(object.cell);
+                if building_seen_clear {
                     forgotten.push((object.type_id, object.cell));
                     // Real witnessed building kills (including `YAREFN`) are
                     // credited and removed by `credit_witnessed_kills`, as
@@ -750,29 +821,7 @@ impl View {
                         destroyed_at.push(object.cell);
                     }
                 }
-                return !in_sight;
-            }
-            // Real mobile unit deaths are credited by
-            // `credit_witnessed_kills` when fairly seen, as they happen or
-            // at the end of the object pass; never infer death from
-            // `entities.get(id) == None` here (that would leak fogged/gapped
-            // deaths or fake-credit morphs like MCV/SMIN deploy). If an enemy
-            // unit was captured or mind-controlled into our own/visible-allied
-            // force, drop the stale enemy sighting without crediting a
-            // permanent kill (temporary mind control can revert).
-            if let Some(entity) = sim.entities().get(id)
-                && entity.is_alive()
-                && !entity.in_limbo()
-                && (entity.owner() == self.owner
-                    || (sim.house_alliances().is_allied(
-                        sim.interner(),
-                        self.owner,
-                        entity.owner(),
-                    ) && self
-                        .sight
-                        .sees((entity.position.rx(), entity.position.ry()))))
-            {
-                return false;
+                return !building_seen_clear;
             }
             if in_sight {
                 object.lost = true;
@@ -813,8 +862,128 @@ impl View {
 
 /// Use the public map markers, including extended maps. A mutual teammate
 /// can announce its own start. Never narrow the search to occupied enemy slots.
-fn start_places(sim: &Simulation, owner: InternedId, coordinated: bool) -> Vec<(u16, u16)> {
+///
+/// For offline dynamic sandbox AIs on campaign maps (where `mp_start_waypoints` is empty
+/// and `[Waypoints] 0..7` are scripted mission triggers often sitting inside the player's
+/// own base or map edge), derive opponent start markers from the in-playfield centroids
+/// of active hostile houses' live structures so rally/scout/navy aim at real enemy fronts.
+fn start_places(
+    sim: &Simulation,
+    rules: &crate::rules::ruleset::RuleSet,
+    owner: InternedId,
+    coordinated: bool,
+    relations: &Relations<'_>,
+    base_center: (u16, u16),
+) -> Vec<(u16, u16)> {
     let session = sim.session();
+    let is_campaign =
+        session.game_mode() == crate::sim::scenario_session::ScenarioGameMode::Campaign;
+    // On real campaign maps, the desktop loader populates `mp_start_waypoints` from raw
+    // `[Waypoints] 0..7` (which are scripted mission triggers often inside the player's
+    // own base or map edge). Run dynamic-AI campaign derivation BEFORE reading
+    // `mp_start_waypoints` so rally/scout/navy always aim at real hostile fronts.
+    if sim.trainer_is_dynamic_ai_house(owner)
+        && (is_campaign || session.mp_start_waypoints().is_empty())
+    {
+        let playfield_bounds = sim.playfield_bounds();
+        let resolved_terrain = sim.resolved_terrain();
+        let mut enemy_struct_sums: std::collections::BTreeMap<InternedId, (i64, i64, i64)> =
+            std::collections::BTreeMap::new();
+        let mut enemy_unit_sums: std::collections::BTreeMap<InternedId, (i64, i64, i64)> =
+            std::collections::BTreeMap::new();
+        let enemy_houses: Vec<InternedId> = sim
+            .houses()
+            .order()
+            .iter()
+            .copied()
+            .filter(|&other| {
+                other != owner && !relations.allied(other) && relations.enemy(other)
+            })
+            .collect();
+        let accumulate = |ent_owner: InternedId,
+                              entity: &crate::sim::game_entity::GameEntity,
+                              sums: &mut std::collections::BTreeMap<InternedId, (i64, i64, i64)>| {
+            if !entity.is_alive() || entity.in_limbo() || entity.death.is_dying() {
+                return;
+            }
+            if sim
+                .interner()
+                .object_type(entity.type_ref(), rules)
+                .is_some_and(|bt| {
+                    bt.wall
+                        || bt.invisible_in_game
+                        || (bt.capturable && bt.needs_engineer)
+                        || bt.insignificant
+                        || bt.bridge_repair_hut
+                        || bt.immune
+                        || !bt.legal_target
+                })
+            {
+                return;
+            }
+            let rx = entity.position.rx();
+            let ry = entity.position.ry();
+            if playfield_bounds.is_some()
+                && !crate::sim::cell_rect::cell_is_in_playfield_height_aware(
+                    (i32::from(rx), i32::from(ry)),
+                    playfield_bounds,
+                    resolved_terrain,
+                )
+            {
+                return;
+            }
+            let entry = sums.entry(ent_owner).or_insert((0, 0, 0));
+            entry.0 += i64::from(rx);
+            entry.1 += i64::from(ry);
+            entry.2 += 1;
+        };
+        // Fast path: scan hostile owned structures first (skips ~90% mobile entities).
+        for &enemy_owner in &enemy_houses {
+            for &id in sim
+                .entities()
+                .owned_ids(enemy_owner, EntityCategory::Structure)
+            {
+                if let Some(entity) = sim.entities().get(id) {
+                    accumulate(enemy_owner, entity, &mut enemy_struct_sums);
+                }
+            }
+        }
+        // Only fall back to mobile units when no hostile structures remain.
+        if enemy_struct_sums.is_empty() {
+            for &enemy_owner in &enemy_houses {
+                for cat in [
+                    EntityCategory::Unit,
+                    EntityCategory::Infantry,
+                    EntityCategory::Aircraft,
+                ] {
+                    for &id in sim.entities().owned_ids(enemy_owner, cat) {
+                        if let Some(entity) = sim.entities().get(id) {
+                            accumulate(enemy_owner, entity, &mut enemy_unit_sums);
+                        }
+                    }
+                }
+            }
+        }
+        let chosen_sums = if !enemy_struct_sums.is_empty() {
+            enemy_struct_sums
+        } else {
+            enemy_unit_sums
+        };
+        let mut enemy_centers: Vec<(u16, u16)> = chosen_sums
+            .into_values()
+            .filter(|&(_, _, count)| count > 0)
+            .map(|(sx, sy, count)| ((sx / count) as u16, (sy / count) as u16))
+            .filter(|&cell| cell != (0, 0) && cell != base_center)
+            .collect();
+        enemy_centers.sort_by_key(|&cell| (distance_sq(cell, base_center), cell));
+        enemy_centers.dedup();
+        if is_campaign || !enemy_centers.is_empty() {
+            let mut result = Vec::with_capacity(enemy_centers.len() + 1);
+            result.push(base_center);
+            result.extend(enemy_centers);
+            return result;
+        }
+    }
     if coordinated && !session.mp_start_waypoints().is_empty() {
         return session
             .mp_start_waypoints()
@@ -857,7 +1026,7 @@ fn occupants<'a>(
 
 /// How a house stands to every house, asked once a think rather than of
 /// every object's owner.
-struct Relations<'a> {
+pub(crate) struct Relations<'a> {
     alliances: &'a crate::sim::house_diplomacy::HouseAlliances,
     interner: &'a crate::sim::intern::StringInterner,
     owner: InternedId,
@@ -873,13 +1042,27 @@ impl<'a> Relations<'a> {
     const ALLIED: u8 = 2;
     const ENEMY: u8 = 4;
 
-    fn new(sim: &'a Simulation, owner: InternedId) -> Self {
+    pub(crate) fn house_is_effective_passive(
+        other: &crate::sim::house_state::HouseState,
+        interner: &crate::sim::intern::StringInterner,
+        rules: &crate::rules::ruleset::RuleSet,
+    ) -> bool {
+        other.multiplay_passive()
+            || other
+                .country()
+                .is_some_and(|c| rules.country_or_parent_multiplay_passive(interner.resolve(c)))
+            || rules.country_or_parent_multiplay_passive(interner.resolve(other.house_type_id()))
+            || rules.country_or_parent_multiplay_passive(interner.resolve(other.name()))
+    }
+
+    fn new(sim: &'a Simulation, rules: &crate::rules::ruleset::RuleSet, owner: InternedId) -> Self {
         let mut enemies = Vec::new();
         let mut by_house = Vec::new();
+        let interner = sim.interner();
         for (&id, other) in sim.houses().iter() {
-            let allied = sim.house_alliances().is_allied(sim.interner(), owner, id);
-            let enemy =
-                id != owner && !other.multiplay_passive() && !other.is_defeated() && !allied;
+            let allied = sim.house_alliances().is_allied(interner, owner, id);
+            let passive = Self::house_is_effective_passive(other, interner, rules);
+            let enemy = id != owner && !passive && !other.is_defeated() && !allied;
             if enemy {
                 enemies.push(id);
             }
@@ -975,5 +1158,118 @@ mod tests {
         overflow.add((500, 500), 5);
         assert!(overflow.reach((503, 504)));
         assert!(!overflow.reach((506, 500)));
+    }
+
+    #[test]
+    fn parent_country_multiplay_passive_is_not_treated_as_enemy() {
+        let ini = "\
+[Countries]
+0=Americans
+1=Special
+2=Special2
+[Sides]
+GDI=Americans
+Neutral=Special,Special2
+[Americans]
+Side=GDI
+[Special]
+Side=Neutral
+MultiplayPassive=yes
+[Special2]
+Side=Neutral
+ParentCountry=Special
+";
+        let rules = crate::rules::ruleset::RuleSet::from_ini(
+            &crate::rules::ini_parser::IniFile::from_str(ini),
+        )
+        .expect("rules");
+        assert!(rules.country_multiplay_passive("Special"));
+        assert!(!rules.country_multiplay_passive("Special2"));
+        assert!(rules.country_or_parent_multiplay_passive("Special2"));
+
+        let mut sim = Simulation::with_seed(1);
+        let us = sim.interner_mut_for_test().intern("Americans");
+        let sp2 = sim.interner_mut_for_test().intern("Special2");
+        sim.houses_mut_for_test().register(
+            crate::sim::house_state::HouseState::new(us, 0, Some(us), false, 10_000, 10),
+        );
+        let h_sp2 =
+            crate::sim::house_state::HouseState::new(sp2, 1, Some(sp2), false, 0, 10);
+        assert!(!h_sp2.multiplay_passive());
+        sim.houses_mut_for_test().register(h_sp2);
+
+        let relations = Relations::new(&sim, &rules, us);
+        assert!(
+            !relations.enemy(sp2),
+            "Special2 inheriting ParentCountry=Special (MultiplayPassive=yes) must not be treated as an enemy"
+        );
+    }
+
+    #[test]
+    fn enemy_bridge_repair_hut_is_excluded_from_combat_seen_targets() {
+        let ini = "\
+[Countries]
+0=Americans
+1=Russians
+[Sides]
+Allied=Americans
+Soviet=Russians
+[Americans]
+Side=Allied
+[Russians]
+Side=Soviet
+[BuildingTypes]
+0=GACNST
+1=CABHUT
+2=NAPOWR
+[GACNST]
+Strength=1000
+Foundation=2x2
+Sight=10
+Owner=Americans
+[CABHUT]
+Strength=200
+Foundation=1x1
+BridgeRepairHut=yes
+Immune=yes
+LegalTarget=no
+Insignificant=yes
+Owner=Russians
+[NAPOWR]
+Strength=600
+Foundation=2x2
+Owner=Russians
+";
+        let rules = crate::rules::ruleset::RuleSet::from_ini(
+            &crate::rules::ini_parser::IniFile::from_str(ini),
+        )
+        .expect("rules");
+        let mut sim = Simulation::with_seed(1);
+        let us = sim.interner_mut_for_test().intern("Americans");
+        let ru = sim.interner_mut_for_test().intern("Russians");
+        sim.houses_mut_for_test().register(
+            crate::sim::house_state::HouseState::new(us, 0, Some(us), false, 10_000, 10),
+        );
+        sim.houses_mut_for_test().register(
+            crate::sim::house_state::HouseState::new(ru, 1, Some(ru), false, 10_000, 10),
+        );
+        let _ = sim.spawn_object("GACNST", "Americans", 10, 10, 0, &rules);
+        let hut_id = sim
+            .spawn_object("CABHUT", "Russians", 12, 10, 0, &rules)
+            .expect("spawn CABHUT");
+        let powr_id = sim
+            .spawn_object("NAPOWR", "Russians", 14, 10, 0, &rules)
+            .expect("spawn NAPOWR");
+
+        let profiles = Profiles::new(sim.interner(), &rules);
+        let view = View::read(&sim, &rules, &profiles, us, false, false).expect("view");
+        assert!(
+            view.seen.iter().all(|s| s.id != hut_id),
+            "enemy-owned BridgeRepairHut must never enter combat view.seen"
+        );
+        assert!(
+            view.seen.iter().any(|s| s.id == powr_id),
+            "ordinary enemy structure must still appear in combat view.seen"
+        );
     }
 }

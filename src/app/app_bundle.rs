@@ -1,3 +1,4 @@
+// Modified for IronSandbox (2026-12-17) — GPLv3-only
 //! Starting VERA20k from its macOS app bundle or its Linux AppImage.
 //!
 //! Finder starts an app in `/`, and the bundle can be read-only: a mounted disk
@@ -716,7 +717,7 @@ mod first_launch {
                 // closing the window do.
                 Some(DialogTool::Zenity) => {
                     let output = Command::new("zenity")
-                        .args(["--question", "--no-wrap", "--no-markup", "--title=VERA20k"])
+                        .args(["--question", "--no-wrap", "--no-markup", "--title=IronSandbox"])
                         .arg(format!("--text={question}"))
                         .arg(format!("--ok-label={}", text.use_folder))
                         .arg(format!("--cancel-label={}", text.quit))
@@ -734,7 +735,7 @@ mod first_launch {
                 }
                 Some(DialogTool::Kdialog) => {
                     let status = Command::new("kdialog")
-                        .args(["--title", "VERA20k", "--yes-label", &text.use_folder])
+                        .args(["--title", "IronSandbox", "--yes-label", &text.use_folder])
                         .args([
                             "--no-label",
                             &text.choose_another,

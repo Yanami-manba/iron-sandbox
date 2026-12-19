@@ -1,3 +1,4 @@
+// Modified for IronSandbox (2026-12-17) — GPLv3-only
 //! `LiveService`'s own operations: opening the lobby worker, sending and
 //! retrying commands, and the finish, leave, logout, relay-renewal and report
 //! bookkeeping the service keeps for its visit.
@@ -47,16 +48,26 @@ impl LiveService {
     pub fn open(service_url: Option<&str>, build_version: String) -> Result<Self> {
         #[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
         let lobby = match service_url {
-            Some(url) => url.to_owned(),
+            Some(url) => {
+                anyhow::ensure!(
+                    !crate::app::lobby_http::is_blocked_upstream_host(url),
+                    "IronSandbox 非官方单机衍生版已禁用上游官方在线大厅连接"
+                );
+                url.to_owned()
+            }
             None => lobby_base_url()?,
         }
         .trim_end_matches('/')
         .to_owned();
         #[cfg(all(feature = "wasm-net", target_arch = "wasm32", target_os = "unknown"))]
-        let lobby = service_url
-            .unwrap_or(DEFAULT_LOBBY_URL)
-            .trim_end_matches('/')
-            .to_owned();
+        let lobby = {
+            let candidate = service_url.unwrap_or(DEFAULT_LOBBY_URL).trim_end_matches('/');
+            anyhow::ensure!(
+                !crate::app::lobby_http::is_blocked_upstream_host(candidate),
+                "IronSandbox 非官方单机衍生版已禁用上游官方在线大厅连接"
+            );
+            candidate.to_owned()
+        };
         let (requests, input) = mpsc::channel();
         let (output, responses) = mpsc::channel();
         let stopping = Arc::new(AtomicBool::new(false));

@@ -275,7 +275,37 @@ pub fn cell_revealed(
     // Standard YR has FogOfWar=false; current sight is not an extra gate.
     cells.map_or_else(
         || fog.is_cell_revealed(viewer, cell.0, cell.1),
-        |cells| !crate::sim::vision::cell_is_shrouded(fog, cells, viewer, cell),
+        |cells| {
+            if !crate::sim::vision::cell_is_shrouded(fog, cells, viewer, cell) {
+                return true;
+            }
+            // Northern/upper-border elevated cliffs (`level > 0`) can project
+            // their height-shifted shroud lattice `(rx - shift, ry - shift)`
+            // outside the isometric diamond onto `Dummy` cells while `cell`
+            // itself is a real, revealed map cell. Fall back to `cell`'s own
+            // revealed flag ONLY when the shroud lattice has zero `Real` cells,
+            // preserving all interior `click_shroud.json` oracle vectors.
+            let grid = cells.terrain();
+            if grid
+                .native_fixed_cell_index(cell.0 as i16, cell.1 as i16)
+                .is_some()
+            {
+                let (first, next) = crate::sim::vision::cell_shroud_lattice(grid, cell);
+                let has_real_lattice_cell = matches!(
+                    first,
+                    crate::map::cell_index::NativeCellIdentity::Real(_)
+                ) || next.is_some_and(|next| {
+                    matches!(
+                        next,
+                        crate::map::cell_index::NativeCellIdentity::Real(_)
+                    )
+                });
+                if !has_real_lattice_cell {
+                    return fog.is_cell_revealed(viewer, cell.0, cell.1);
+                }
+            }
+            false
+        },
     )
 }
 

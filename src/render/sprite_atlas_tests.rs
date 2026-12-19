@@ -1383,3 +1383,60 @@ fn a_4x_picture_is_paged_at_game_pixels_and_streams_its_resolution() {
     assert!(file.0.eq_ignore_ascii_case("PICBIG.png"));
     assert_eq!((source.canvas, source.scale), ([2, 2], 4));
 }
+
+#[test]
+fn building_anim_high_offset_static_upgrade_frames_stay_resident_in_atlas() {
+    let directory = StoredFrameTestDirectory::new();
+    std::fs::write(directory.0.join("YGUGRD_D.SHP"), raw_shp(&[([2, 2], 1); 24]))
+        .expect("write 24-frame upgrade animation SHP");
+    let assets = AssetManager::from_loose_root_for_test(&directory.0);
+    let art = ArtRegistry::from_ini(&crate::rules::ini_parser::IniFile::from_str(
+        "[YAUGRD_D]\nImage=YGUGRD_D\nStart=21\nLoopStart=21\nLoopEnd=21\nLoopCount=-1\nShadow=no\n\
+         [YAUGRD_DD]\nImage=YGUGRD_D\nStart=22\nLoopStart=22\nLoopEnd=22\nLoopCount=-1\nShadow=no\n",
+    ));
+    let mut needed = HashSet::new();
+    let mut counts = HashMap::new();
+    let mut files = HashMap::new();
+    register_building_anim(
+        &mut needed,
+        &mut counts,
+        &mut files,
+        &assets,
+        &art,
+        "YAUGRD_D",
+        21,
+        HouseColorIndex(1),
+        "tem",
+        "TEMPERATE",
+        None,
+    );
+    register_building_anim(
+        &mut needed,
+        &mut counts,
+        &mut files,
+        &assets,
+        &art,
+        "YAUGRD_DD",
+        22,
+        HouseColorIndex(1),
+        "tem",
+        "TEMPERATE",
+        None,
+    );
+    assert_eq!(counts["YAUGRD_D"], (22, 24));
+    assert_eq!(counts["YAUGRD_DD"], (23, 24));
+    assert!(needed.contains(&ShpSpriteKey {
+        palette_context: ShpPaletteContext::AnimScheme,
+        type_id: "YAUGRD_D".into(),
+        facing: 0,
+        frame: 21,
+        house_color: HouseColorIndex(1),
+    }));
+    assert!(needed.contains(&ShpSpriteKey {
+        palette_context: ShpPaletteContext::AnimScheme,
+        type_id: "YAUGRD_DD".into(),
+        facing: 0,
+        frame: 22,
+        house_color: HouseColorIndex(1),
+    }));
+}

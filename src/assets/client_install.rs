@@ -124,6 +124,14 @@ pub struct ClientInstall {
     /// with no usable missions keeps its own empty list.
     pub campaigns: Option<Vec<ClientCampaign>>,
     pub theme: ClientTheme,
+    /// Canonical root folder this client catalog was discovered from (used to
+    /// resolve loose campaign missions even when `mod_folder` is `None`).
+    pub root: PathBuf,
+    /// Whether this client catalog is authoritative for Skirmish modes, map
+    /// rosters, RMG gating, and client map-code injection. True for explicitly
+    /// selected client packages; false for auto-probed standalone suffix roots
+    /// that only borrow campaign/theme discovery.
+    pub owns_skirmish: bool,
 }
 
 /// Optional launcher artwork for equivalent VERA screens.
@@ -150,6 +158,18 @@ pub struct ClientMode {
 }
 
 impl ClientInstall {
+    /// True when this client catalog owns Skirmish mode filtering, map
+    /// enumeration, RMG suppression, and map-code injection.
+    pub fn skirmish_authoritative(&self) -> bool {
+        self.owns_skirmish
+    }
+
+    /// Validated root folder containing this client catalog's loose campaign
+    /// files, if known.
+    pub fn campaign_root(&self) -> Option<&Path> {
+        (!self.root.as_os_str().is_empty()).then_some(self.root.as_path())
+    }
+
     /// None means there is no recognized launcher catalog in the folder.
     pub fn read(root: &Path) -> Result<Option<Self>, String> {
         Ok(Self::read_with_resource_dlls(root)?.0)
@@ -158,7 +178,33 @@ impl ClientInstall {
     pub fn read_with_resource_dlls(root: &Path) -> Result<(Option<Self>, ResourceDlls), String> {
         let root = canonical(root)?;
         let Some(definitions) = resolve_file(&root, "Resources/ClientDefinitions.ini")? else {
-            return Ok((None, ResourceDlls::All));
+            // Even without `Resources/ClientDefinitions.ini`, allow standalone authored
+            // `INI/BattleClient.ini` / `INI/Battle.ini` / `CampaignStory.ini` discovery
+            // (plus any companion loose `Missions/` / `Custom_Missions/`) while keeping
+            // Skirmish non-authoritative. A vanilla/classic folder with only loose
+            // `Missions/` and no authored client catalog returns `None` so native
+            // `battle*.ini` and classic RA2 probing remain untouched.
+            let empty_defs = ClientIni(BTreeMap::new());
+            let campaigns = campaigns::read(&root, &empty_defs, None, false).unwrap_or_else(
+                |error| {
+                    log::warn!("Skipping standalone campaign catalog: {error}");
+                    None
+                },
+            );
+            return match campaigns {
+                Some(rows) => Ok((
+                    Some(Self {
+                        maps: Vec::new(),
+                        modes: Vec::new(),
+                        campaigns: Some(rows),
+                        theme: ClientTheme::default(),
+                        root,
+                        owns_skirmish: false,
+                    }),
+                    ResourceDlls::All,
+                )),
+                None => Ok((None, ResourceDlls::All)),
+            };
         };
         let definitions = ClientIni::read(&definitions)?;
         let resource_dlls = ResourceDlls::from_launch(&definitions);
@@ -166,11 +212,15 @@ impl ClientInstall {
         let mut client = Self {
             maps: Vec::new(),
             modes: Vec::new(),
-            campaigns: campaigns::read(&root, &definitions, theme_dir).unwrap_or_else(|error| {
-                log::warn!("Skipping the client's campaign catalog: {error}");
-                Some(Vec::new())
-            }),
+            campaigns: campaigns::read(&root, &definitions, theme_dir, true).unwrap_or_else(
+                |error| {
+                    log::warn!("Skipping the client's campaign catalog: {error}");
+                    None
+                },
+            ),
             theme: read_theme(&root, theme_dir),
+            root: root.clone(),
+            owns_skirmish: true,
         };
         match client.read_multiplayer(&root, &definitions) {
             Ok(false) if client.campaigns.is_none() => return Ok((None, resource_dlls)),
@@ -209,8 +259,13 @@ impl ClientInstall {
             {
                 continue;
             }
-            let Some(mode) = read_mode(root, &catalog, name)? else {
-                continue;
+            let mode = match read_mode(root, &catalog, name) {
+                Ok(Some(mode)) => mode,
+                Ok(None) => continue,
+                Err(error) => {
+                    log::warn!("Skipping invalid client game mode {name}: {error}");
+                    continue;
+                }
             };
             modes.push(mode);
         }
@@ -223,8 +278,14 @@ impl ClientInstall {
             if name.is_empty() || unsupported(&catalog, name, false) {
                 continue;
             }
-            let map_path = resolve_file(root, &format!("{name}.{extension}"))?;
-            let Some(map_path) = map_path else { continue };
+            let map_path = match resolve_file(root, &format!("{name}.{extension}")) {
+                Ok(Some(path)) => path,
+                Ok(None) => continue,
+                Err(error) => {
+                    log::warn!("Skipping invalid client map path {name}: {error}");
+                    continue;
+                }
+            };
             let memberships = catalog.value(name, "GameModes").unwrap_or("Default");
             let game_modes: Vec<String> = memberships
                 .split(',')
@@ -263,8 +324,15 @@ impl ClientInstall {
             {
                 continue;
             }
+            let file_name = match relative_file_name(root, &map_path) {
+                Ok(file_name) => file_name,
+                Err(error) => {
+                    log::warn!("Skipping invalid relative client map path {name}: {error}");
+                    continue;
+                }
+            };
             maps.push(ClientMap {
-                file_name: relative_file_name(root, &map_path)?,
+                file_name,
                 display_name: catalog
                     .value(name, "Description")
                     .filter(|text| !text.is_empty())
@@ -488,19 +556,31 @@ pub fn resolve_client_file(root: &Path, name: &str) -> Result<Option<PathBuf>, S
 
 impl ClientInstall {
     pub fn loose_campaign(&self, name: &str) -> Option<&ClientCampaign> {
-        let name = name.replace('\\', "/");
+        let name = name.replace('\\', "/").to_lowercase();
         self.campaigns
             .as_ref()?
             .iter()
-            .find(|row| row.loose_scenario && row.scenario.eq_ignore_ascii_case(&name))
+            .find(|row| row.loose_scenario && row.scenario.to_lowercase() == name)
     }
 }
 
 impl ClientCampaign {
     pub fn loose_path(&self, root: &Path) -> Result<PathBuf, String> {
-        match resolve_client_file(root, &self.scenario)? {
-            Some(path) if path == root.join(&self.scenario) => Ok(path),
-            _ => Err(format!(
+        let normalized = self.scenario.replace('\\', "/");
+        let base = canonical(root)?;
+        match resolve_file(&base, &normalized)? {
+            Some(resolved) => {
+                let rel = relative_file_name(&base, &resolved)?;
+                if rel.to_lowercase() == normalized.to_lowercase() {
+                    Ok(root.join(rel))
+                } else {
+                    Err(format!(
+                        "Launcher mission map {} has moved or is missing from the mod",
+                        self.scenario
+                    ))
+                }
+            }
+            None => Err(format!(
                 "Launcher mission map {} has moved or is missing from the mod",
                 self.scenario
             )),
@@ -597,7 +677,14 @@ impl ClientIni {
                     ));
                 }
                 ini.0.entry(section.clone()).or_default();
+            } else if line.starts_with('[') {
+                // Malformed section header (`[Broken`): drop active section so subsequent keys
+                // cannot silently overwrite keys in the preceding valid section.
+                section.clear();
             } else if let Some((key, value)) = line.split_once('=') {
+                if section.is_empty() {
+                    continue;
+                }
                 count += 1;
                 if count > MAX_ENTRIES {
                     return Err(format!(
@@ -877,6 +964,107 @@ mod tests {
                 max_players: Some(4)
             }]
         );
+        assert!(install.skirmish_authoritative());
+        assert!(install.campaign_root().is_some());
+    }
+
+    #[test]
+    fn standalone_battle_client_fallback_and_non_authoritative_skirmish_flag() {
+        let dir = TestDirectory::new("client-battle-client");
+        for name in ["Resources", "INI", "Missions"] {
+            std::fs::create_dir_all(dir.path().join(name)).unwrap();
+        }
+        std::fs::write(dir.path().join("Resources/ClientDefinitions.ini"), "[Settings]\n").unwrap();
+        std::fs::write(
+            dir.path().join("INI/BattleClient.ini"),
+            "[Battles]\n0=M1\n[M1]\nScenario=Missions\\solo.map\nDescription=Solo Op\n",
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("Missions/solo.map"), "[Basic]\nName=Solo\n").unwrap();
+        let mut install = ClientInstall::read(dir.path()).unwrap().unwrap();
+        let campaigns = install.campaigns.as_ref().expect("BattleClient fallback campaigns");
+        assert_eq!(campaigns.len(), 1);
+        assert_eq!(campaigns[0].scenario, "Missions/solo.map");
+        assert!(install.loose_campaign("Missions/solo.map").is_some());
+        install.owns_skirmish = false;
+        assert!(!install.skirmish_authoritative());
+        assert_eq!(install.campaign_root(), Some(canonical(dir.path()).unwrap().as_path()));
+    }
+
+    #[test]
+    fn phase3_client_install_edge_cases_standalone_bom_subfolders_and_case_rename() {
+        // 1. Standalone INI/BattleClient.ini WITHOUT Resources/ClientDefinitions.ini works (non-authoritative skirmish).
+        let dir = TestDirectory::new("client-standalone-no-defs");
+        for name in ["INI", "Missions/Allies", "Missions/Soviets"] {
+            std::fs::create_dir_all(dir.path().join(name)).unwrap();
+        }
+        std::fs::write(
+            dir.path().join("INI/BattleClient.ini"),
+            "[Battles]\n0=M1\n[M1]\nScenario=Missions\\Solo.map\nDescription=Primary Op\n",
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("Missions/Solo.map"), "[Basic]\nPlayer=Americans\n[Map]\n").unwrap();
+        // Two distinct loose maps sharing basename `01.map`, one with UTF-8 BOM + leading space!
+        std::fs::write(
+            dir.path().join("Missions/Allies/01.map"),
+            "\u{feff}  [Basic]\nName=Allies 01\nPlayer=Americans\n[Map]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("Missions/Soviets/01.map"),
+            "[Basic]\nName=Soviets 01\nPlayer=Russians\n[Map]\n",
+        )
+        .unwrap();
+        // Empty replacement `Player=` must disqualify a loose map.
+        std::fs::write(
+            dir.path().join("Missions/Soviets/empty_player.map"),
+            "[Basic]\nName=Bad\nPlayer=Russians\nPlayer=\n[Map]\n",
+        )
+        .unwrap();
+
+        let install = ClientInstall::read(dir.path()).unwrap().expect("standalone install");
+        assert!(!install.skirmish_authoritative());
+        let rows = install.campaigns.as_ref().unwrap();
+        assert!(rows.iter().any(|r| r.description == "Primary Op"));
+        assert!(rows.iter().any(|r| r.scenario.eq_ignore_ascii_case("Missions/Allies/01.map")));
+        assert!(rows.iter().any(|r| r.scenario.eq_ignore_ascii_case("Missions/Soviets/01.map")));
+        assert!(!rows.iter().any(|r| r.scenario.to_ascii_lowercase().contains("empty_player")));
+
+        // 2. Numbered bonus button must NOT suppress standalone BattleClient.ini primary campaign.
+        let dir2 = TestDirectory::new("client-bonus-plus-battleclient");
+        for name in ["Resources", "INI", "Missions"] {
+            std::fs::create_dir_all(dir2.path().join(name)).unwrap();
+        }
+        std::fs::write(
+            dir2.path().join("Resources/ClientDefinitions.ini"),
+            "[Settings]\nBattleFSFileName2=Bonus.ini\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir2.path().join("INI/Bonus.ini"),
+            "[Battles]\n0=B1\n[B1]\nScenario=Missions\\bonus.map\nDescription=Bonus Op\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir2.path().join("INI/BattleClient.ini"),
+            "[Battles]\n0=P1\n[P1]\nScenario=Missions\\primary.map\nDescription=Main Op\n",
+        )
+        .unwrap();
+        std::fs::write(dir2.path().join("Missions/bonus.map"), "[Basic]\nName=B\n").unwrap();
+        std::fs::write(dir2.path().join("Missions/primary.map"), "[Basic]\nName=P\n").unwrap();
+        let install2 = ClientInstall::read(dir2.path()).unwrap().unwrap();
+        let rows2 = install2.campaigns.as_ref().unwrap();
+        assert!(rows2.iter().any(|r| r.description == "Bonus Op"));
+        assert!(rows2.iter().any(|r| r.description == "Main Op"));
+
+        // 3. Case-only rename still resolves via `loose_path`.
+        let p1 = rows2.iter().find(|r| r.description == "Main Op").unwrap();
+        std::fs::rename(
+            dir2.path().join("Missions/primary.map"),
+            dir2.path().join("Missions/PRIMARY.map"),
+        )
+        .unwrap();
+        assert!(p1.loose_path(dir2.path()).is_ok());
     }
 
     #[test]
@@ -906,5 +1094,93 @@ mod tests {
             std::fs::write(&definitions, "[Settings]\nMPMapsPath=escape.ini\n").unwrap();
             assert_no_catalog();
         }
+    }
+
+    #[test]
+    fn phase3_r6_malformed_section_bad_map_entry_and_unicode_case_rename() {
+        let dir = TestDirectory::new("client-r6-fixes");
+        std::fs::create_dir_all(dir.path().join("Resources")).unwrap();
+        std::fs::create_dir_all(dir.path().join("INI")).unwrap();
+        std::fs::create_dir_all(dir.path().join("Maps")).unwrap();
+        std::fs::create_dir_all(dir.path().join("Missions")).unwrap();
+
+        // 1. Malformed `[Broken` section header must NOT let subsequent keys overwrite [Settings].
+        std::fs::write(
+            dir.path().join("Resources/ClientDefinitions.ini"),
+            "[Settings]\nMPMapsPath=INI/MPMaps.ini\n[Broken\nMPMapsPath=INI/missing.ini\n",
+        )
+        .unwrap();
+        // 2. One malformed escaping mode/map entry must NOT discard valid modes and maps.
+        std::fs::write(
+            dir.path().join("INI/MPMaps.ini"),
+            "[GameModes]\n0=Standard\n1=BadMode\n[Standard]\nUIName=Standard\nINIFiles=\n\
+             [BadMode]\nUIName=BadMode\nINIFiles=../outside.ini\n\
+             [MultiMaps]\n0=Maps/good\n1=../escape\n[Maps/good]\nDescription=Good Map\nGameModes=Standard\n\
+             [../escape]\nDescription=Bad Map\nGameModes=Standard\n",
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("Maps/good.map"), "[Basic]\nName=Good\n").unwrap();
+        // 3. Unicode case-only loose mission rename resolves cleanly.
+        std::fs::write(
+            dir.path().join("INI/BattleClient.ini"),
+            "[Battles]\n0=U1\n[U1]\nScenario=Missions/École.map\nDescription=Unicode Op\n",
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("Missions/école.map"), "[Basic]\nName=U\n").unwrap();
+
+        let install = ClientInstall::read(dir.path())
+            .expect("client read ok")
+            .expect("client present");
+        assert_eq!(install.maps.len(), 1, "valid map must survive sibling invalid map entry");
+        assert_eq!(install.maps[0].display_name.as_deref(), Some("Good Map"));
+        let u1 = install
+            .loose_campaign("Missions/ÉCOLE.map")
+            .expect("unicode case-insensitive loose_campaign lookup");
+        assert!(
+            u1.loose_path(dir.path()).is_ok(),
+            "unicode case-only loose_path must resolve"
+        );
+    }
+
+    #[test]
+    fn phase4_lookback_unauthored_loose_missions_do_not_hijack_vanilla_install() {
+        let dir = TestDirectory::new("client-unauthored-loose");
+        std::fs::create_dir_all(dir.path().join("Missions")).unwrap();
+        std::fs::write(
+            dir.path().join("Missions/extra.map"),
+            "[Basic]\nName=Loose Extra\nPlayer=Americans\n[Map]\n",
+        )
+        .unwrap();
+        assert_eq!(
+            ClientInstall::read(dir.path()).unwrap(),
+            None,
+            "folder with only loose Missions/ and no ClientDefinitions.ini or authored BattleClient.ini must not override vanilla battle*.ini"
+        );
+
+        // Malformed `[Broken` header in a loose map must leave [Basic] so keys after it
+        // cannot inject `Player=`.
+        let dir2 = TestDirectory::new("client-malformed-loose-header");
+        std::fs::create_dir_all(dir2.path().join("INI")).unwrap();
+        std::fs::create_dir_all(dir2.path().join("Missions")).unwrap();
+        std::fs::write(
+            dir2.path().join("INI/BattleClient.ini"),
+            "[Battles]\n0=M1\n[M1]\nScenario=Missions/ok.map\nDescription=Ok\n",
+        )
+        .unwrap();
+        std::fs::write(dir2.path().join("Missions/ok.map"), "[Basic]\nPlayer=Americans\n[Map]\n")
+            .unwrap();
+        std::fs::write(
+            dir2.path().join("Missions/broken.map"),
+            "[Basic]\nName=Broken\n[Malformed\nPlayer=Americans\n[Map]\n",
+        )
+        .unwrap();
+        let install = ClientInstall::read(dir2.path()).unwrap().unwrap();
+        let rows = install.campaigns.as_ref().unwrap();
+        assert!(
+            !rows
+                .iter()
+                .any(|r| r.scenario.to_ascii_lowercase().contains("broken")),
+            "keys following a malformed `[Malformed` header must not bleed into [Basic]"
+        );
     }
 }

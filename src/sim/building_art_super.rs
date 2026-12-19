@@ -105,7 +105,7 @@ fn own_charge_remaining(
     entity: &crate::sim::game_entity::GameEntity,
     object: &ObjectType,
 ) -> Option<i32> {
-    if !object.super_weapon_per_building {
+    if !object.super_weapon_per_building && !object.nuke_silo {
         return None;
     }
     let id = interner.get(object.super_weapon.as_deref()?)?;
@@ -361,8 +361,7 @@ pub(crate) fn update_super_weapon_anims(
         };
         let frame = session.binary_frame() as i32;
         vec![
-            object
-                .super_weapon_per_building
+            (object.super_weapon_per_building || object.nuke_silo)
                 .then(|| instance.building_charge_remaining(id, frame))
                 .flatten()
                 .unwrap_or_else(|| instance.charge_remaining(frame)),

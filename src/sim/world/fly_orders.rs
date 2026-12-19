@@ -90,6 +90,9 @@ impl Simulation {
         rules: &RuleSet,
         frame_effects: &mut FrameEffects<'_>,
     ) {
+        if !self.substrate.entities.contains(id) {
+            return;
+        }
         let Some(requested) = requested else {
             foot_null_destination(
                 self.playfield_bounds(),
@@ -178,6 +181,9 @@ impl Simulation {
             }
             None => Some(requested),
         };
+        if !self.substrate.entities.contains(id) {
+            return;
+        }
         aircraft_pad_departure(
             &mut self.substrate,
             &self.interner,
@@ -232,12 +238,7 @@ impl Simulation {
         if !admitted {
             return;
         }
-        let entity = self.substrate.entities.get_mut(id).unwrap();
-        crate::sim::mission::concrete_effects::represented_assign_destination(
-            entity,
-            Some(destination),
-        );
-        let coord = crate::sim::movement::nav_target_coordinate(
+        let Ok(coord) = crate::sim::movement::nav_target_coordinate(
             destination,
             Some(id),
             &self.substrate.entities,
@@ -245,8 +246,16 @@ impl Simulation {
             &self.terrain_objects,
             self.map.resolved_terrain.as_ref(),
             Some((rules, &self.interner)),
-        )
-        .expect("live aircraft NavCom coordinate");
+        ) else {
+            return;
+        };
+        let Some(entity) = self.substrate.entities.get_mut(id) else {
+            return;
+        };
+        crate::sim::mission::concrete_effects::represented_assign_destination(
+            entity,
+            Some(destination),
+        );
         aircraft_locomotor_move_to(
             self.playfield_bounds(),
             self.playfield_size_height(),
@@ -267,10 +276,12 @@ impl Simulation {
         );
         // Accepted Foot setter resets both timers even when Fly MoveTo refuses
         // (e.g. powered off). Retry count is preserved.
-        crate::sim::movement::movement_commands::accept_destination_timing(
-            DestinationTiming::from_rules(self.session.binary_frame(), rules),
-            self.substrate.entities.get_mut(id).unwrap(),
-        );
+        if let Some(entity) = self.substrate.entities.get_mut(id) {
+            crate::sim::movement::movement_commands::accept_destination_timing(
+                DestinationTiming::from_rules(self.session.binary_frame(), rules),
+                entity,
+            );
+        }
     }
 
     /// `0x0041AAE0..0x0041ACBE`: the class setter's dock handshake for
@@ -437,6 +448,9 @@ impl Simulation {
                 rules,
             );
             self.assign_aircraft_destination(id, None, rules, frame_effects);
+            if !self.substrate.entities.contains(id) {
+                return ControlFlow::Break(());
+            }
             let accepted = pad.filter(|&pad| {
                 radio::transmit(
                     self,
@@ -448,6 +462,9 @@ impl Simulation {
                     frame_effects,
                 ) == RadioResponse::Roger
             });
+            if !self.substrate.entities.contains(id) {
+                return ControlFlow::Break(());
+            }
             let mission = match accepted {
                 Some(pad) => {
                     radio::transmit(
@@ -518,10 +535,9 @@ fn aircraft_pad_departure(
     destination: Option<NavTargetRef>,
     rules: &RuleSet,
 ) {
-    let entity = substrate
-        .entities
-        .get(id)
-        .expect("aircraft destination owner");
+    let Some(entity) = substrate.entities.get(id) else {
+        return;
+    };
     let coord = ground_pose::position_world_coord(&entity.position);
     let bridge = resolved_terrain.is_some_and(|terrain| {
         let cell = terrain.native_cell_identity(((coord.x / 256) as i16, (coord.y / 256) as i16));
@@ -540,11 +556,12 @@ fn aircraft_pad_departure(
     let Some(pad) = pad else {
         return;
     };
-    let entity = substrate.entities.get_mut(id).unwrap();
-    let locomotor = entity
-        .locomotor
-        .as_mut()
-        .expect("aircraft destination owner has a locomotor");
+    let Some(entity) = substrate.entities.get_mut(id) else {
+        return;
+    };
+    let Some(locomotor) = entity.locomotor.as_mut() else {
+        return;
+    };
     if !locomotor.is_powered() {
         locomotor.power_on();
     }
@@ -591,10 +608,10 @@ pub(crate) fn aircraft_locomotor_move_to(
     coord: DriveCoord,
     rules: &RuleSet,
 ) {
-    let kind = substrate
-        .entities
-        .get(id)
-        .unwrap()
+    let Some(entity) = substrate.entities.get(id) else {
+        return;
+    };
+    let kind = entity
         .locomotor
         .as_ref()
         .map(|locomotor| locomotor.active_kind());
@@ -1257,5 +1274,25 @@ mod tests {
                 "{row}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod missing_owner_tests {
+    use super::*;
+    use crate::rules::ini_parser::IniFile;
+
+    #[test]
+    fn assign_aircraft_destination_ignores_missing_entity_without_panicking() {
+        let mut sim = Simulation::new();
+        let rules = RuleSet::from_ini(&IniFile::from_str("")).unwrap();
+        let mut effects = FrameEffects::empty();
+        sim.assign_aircraft_destination(
+            999_999,
+            Some(NavTargetRef::cell(10, 10)),
+            &rules,
+            &mut effects,
+        );
+        sim.assign_aircraft_destination(999_999, None, &rules, &mut effects);
     }
 }

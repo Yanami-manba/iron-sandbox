@@ -1,3 +1,4 @@
+// Modified for IronSandbox (2026-12-17) — GPLv3-only
 //! What the world's producers leave for the world, and the world's
 //! application of it: the anims' follow-ups
 //! ([`crate::sim::anim_class::AnimFollowUp`], held by the `AnimStore`), the
@@ -2525,9 +2526,12 @@ impl Simulation {
                 affects_tiberium,
                 origin,
             } => {
-                // The callee named a warhead the rules hold.
+                // `DamageNote::Area` backs direct `MapClass::DamageArea`
+                // (`0x00489280`) callers (TAction 42 `DoExplosionAt`, C4, and
+                // crates), which never invoke Ares `WarheadTypeExt::Detonate`
+                // (`EMPulse::CreateEMPulse`, `AttachEffect`, `IronCurtain`).
                 if let Some(warhead) = self.interner.warhead_type(origin.2, rules) {
-                    crate::sim::combat::world_receiver::apply_area_damage(
+                    crate::sim::combat::world_receiver::apply_damage_area(
                         self,
                         rules,
                         registry,

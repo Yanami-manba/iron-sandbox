@@ -1,3 +1,4 @@
+// Modified for IronSandbox (2026-12-17) — GPLv3-only
 //! GPU-independent effect assets used by authoritative match systems.
 //!
 //! Besides SHP frame counts, the catalog admits the loaded custom palette
@@ -372,14 +373,79 @@ pub fn anim_class_roots(rules: &RuleSet) -> Vec<String> {
         }
     };
     // The Ares roots below join only for Rules read the Ares way.
-    let ares_way = crate::rules::ares_switch::ares_way();
+    let ares_way = rules.ares() || crate::rules::ares_switch::ares_way();
     // Ares common Launch10033068..100330AA constructs SW.Animation through
     // the same AnimClass owner as other effects, even when it is hidden.
+    // Ares per-handler superweapon overrides (`Dominator.FirstAnim`/
+    // `.SecondAnim`/`.ControlAnim`, `Chronosphere.BlastSrc`/`.BlastDest`,
+    // `Nuke.PsiWarning`/`.TakeOff`, `Lightning.*`, `EMPulse.PulseBall`,
+    // plus DropPod locomotor anims) construct through the same AnimClass
+    // path; without binding them here, custom Ares superweapons (`Dominator.FirstAnim` / `SecondAnim` / `ControlAnim`) fail
+    // `spawn_anim_at_world` with `UnboundType` and skip their vortex/blast.
     if ares_way {
         for sw in rules.super_weapons.values() {
             if let Some(Some(animation)) = &sw.presentation.animation {
                 insert(animation);
             }
+            if let Some(metadata) = rules.super_weapon_metadata(&sw.id) {
+                let launch = metadata.launch();
+                let dominator = launch.dominator();
+                for name in [
+                    dominator.first_anim.as_ref().and_then(Option::as_deref),
+                    dominator.second_anim.as_ref().and_then(Option::as_deref),
+                    dominator.control_anim.as_ref().and_then(Option::as_deref),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    insert(name);
+                }
+                let chrono = launch.chronosphere();
+                for name in [
+                    chrono.blast_src.as_ref().and_then(Option::as_deref),
+                    chrono.blast_dest.as_ref().and_then(Option::as_deref),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    insert(name);
+                }
+                let nuke = launch.nuke();
+                for name in [
+                    nuke.psi_warning.as_deref(),
+                    nuke.take_off.as_ref().and_then(Option::as_deref),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    insert(name);
+                }
+                let lightning = launch.lightning();
+                if let Some(Some(name)) = &lightning.bolt_explosion {
+                    insert(name);
+                }
+                for list in [&lightning.clouds, &lightning.bolts, &lightning.debris]
+                    .into_iter()
+                    .flatten()
+                {
+                    for name in list {
+                        insert(name);
+                    }
+                }
+                if let Some(Some(name)) = &launch.emp_pulse().pulse_ball {
+                    insert(name);
+                }
+            }
+        }
+        let drop_pod = &rules.ares_drop_pod().locomotor;
+        for name in &drop_pod.anims {
+            insert(name);
+        }
+        if let Some(name) = drop_pod.puff.as_deref() {
+            insert(name);
+        }
+        if let Some(name) = drop_pod.atmosphere_entry.as_deref() {
+            insert(name);
         }
     }
     for warhead in rules.warheads_iter() {
@@ -937,5 +1003,41 @@ mod anim_class_root_tests {
                 .iter()
                 .all(|root| root != "NONE" && root != "<NONE>" && root != "UNREGISTERED")
         );
+    }
+
+    #[test]
+    fn roots_cover_ares_superweapon_handler_anims() {
+        let rules = {
+            let _ares = crate::rules::ares_switch::read_ares_way(true);
+            RuleSet::from_ini(&IniFile::from_str(
+                "[Animations]\n0=DOM_FIRST\n1=DOM_SECOND\n2=FCTRL\n3=CSRC\n4=CDST\n5=NWARN\n6=NTAKE\n\
+                 7=LCLOUD\n8=LBOLT\n9=LEXP\n10=LDEB\n11=EMPBALL\n\
+                 [SuperWeaponTypes]\n0=CustomDomSpecial\n1=CustomChrono\n2=CustomNuke\n\
+                 3=CustomStorm\n4=CustomEmp\n\
+                 [CustomDomSpecial]\nType=PsychicDominator\n\
+                 Dominator.FirstAnim=DOM_FIRST\nDominator.SecondAnim=DOM_SECOND\nDominator.ControlAnim=FCTRL\n\
+                 [CustomChrono]\nType=ChronoSphere\n\
+                 Chronosphere.BlastSrc=CSRC\nChronosphere.BlastDest=CDST\n\
+                 [CustomNuke]\nType=MultiMissile\n\
+                 Nuke.PsiWarning=NWARN\nNuke.TakeOff=NTAKE\n\
+                 [CustomStorm]\nType=LightningStorm\n\
+                 Lightning.Clouds=LCLOUD\nLightning.Bolts=LBOLT\nLightning.BoltExplosion=LEXP\n\
+                 Lightning.Debris=LDEB\n\
+                 [CustomEmp]\nType=EMPulse\n\
+                 EMPulse.PulseBall=EMPBALL\n",
+            ))
+            .expect("rules")
+        };
+        assert!(rules.ares(), "Ares superweapon keys should enable rules.ares()");
+        let roots = anim_class_roots(&rules);
+        for name in [
+            "DOM_FIRST", "DOM_SECOND", "FCTRL", "CSRC", "CDST", "NWARN", "NTAKE", "LCLOUD", "LBOLT",
+            "LEXP", "LDEB", "EMPBALL",
+        ] {
+            assert!(
+                roots.iter().any(|root| root == name),
+                "{name} missing from Ares SW roots: {roots:?}"
+            );
+        }
     }
 }

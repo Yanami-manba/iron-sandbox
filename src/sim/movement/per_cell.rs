@@ -115,7 +115,7 @@ pub enum PerCellReason {
 /// Stored membership precedes the Team6EC300 gate; an IsTrain type
 /// still heading to an on-playfield NavCom must remain. The existing Map
 /// query owner retains its Dummy writes; the predicate draws nothing.
-fn foot_is_leaving_map(
+pub(crate) fn foot_is_leaving_map(
     playfield_bounds: Option<PlayfieldBounds>,
     entities: &EntityStore,
     voxel_anims: &VoxelAnimStore,

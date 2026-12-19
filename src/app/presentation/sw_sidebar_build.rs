@@ -1,3 +1,4 @@
+// Modified for IronSandbox (2026-12-17) — GPLv3-only
 //! The Phobos left superweapon sidebar's drawing trees.
 //!
 //! Mirrors `SWColumnClass::Draw` (TopPCX/CenterPCX/BottomPCX then each
@@ -275,7 +276,8 @@ fn draw(
         // pay for, or one whose Ares targeting constraints refuse manual fire.
         // Phobos blits DARKEN.SHP with `BlitterFlags::Darken`; on the main UI
         // pass, tint the mask black at 50% alpha with a non-zero layer depth.
-        if ((entry.view.is_ready && !entry.view.can_afford) || entry.view.constraints_blocked)
+        if (((entry.view.is_ready || entry.view.stored_charges > 0) && !entry.view.can_afford)
+            || entry.view.constraints_blocked)
             && let Some(mask) = chrome.and_then(|atlas| atlas.darken.as_ref())
             && let Some(instance) = build_darken_instance(mask, slot, [0.0, 0.0], 1)
         {
@@ -342,6 +344,36 @@ fn draw(
                 text,
                 [text_x + camera[0], text_y + camera[1]],
                 ready_tint,
+                DEPTH_TEXT,
+                fit,
+            );
+        }
+        // Stockpile `×N` corner badge (`超武蓄能库`) whenever `stored_charges > 0`.
+        if entry.view.stored_charges > 0 && renderer.bit_font.darken_texture().is_some() {
+            let font = &renderer.bit_font;
+            let tag = format!("×{}", entry.view.stored_charges);
+            let fit = status_label_fit(font, &tag, slot.w * 0.78, None);
+            let text_w = font.fitted(fit, |f| f.text_width(&tag)) as f32;
+            let pad_x = 2.0;
+            let pad_y = 1.0;
+            let badge_w = (text_w + pad_x * 2.0).min(slot.w);
+            let badge_h = (font.cell_height() + pad_y * 2.0).min(slot.h * 0.5);
+            let badge_x = slot.x + slot.w - badge_w - 1.0;
+            let badge_y = slot.y + slot.h - badge_h - 1.0;
+            huds.labels.fill(
+                covering(badge_x, badge_y, badge_w, badge_h),
+                [badge_x + camera[0], badge_y + camera[1]],
+                [badge_w, badge_h],
+                rgb([255; 3]),
+                DEPTH_STRIP,
+            );
+            let text_x = badge_x + (badge_w - text_w) * 0.5;
+            let text_y = badge_y + pad_y;
+            huds.labels.fitted_text(
+                covering(text_x, text_y, text_w, font.cell_height()),
+                &tag,
+                [text_x + camera[0], text_y + camera[1]],
+                [1.0, 0.92, 0.32],
                 DEPTH_TEXT,
                 fit,
             );

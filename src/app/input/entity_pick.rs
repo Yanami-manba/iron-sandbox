@@ -887,9 +887,11 @@ pub fn compute_box_selection_snapshot_with_playfield(
         // The native band callback only ever calls Select — there is no Deselect
         // anywhere on this path, and the shift branch merely skips the clear. So
         // a shift drag across units already in the group keeps them.
+        let mut sorted_current = current_selection.to_vec();
+        sorted_current.sort_unstable();
         let candidates: Vec<u64> = candidates
             .into_iter()
-            .filter(|sid| !current_selection.contains(sid))
+            .filter(|sid| sorted_current.binary_search(sid).is_err())
             .collect();
         if candidates.is_empty() {
             return None;
@@ -967,7 +969,12 @@ pub fn compute_type_select_tap_with_playfield(
             true,
             require_playfield_membership,
         );
-        if visible.iter().any(|id| !selected.contains(id)) {
+        let mut sorted_selected = selected.clone();
+        sorted_selected.sort_unstable();
+        if visible
+            .iter()
+            .any(|id| sorted_selected.binary_search(id).is_err())
+        {
             mutation.select.extend(type_select_final_admissions(
                 entities,
                 &visible,
@@ -1326,6 +1333,8 @@ pub fn compute_type_select_click_mutation_with_playfield(
         && (current_selection.is_empty()
             || first_selected_is_players(source, current_selection, local_owner, interner));
     if additive && current_selection.contains(&clicked_id) {
+        let mut sorted_current = current_selection.to_vec();
+        sorted_current.sort_unstable();
         return SelectionMutation {
             deselect: matching_type_group(
                 source,
@@ -1340,7 +1349,7 @@ pub fn compute_type_select_click_mutation_with_playfield(
                 require_playfield_membership,
             )
             .into_iter()
-            .filter(|id| current_selection.contains(id))
+            .filter(|id| sorted_current.binary_search(id).is_ok())
             .collect(),
             ..Default::default()
         };
@@ -1483,22 +1492,63 @@ pub fn compute_type_select_box_mutation_with_playfield(
     }
 
     let control = source.selection_control();
-    let mut select = Vec::new();
-    for type_ref in represented_types {
-        select.extend(matching_type_group(
+    // Single-pass O(N) scan bucketed per seed so output order matches per-seed
+    // grouping 100% identically without scanning 3,500+ entities K times.
+    let mut select = if represented_types.is_empty() {
+        Vec::new()
+    } else if represented_types.len() == 1
+        && let Some(only) = represented_types.first().cloned()
+    {
+        matching_type_group(
             source,
             control.as_ref(),
             scope_order,
-            type_ref,
+            only,
             local_owner,
             rules,
             interner,
             ifv_type_select,
             true,
             require_playfield_membership,
-        ));
+        )
+    } else {
+        let per_seed: Vec<TypeSelectionCriteria> = represented_types
+            .iter()
+            .map(|seed| TypeSelectionCriteria::from_seeds(std::slice::from_ref(seed)))
+            .collect();
+        let combined = TypeSelectionCriteria::from_seeds(&represented_types);
+        let mut buckets: Vec<Vec<u64>> = vec![Vec::new(); per_seed.len()];
+        let entities = source.entities();
+        for &id in scope_order {
+            let Some(entity) = entities.get(id) else {
+                continue;
+            };
+            if !entity.lifecycle.object_alive() || entity.lifecycle.in_limbo() {
+                continue;
+            }
+            let candidate = entity_type_selection_seed(entity, rules, interner, ifv_type_select);
+            if !combined.matches(&candidate, rules, interner)
+                || !type_select_owner_admits(control.as_ref(), local_owner, entity, interner)
+            {
+                continue;
+            }
+            let type_id = interner.map_or("", |i| i.resolve(entity.type_ref()));
+            if !static_selection_gate(entity, type_id, rules, require_playfield_membership) {
+                continue;
+            }
+            for (idx, criteria) in per_seed.iter().enumerate() {
+                if criteria.matches(&candidate, rules, interner) {
+                    buckets[idx].push(id);
+                }
+            }
+        }
+        buckets.into_iter().flatten().collect()
+    };
+    if additive && !current_selection.is_empty() {
+        let mut sorted_current = current_selection.to_vec();
+        sorted_current.sort_unstable();
+        select.retain(|id| sorted_current.binary_search(id).is_err());
     }
-    select.retain(|id| !additive || !current_selection.contains(id));
     SelectionMutation {
         clear: !additive,
         select,
@@ -1805,9 +1855,9 @@ pub fn pick_object_at_point<'a>(
     let cells = terrain.map(|terrain| terrain as &dyn crate::map::terrain::TacticalCellLookup);
     let click_cell =
         crate::app::match_runtime::sim_tick::world_point_to_cell(world_x, world_y, cells);
-    if let (Some(fog), Some(player)) = (fog, player) {
+    let click_cell_blocked = if let (Some(fog), Some(player)) = (fog, player) {
         let (rx, ry) = click_cell;
-        if crate::app::match_runtime::tactical_queries::cell_visibility_for_local_owner(
+        crate::app::match_runtime::tactical_queries::cell_visibility_for_local_owner(
             Some(player),
             Some(fog),
             rx,
@@ -1819,10 +1869,9 @@ pub fn pick_object_at_point<'a>(
                 && source
                     .fog_of_war_cell_building(click_cell)
                     .is_some_and(|building| fog.is_object_fogged(player, building)))
-        {
-            return None;
-        }
-    }
+    } else {
+        false
+    };
     let mut best: Option<(CellObjectMember, i32)> = None;
 
     for &stable_id in encounter_order {
@@ -1831,13 +1880,35 @@ pub fn pick_object_at_point<'a>(
         };
         // Native6DA380 tests lifecycle/cloak after the clicked Cell gate;
         // it does not repeat a raw anchor-cell shroud or discovery test.
-        // VERA-only order: the distance test comes first, and only an
-        // object that would become the nearest asks the admission tests.
-        // They only read, so the winner is the same.
+        // When an airborne aircraft or high-cliff object sits on a revealed
+        // cell `(erx, ery) != click_cell` while its lifted visual anchor
+        // projects over an unrevealed background `click_cell`, admit it only
+        // if its own cell is visible (keeping same-cell `click_shroud` gates
+        // 100% intact).
         let (sx, sy) = source.screen_position(entity);
         let distance = pick_distance_sq(sx - world_x, sy - world_y) as i32;
         if distance < PICK_DISTANCE_THRESHOLD as i32
             && best.is_none_or(|(_, best_distance)| distance < best_distance)
+            && (!click_cell_blocked
+                || ((entity.position.rx(), entity.position.ry()) != click_cell
+                    && crate::app::match_runtime::tactical_queries::cell_visibility_for_local_owner(
+                        player,
+                        fog,
+                        entity.position.rx(),
+                        entity.position.ry(),
+                        false,
+                        terrain,
+                    )
+                        == crate::app::match_runtime::tactical_queries::CellVisibilityState::Visible
+                    && !(fog.zip(player).is_some_and(|(fog, player)| {
+                        source.object_fog_active(player)
+                            && source
+                                .fog_of_war_cell_building((
+                                    entity.position.rx(),
+                                    entity.position.ry(),
+                                ))
+                                .is_some_and(|building| fog.is_object_fogged(player, building))
+                    }))))
             && pick_admits_object(entity, fog, player)
             && !source.conceals(entity)
             && !source.invisible_in_game_building(entity)
@@ -1849,17 +1920,20 @@ pub fn pick_object_at_point<'a>(
     // `VeinholeMonsterClass::Add_To_Selectables @ 0x6D4656` registers the
     // monster's hole anchor even though no Cell list contains it. The first
     // monster on a distance tie wins, matching the registration order.
-    for (id, (sx, sy)) in source.selectable_veinholes() {
-        let distance = pick_distance_sq(sx - world_x, sy - world_y) as i32;
-        if distance < PICK_DISTANCE_THRESHOLD as i32
-            && best.is_none_or(|(_, best_distance)| distance < best_distance)
-        {
-            best = Some((CellObjectMember::Terrain(id), distance));
+    if !click_cell_blocked {
+        for (id, (sx, sy)) in source.selectable_veinholes() {
+            let distance = pick_distance_sq(sx - world_x, sy - world_y) as i32;
+            if distance < PICK_DISTANCE_THRESHOLD as i32
+                && best.is_none_or(|(_, best_distance)| distance < best_distance)
+            {
+                best = Some((CellObjectMember::Terrain(id), distance));
+            }
         }
     }
 
     let picked = match best {
         Some((member, _)) => Some(member),
+        None if click_cell_blocked => None,
         None => match source.first_ground_cell_object(click_cell)? {
             CellObjectMember::Entity(id) => entities
                 .get(id)

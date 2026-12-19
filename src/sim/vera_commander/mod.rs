@@ -164,16 +164,26 @@ pub fn run_vera_commanders(
     effects: &mut FrameEffects<'_>,
 ) -> bool {
     let frame = sim.session().binary_frame();
-    let due: Vec<_> = sim
+    let active_commanders = sim
         .houses()
         .order()
         .iter()
-        .filter_map(|&owner| {
+        .filter(|&&owner| {
+            sim.houses()
+                .get(&owner)
+                .is_some_and(|h| !h.is_defeated() && h.plays_commander())
+        })
+        .count();
+    let massive_battle = active_commanders >= 6 && sim.entities().len() >= 1_500;
+    let mut due: Vec<_> = sim
+        .houses()
+        .order()
+        .iter()
+        .enumerate()
+        .filter_map(|(order_idx, &owner)| {
             let house = sim.houses().get(&owner)?;
-            if house.is_defeated()
-                || !house.plays_commander()
-                || house.vera_commander()?.next_think > frame
-            {
+            let next_think = house.vera_commander()?.next_think;
+            if house.is_defeated() || !house.plays_commander() || next_think > frame {
                 return None;
             }
             let forces = !module_claims(
@@ -188,11 +198,19 @@ pub fn run_vera_commanders(
                 owner,
                 vera20k_wasm_ext_abi::DOMAIN_PRODUCTION,
             );
-            (forces || production).then_some((owner, forces, production))
+            (forces || production).then_some((next_think, order_idx, owner, forces, production))
         })
         .collect();
     if due.is_empty() {
         return false;
+    }
+    // Under massive multi-commander battles (6+ commanders and 1,500+ entities),
+    // pick the most overdue commander (deterministic tie-break on house order)
+    // and run at most 1 commander per frame so thinks never collide on the same
+    // tick and up to 240 houses round-robin fairly with zero starvation.
+    if massive_battle && due.len() > 1 {
+        due.sort_by_key(|&(next_think, order_idx, ..)| (next_think, order_idx));
+        due.truncate(1);
     }
     // Lent out for the thinks, which need the simulation.
     let mut cache = std::mem::take(
@@ -201,7 +219,7 @@ pub fn run_vera_commanders(
     );
     let mut profiles = cache.take(sim.interner(), rules);
     let mut spawned = false;
-    for (owner, forces, production) in due {
+    for (_, _, owner, forces, production) in due {
         let (tuning, reopen_naval) = {
             let Some(house) = sim.houses().get(&owner) else {
                 continue;
@@ -238,7 +256,14 @@ pub fn run_vera_commanders(
             dice,
             forces,
         );
-        state.next_think = frame.saturating_add(tuning.think_frames.max(1) as u32);
+        let think_interval = if massive_battle {
+            (tuning.think_frames.max(1) as u32)
+                .max(45)
+                .max(active_commanders as u32)
+        } else {
+            tuning.think_frames.max(1) as u32
+        };
+        state.next_think = frame.saturating_add(think_interval);
         let wanted = state.wanted_building;
         let forgive = frame >= state.site_retry_frame;
         if forgive {
@@ -291,10 +316,11 @@ fn forgive_failed_sites(
                 wanted.push(ty.base_plan_type_index);
             }
         }
+        let zero_mining_campaign = sim.trainer_uses_campaign_quantitative_economy(owner);
         for id in rules.type_array_ids(crate::rules::object_type::ObjectCategory::Building) {
             if let Some(ty) =
                 rules.object_in_category(crate::rules::object_type::ObjectCategory::Building, id)
-                && (ty.ore_purifier || ty.factory_plant)
+                && ((!zero_mining_campaign && ty.ore_purifier) || ty.factory_plant)
             {
                 wanted.push(ty.base_plan_type_index);
             }
@@ -358,6 +384,12 @@ fn think(
     mut dice: Dice,
     controls_forces: bool,
 ) -> Vec<Vec<CommandEnvelope>> {
+    if sim.trainer_is_helper_ai_house_id(owner) && sim.trainer_protected_entity_count() > 0 {
+        state
+            .memory
+            .objects
+            .retain(|&id, _| !sim.trainer_is_entity_protected(id));
+    }
     let Some(view) = view::View::read_with_memory(
         sim,
         rules,
@@ -642,9 +674,11 @@ fn think(
         .iter()
         .filter(|object| object.kind == model::Kind::Harvester)
         .count() as u32;
+    let campaign_quant_econ = sim.trainer_uses_campaign_quantitative_economy(owner);
     let own_army_value = production::own_force(&view, profiles).value;
     let wants_mcv = (!has_yard && !has_mcv)
         || (tuning.expand_bases
+            && !campaign_quant_econ
             && army::expand::wants_expansion_mcv(
                 sim,
                 &view,
@@ -773,12 +807,14 @@ fn think(
     } else {
         REFINERIES_MOST
     };
-    let refinery_target = if slave_miner_economy {
+    let refinery_target = if campaign_quant_econ {
+        1
+    } else if slave_miner_economy {
         (REFINERIES_FIRST + frame / 5000).min(5)
     } else {
         (REFINERIES_FIRST + frame / REFINERY_FRAMES).min(max_refineries)
     };
-    let mobile_refinery_in_production = slave_miner_economy
+    let mobile_refinery_in_production = (slave_miner_economy || campaign_quant_econ)
         && sim
             .production()
             .factories()
@@ -789,11 +825,18 @@ fn think(
                 factory
                     .object()
                     .and_then(|object| sim.interner().object_type(object.type_id, rules))
-                    .and_then(|ty| ty.deploys_into.as_deref())
-                    .and_then(|name| rules.object(name))
-                    .is_some_and(|building| model::is_refinery(rules, building))
+                    .is_some_and(|ty| {
+                        (campaign_quant_econ && model::is_refinery(rules, ty))
+                            || ty
+                                .deploys_into
+                                .as_deref()
+                                .and_then(|name| rules.object(name))
+                                .is_some_and(|building| model::is_refinery(rules, building))
+                    })
             });
-    let econ_ready = if slave_miner_economy {
+    let econ_ready = if campaign_quant_econ {
+        refineries >= 1 || money >= 1500
+    } else if slave_miner_economy {
         refineries >= 1 && (refineries >= 2 || harvesters >= 10 || money >= 1500)
     } else {
         refineries >= REFINERIES_FIRST && (harvesters >= 3 || money >= 1500)
@@ -857,8 +900,11 @@ fn think(
                         .iter()
                         .any(|id| id.eq_ignore_ascii_case(&ty.id))
                 }));
+    let is_dynamic_ai = sim.trainer_is_dynamic_ai_house(owner);
+    let wf_disabled = is_dynamic_ai && sim.trainer_dynamic_ai_war_factory_disabled(owner, rules);
+    let prioritize_wf = (tuning.smart_macro || is_dynamic_ai) && !wf_disabled;
     let first_war_factory = || {
-        if tuning.smart_macro
+        if prioritize_wf
             && refineries >= 1
             && factories.war_factories == 0
             && !war_factory_in_production
@@ -869,12 +915,14 @@ fn think(
         }
     };
     let refinery = || {
-        let target =
-            if tuning.smart_macro && factories.war_factories == 0 && !war_factory_in_production {
-                1
-            } else {
-                refinery_target
-            };
+        let target = if prioritize_wf
+            && factories.war_factories == 0
+            && !war_factory_in_production
+        {
+            1
+        } else {
+            refinery_target
+        };
         if refineries < target && !mobile_refinery_in_production {
             wanted_from(sim, rules, &view, &rules.build_refinery_types)
         } else {
@@ -906,7 +954,7 @@ fn think(
             None
         }
     };
-    let first_refineries = if slave_miner_economy {
+    let first_refineries = if campaign_quant_econ || slave_miner_economy || (is_dynamic_ai && money >= 3000) {
         1
     } else {
         REFINERIES_FIRST
@@ -1015,7 +1063,7 @@ fn think(
             let open: Vec<String> = nodes
                 .iter()
                 .filter(|node| {
-                    crate::sim::commander_bridge::base_node_building(sim, owner, node).is_none()
+                    !crate::sim::commander_bridge::base_node_satisfied(sim, rules, owner, node)
                 })
                 .take(3)
                 .map(|node| format!("{}x{}", building(node.type_or_control), node.retry_count))
@@ -1144,9 +1192,16 @@ fn wanted_from(
         list,
         sim.interner().resolve(house.house_type_id()),
         house.side_index(),
-        sim.session().game_options().super_weapons,
+        superweapons_allowed(sim, view.owner),
     )?;
     production::buildable(sim, rules, view.owner, building).then_some(building.base_plan_type_index)
+}
+
+/// Whether `owner` may build or launch superweapons at all: the match's
+/// `SuperWeapons=` option AND the offline trainer's per-faction kill-switch
+/// (`sw_ally_rate == 0` / `sw_enemy_rate == 0`).
+pub(crate) fn superweapons_allowed(sim: &Simulation, owner: InternedId) -> bool {
+    sim.session().game_options().super_weapons && !sim.trainer_ai_sw_disabled(owner)
 }
 
 fn is_tactical_superweapon_building(
@@ -1207,7 +1262,7 @@ fn wanted_building(
     let house = sim.houses().get(&view.owner)?;
     let country = sim.interner().resolve(house.house_type_id());
     let side = house.side_index();
-    let super_weapons = sim.session().game_options().super_weapons;
+    let super_weapons = superweapons_allowed(sim, view.owner);
     let lists = [
         &rules.shipyard_types,
         &rules.build_radar_types,
@@ -1244,13 +1299,14 @@ fn wanted_building(
         return Some(index);
     }
     if smart_macro && lab {
+        let zero_mining_campaign = sim.trainer_uses_campaign_quantitative_economy(view.owner);
         for id in rules.type_array_ids(crate::rules::object_type::ObjectCategory::Building) {
             let Some(building) =
                 rules.object_in_category(crate::rules::object_type::ObjectCategory::Building, id)
             else {
                 continue;
             };
-            if !(building.ore_purifier || building.factory_plant) {
+            if !((!zero_mining_campaign && building.ore_purifier) || building.factory_plant) {
                 continue;
             }
             let owned = view.own.iter().any(|object| {

@@ -322,4 +322,4 @@ VERA20k 还支持这些地图设置：
 
 ## 有问题？
 
-战役尚未完成，所以请在遭遇战中测试你的 mod。如果一个只改动数据文件的 mod 在这里的外观或玩法与原版不同，那就是 bug。请通过 [Discord](https://discord.gg/kmjRUn5m5F) 或[提交 issue](https://github.com/YuriPlanet/vera20k/issues) 告诉我们。
+战役尚未完成，所以请在遭遇战中测试你的 mod。如果一个只改动数据文件的 mod 在这里的外观或玩法与原版不同，那就是 bug。若在此衍生分支遇到问题，请在 [IronSandbox 仓库提交 Issue](https://github.com/Yanami-manba/iron-sandbox/issues)（请勿向上游 VERA20K 官方渠道反馈本分支问题）。

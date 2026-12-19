@@ -1,3 +1,4 @@
+// Modified for IronSandbox (2026-12-17) — GPLv3-only
 //! Superweapon system — charging, readiness, suspension, launch dispatch.
 //!
 //! Each House constructs one `SuperWeaponInstance` per stock type before map
@@ -105,6 +106,8 @@ pub enum SuperWeaponTargetSource {
 }
 #[cfg(all(test, tests_sim_superweapon))]
 mod spy_plane_tests;
+#[cfg(all(test, tests_sim_superweapon))]
+mod stockpile_and_rate_tests;
 mod targeting;
 pub(crate) mod unit_delivery;
 #[cfg(all(test, tests_sim_superweapon))]
@@ -381,7 +384,7 @@ pub(super) fn spawn_super_anim<'k>(
     ) {
         Ok(anim) => Some(anim),
         Err(error) => {
-            log::debug!(
+            log::warn!(
                 "superweapon anim [{}] did not construct: {error}",
                 interner.key_name(anim_name).trim()
             );
@@ -606,6 +609,14 @@ pub struct SuperWeaponInstance {
     paid_sequence: u64,
     #[serde(default)]
     paid_selection: Option<PaidSuperWeaponSelection>,
+    /// VERA: whether the pending paid selection took the source's own
+    /// readiness (`Some(true)`) or was admitted on a banked trainer stockpile
+    /// charge with readiness already clear (`Some(false)`). Cancellation
+    /// restores only readiness it took; a stockpile-admitted final spends a
+    /// banked charge. `None` (no selection, or one saved before this field)
+    /// keeps the original restore-on-cancel behaviour.
+    #[serde(default)]
+    paid_selection_spent_ready: Option<bool>,
     /// HouseExt's per-definition launch pair (+88 vector), shared by grants
     /// and launches. Grant10022710 records the first recharge origin; successful
     /// Launch100226D0 replaces it. The existing Super remains the sole owner
@@ -628,6 +639,16 @@ pub struct SuperWeaponInstance {
     /// the key.
     #[serde(default)]
     building_charges: Vec<BuildingCharge>,
+    /// Trainer charge stockpile (`超武蓄能库`): banked extra shots ready to fire
+    /// without resetting active background recharge progress. Zero in vanilla.
+    #[serde(default)]
+    stored_charges: u16,
+    /// Packed trainer grant baseline (`0` = not trainer-granted; bit 0 = granted,
+    /// bit 1 = `prev_active`, bit 2 = `prev_can_lose`, bit 3 = `prev_one_time`)
+    /// so `.sav` reloads reconstruct `debug_tools.granted_supers` without touching
+    /// campaign trigger-granted (`TAction 34`) permanent superweapons.
+    #[serde(default)]
+    trainer_grant_mask: u8,
 }
 
 /// One shot a `SuperWeaponPerBuilding=` building charges on its own.
@@ -694,6 +715,11 @@ impl SuperWeaponInstance {
     /// Charged (`SuperClass+0x6F`).
     pub fn is_ready(&self) -> bool {
         self.is_ready
+    }
+
+    /// Banked shots stored in the trainer's Superweapon Charge Stockpile.
+    pub fn stored_charges(&self) -> u16 {
+        self.stored_charges
     }
 
     /// Held for low power or by the user ([`Self::suspend`]).
@@ -774,6 +800,11 @@ impl SuperWeaponInstance {
     #[cfg(any(test, feature = "test-support"))]
     pub fn set_is_ready_for_test(&mut self, value: bool) {
         self.is_ready = value;
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_stored_charges_for_test(&mut self, value: u16) {
+        self.stored_charges = value;
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -871,10 +902,30 @@ impl SuperWeaponInstance {
         }
     }
 
-    /// The shots charged and waiting: the Super's own when it is ready, and
-    /// each building charge with no frames left (Superweapon Limit).
+    /// Folded only while stockpile charges or trainer grant provenance bits are
+    /// non-zero, preserving established zero-value world hashes while ensuring
+    /// save/load and replay hash checks catch stored-charge or grant drift.
+    pub(crate) fn hash_trainer_state(&self, hasher: &mut impl std::hash::Hasher) {
+        if self.stored_charges != 0 {
+            std::hash::Hash::hash(b"super-stored-charges-v1", hasher);
+            std::hash::Hash::hash(&self.stored_charges, hasher);
+        }
+        if self.trainer_grant_mask != 0 {
+            std::hash::Hash::hash(b"super-trainer-grant-v1", hasher);
+            std::hash::Hash::hash(&self.trainer_grant_mask, hasher);
+        }
+    }
+
+    /// The shots charged and waiting: the Super's own when it is ready, any
+    /// banked stockpile charges (`stored_charges`), and each building charge
+    /// with no frames left (Superweapon Limit).
     pub fn ready_shots(&self) -> usize {
         usize::from(self.is_active && self.is_ready)
+            + usize::from(if self.is_active {
+                self.stored_charges
+            } else {
+                0
+            })
             + self
                 .building_charges
                 .iter()
@@ -920,9 +971,19 @@ impl SuperWeaponInstance {
 
     /// Whether `building` currently holds a ready shot on this Super.
     /// When the Super does not track per-building charges, falls back to
-    /// `self.is_ready`.
+    /// `self.is_ready`. Also returns `true` while banked `stored_charges > 0`.
     pub(super) fn is_building_ready(&self, building: u64) -> bool {
-        if self.charge_owner.is_none() && self.building_charges.is_empty() {
+        let tracked = self.charge_owner.is_some() || !self.building_charges.is_empty();
+        if self.stored_charges > 0 && self.is_active && !self.is_suspended {
+            if !tracked
+                || self.charge_owner == Some(building)
+                || self.building_charges.iter().any(|c| c.building == building)
+            {
+                return true;
+            }
+            return false;
+        }
+        if !tracked {
             return self.is_ready;
         }
         if self.charge_owner == Some(building) {
@@ -938,13 +999,46 @@ impl SuperWeaponInstance {
     /// before launching so `launch_from_silo`, `release_super_anim`, and
     /// `next_recharge` fire and reset THAT building rather than whichever silo
     /// happened to hold the primary timer. Returns `false` if `building` is
-    /// missing or still recharging.
+    /// missing or still recharging. When `stored_charges > 0`, leaves the active
+    /// background recharge timer untouched so the banked shot is consumed first.
     pub(super) fn focus_ready_building_for_fire(
         &mut self,
         building: u64,
         current_frame: i32,
     ) -> bool {
-        if self.charge_owner.is_none() && self.building_charges.is_empty() {
+        let tracked = self.charge_owner.is_some() || !self.building_charges.is_empty();
+        if self.stored_charges > 0 && self.is_active && !self.is_suspended {
+            if !tracked || self.charge_owner == Some(building) {
+                return true;
+            }
+            let Some(index) = self
+                .building_charges
+                .iter()
+                .position(|c| c.building == building)
+            else {
+                return false;
+            };
+            // Swap `charge_owner` to the requested provider while preserving each
+            // silo's remaining background recharge progress and keeping `stored_charges`.
+            let old_owner = self.charge_owner;
+            let old_left = if self.is_ready {
+                0
+            } else {
+                self.charge_remaining(current_frame).max(0)
+            };
+            let chosen = self.building_charges.remove(index);
+            if let Some(prev) = old_owner {
+                self.building_charges.push(BuildingCharge {
+                    building: prev,
+                    left: old_left,
+                });
+            }
+            self.charge_owner = Some(chosen.building);
+            self.is_ready = chosen.left <= 0;
+            self.store_charge_frames(chosen.left.max(0), current_frame);
+            return true;
+        }
+        if !tracked {
             return true;
         }
         if self.charge_owner == Some(building) {
@@ -1016,6 +1110,21 @@ impl SuperWeaponInstance {
                 if promoted.left > 0 {
                     self.is_ready = false;
                     self.paid_selection = None;
+                    self.paid_selection_spent_ready = None;
+                } else {
+                    self.is_ready = true;
+                }
+            } else {
+                // Lost the last tracked provider: clear its ready shot (and any
+                // non-trainer-granted banked charges) so a later replacement
+                // building cannot inherit the dead provider's charge across an
+                // empty provider set (including `RechargeTime=0` Mod SWs).
+                self.store_charge_frames(recharge, frame);
+                self.is_ready = false;
+                self.paid_selection = None;
+                self.paid_selection_spent_ready = None;
+                if self.trainer_grant_mask == 0 {
+                    self.stored_charges = 0;
                 }
             }
         }
@@ -1029,10 +1138,9 @@ impl SuperWeaponInstance {
             self.charge_owner = Some(first);
             if lost_owner {
                 self.store_charge_frames(recharge, frame);
-                if recharge > 0 {
-                    self.is_ready = false;
-                    self.paid_selection = None;
-                }
+                self.is_ready = false;
+                self.paid_selection = None;
+                self.paid_selection_spent_ready = None;
             }
         }
         for &building in buildings {
@@ -1052,12 +1160,12 @@ impl SuperWeaponInstance {
         }
     }
 
-    /// One frame of the building charges, which run while the Super is
-    /// granted and not held, ready or not.
-    fn step_building_charges(&mut self) {
-        if self.is_active && !self.is_suspended {
+    /// Advance the independent per-building charges by `steps` frames while
+    /// the Super is granted and not held.
+    fn step_building_charges_by(&mut self, steps: i32) {
+        if self.is_active && !self.is_suspended && steps > 0 {
             for charge in &mut self.building_charges {
-                charge.left = (charge.left - 1).max(0);
+                charge.left = charge.left.saturating_sub(steps).max(0);
             }
         }
     }
@@ -1117,10 +1225,13 @@ impl SuperWeaponInstance {
             timer_place: None,
             paid_sequence: 0,
             paid_selection: None,
+            paid_selection_spent_ready: None,
             ares_launch_count: 0,
             ares_charge_origin_frame: None,
             charge_owner: None,
             building_charges: Vec::new(),
+            stored_charges: 0,
+            trainer_grant_mask: 0,
         }
     }
 
@@ -1303,6 +1414,31 @@ impl SuperWeaponInstance {
             return;
         }
         self.set_charged(sw, frame);
+        for charge in &mut self.building_charges {
+            charge.left = 0;
+        }
+    }
+
+    /// Top up banked stockpile charges to `cap` when the offline trainer runs
+    /// `SuperweaponsReady` with `sw_charge_cap > 0`.
+    pub(crate) fn debug_fill_stockpile(&mut self, sw: &SuperWeaponType, cap: u16) {
+        if cap == 0
+            || !self.is_active
+            || self.is_suspended
+            || self.one_time
+            || sw.use_charge_drain
+            || sw.manual_control
+            || sw.pre_click
+            || sw.post_click
+        {
+            return;
+        }
+        self.stored_charges = self.stored_charges.max(cap);
+        self.is_ready = false;
+        let hold_frames = self.recharge_time(sw).max(1);
+        for charge in &mut self.building_charges {
+            charge.left = hold_frames;
+        }
     }
 
     /// Whether the trainer's instant-recharge switch needs to top off this
@@ -1323,7 +1459,9 @@ impl SuperWeaponInstance {
                 _ => false,
             }
         } else {
-            !self.is_ready || self.charge_start_tick == -1
+            !self.is_ready
+                || self.charge_start_tick == -1
+                || self.building_charges.iter().any(|charge| charge.left > 0)
         }
     }
 
@@ -1343,9 +1481,35 @@ impl SuperWeaponInstance {
 
     /// Upgrade an already-active instance to a permanent trainer grant that
     /// survives building loss and power outages until explicitly cleared.
-    pub(crate) fn set_trainer_permanent(&mut self) {
+    pub fn set_trainer_permanent(&mut self) {
         self.one_time = false;
         self.can_lose = false;
+    }
+
+    /// Record the pre-trainer grant baseline once so `.sav` reloads can rebuild
+    /// `debug_tools.granted_supers` accurately.
+    pub(crate) fn record_trainer_grant_origin(
+        &mut self,
+        prev_active: bool,
+        prev_can_lose: bool,
+        prev_one_time: bool,
+    ) {
+        if self.trainer_grant_mask == 0 {
+            self.trainer_grant_mask = 0x01
+                | (u8::from(prev_active) << 1)
+                | (u8::from(prev_can_lose) << 2)
+                | (u8::from(prev_one_time) << 3);
+        }
+    }
+
+    /// Return `Some((prev_active, prev_can_lose, prev_one_time))` when this
+    /// instance carries an active trainer grant or permanent trainer upgrade.
+    pub(crate) fn trainer_grant_origin(&self) -> Option<(bool, bool, bool)> {
+        (self.trainer_grant_mask & 0x01 != 0).then_some((
+            self.trainer_grant_mask & 0x02 != 0,
+            self.trainer_grant_mask & 0x04 != 0,
+            self.trainer_grant_mask & 0x08 != 0,
+        ))
     }
 
     /// Restore pre-trainer ownership flags (`can_lose`, `one_time`) when
@@ -1354,6 +1518,7 @@ impl SuperWeaponInstance {
     pub(crate) fn restore_trainer_grant_flags(&mut self, can_lose: bool, one_time: bool) {
         self.can_lose = can_lose;
         self.one_time = one_time;
+        self.trainer_grant_mask = 0;
     }
 
     /// SetPercentage6CC1E0, called by Execute1296E430D. The actual f32 0.01
@@ -1390,11 +1555,14 @@ impl SuperWeaponInstance {
     /// later grant activates it again.
     pub fn deactivate(&mut self) {
         self.paid_selection = None;
+        self.paid_selection_spent_ready = None;
         self.is_active = false;
         self.is_ready = false;
         // VERA: a Super no building provides holds no building charges.
         self.charge_owner = None;
         self.building_charges.clear();
+        self.stored_charges = 0;
+        self.trainer_grant_mask = 0;
     }
 
     /// `SuperClass::Suspend @ 0x006CB4D0` for a granted Super that is not
@@ -1417,6 +1585,7 @@ impl SuperWeaponInstance {
         self.is_suspended = on;
         if on {
             self.paid_selection = None;
+            self.paid_selection_spent_ready = None;
         }
         true
     }
@@ -1446,6 +1615,30 @@ impl SuperWeaponInstance {
         }
     }
 
+    /// Return the first provider building in `building_charges` whose
+    /// per-building countdown has already reached `<= 0`.
+    pub(super) fn first_ready_building_charge_id(&self) -> Option<u64> {
+        self.building_charges
+            .iter()
+            .find(|charge| charge.left <= 0)
+            .map(|charge| charge.building)
+    }
+
+    /// Whether a previously promoted multi-building charge (`charge_owner`)
+    /// is already at `0` frames remaining on the current frame, allowing a
+    /// same-frame formation salvo to fire consecutive ready silos cleanly.
+    pub(super) fn has_promoted_ready_building_charge(&self, current_frame: i32) -> bool {
+        self.is_active
+            && !self.is_suspended
+            && self.charge_owner.is_some()
+            && self.charge_start_tick != -1
+            && self.charge_remaining(current_frame) <= 0
+    }
+
+    pub(super) fn set_ready_for_promoted_salvo(&mut self) {
+        self.is_ready = true;
+    }
+
     /// SuperClass::CanFire6CC360, used by Select6AAEEA before selecting a
     /// target. This is distinct from ClickFire: no granted/timer test, and
     /// charge-drain types read their signed state rather than IsReady.
@@ -1455,28 +1648,123 @@ impl SuperWeaponInstance {
                 self.charge_drain_state != 0
             } else {
                 self.is_ready
+                    || self.stored_charges > 0
+                    || self.building_charges.iter().any(|c| c.left <= 0)
             }
     }
 
     /// `SuperClass::ClickFire @ 0x006CB920`'s admission without charge drain
     /// (`0x006CB933..0x006CB95F`): a running recharge timer on a granted,
-    /// charged Super. A timer held for low power does not run.
+    /// charged Super (or one holding banked `stored_charges` or a ready
+    /// per-building charge). A timer held for low power does not run.
     fn click_fire_admits(&self) -> bool {
-        self.charge_start_tick != -1 && self.is_active && self.is_ready
+        self.charge_start_tick != -1
+            && self.is_active
+            && (self.is_ready
+                || self.stored_charges > 0
+                || self.building_charges.iter().any(|c| c.left <= 0))
+    }
+
+    /// Auto-bank a 100% ready shot into `stored_charges` when `cap > 0` and
+    /// `stored_charges < cap`, immediately restarting background recharge for
+    /// the next shot. Returns `true` when a shot was banked.
+    pub(crate) fn try_bank_stockpile(
+        &mut self,
+        sw: &SuperWeaponType,
+        cap: u16,
+        current_frame: u32,
+    ) -> bool {
+        if cap == 0
+            || !self.is_active
+            || self.is_suspended
+            || self.one_time
+            || sw.use_charge_drain
+            || sw.manual_control
+            || sw.post_click
+            || (sw.pre_click && (self.placement_anim.is_some() || self.paid_selection.is_some()))
+            || self.stored_charges >= cap
+        {
+            return false;
+        }
+        let mut banked = false;
+        if self.is_ready && self.stored_charges < cap {
+            self.stored_charges = self.stored_charges.saturating_add(1);
+            self.is_ready = false;
+            let recharge = self.next_recharge(sw);
+            self.store_charge_timer(CdTimer::started(current_frame as i32, recharge));
+            banked = true;
+        }
+        if !self.building_charges.is_empty() && self.stored_charges < cap {
+            let recharge = self.recharge_time(sw).max(1);
+            for charge in &mut self.building_charges {
+                if self.stored_charges >= cap {
+                    break;
+                }
+                if charge.left <= 0 {
+                    self.stored_charges = self.stored_charges.saturating_add(1);
+                    charge.left = recharge;
+                    banked = true;
+                }
+            }
+        }
+        banked
+    }
+
+    /// Consume one banked charge on a completed `PostClick` launch (e.g.,
+    /// ChronoWarp) without resetting the source Super's active background
+    /// recharge timer. Returns `true` if a banked charge was consumed.
+    pub(super) fn consume_stored_charge_for_paired_launch(&mut self) -> bool {
+        if self.stored_charges > 0 {
+            self.stored_charges -= 1;
+            true
+        } else {
+            false
+        }
     }
 
     /// ClickFire after its Launch (`0x006CBA72..0x006CBB8A`), whatever the
     /// launch did: a one-time instance clears its one-time/granted/ready
     /// flags and leaves its timer/hold intact (6CBB18..6CBB60). Otherwise,
-    /// readiness ends unless the type is `PostClick=`; a `ManualControl=`
-    /// type's timer starts with the recharge time and is paused at once,
-    /// keeping all of it; any other type but `PreClick=`/`PostClick=`
-    /// restarts the recharge of a granted Super that is not ready and not
-    /// held, for [`Self::recharge_time`] (VERA: [`Self::next_recharge`],
-    /// which differs only with building charges). `CameoChargeState`, -1 on
-    /// both restarts, is the sidebar's.
+    /// if `stored_charges > 0`, consumes 1 banked charge FIRST without
+    /// resetting active background recharge progress. Else readiness ends
+    /// unless the type is `PostClick=`; a `ManualControl=` type's timer starts
+    /// with the recharge time and is paused at once, keeping all of it; any
+    /// other type but `PreClick=`/`PostClick=` restarts the recharge of a
+    /// granted Super that is not ready and not held, for [`Self::recharge_time`]
+    /// (VERA: [`Self::next_recharge`], which differs only with building charges).
+    /// `CameoChargeState`, -1 on both restarts, is the sidebar's.
     fn finish_click_fire(&mut self, sw: &SuperWeaponType, current_frame: u32) {
         let frame = current_frame as i32;
+        if !sw.post_click && !sw.pre_click && !self.one_time && self.stored_charges > 0 {
+            self.stored_charges -= 1;
+            // If banked charges just reached 0 and `charge_owner` had been
+            // focused onto a recharging silo for this banked launch, immediately
+            // promote any ready silo sitting in `building_charges` back into
+            // `charge_owner` so it is never stranded behind a 4,500-frame timer.
+            if self.stored_charges == 0
+                && !self.is_ready
+                && self.is_active
+                && !self.is_suspended
+                && let Some(index) = self
+                    .building_charges
+                    .iter()
+                    .position(|charge| charge.left <= 0)
+            {
+                let old_owner = self.charge_owner;
+                let old_left = self.charge_remaining(frame).max(0);
+                let chosen = self.building_charges.remove(index);
+                if let Some(prev) = old_owner {
+                    self.building_charges.push(BuildingCharge {
+                        building: prev,
+                        left: old_left,
+                    });
+                }
+                self.charge_owner = Some(chosen.building);
+                self.is_ready = true;
+                self.store_charge_frames(0, frame);
+            }
+            return;
+        }
         if !sw.post_click {
             self.is_ready = false;
         }
@@ -1528,6 +1816,7 @@ impl SuperWeaponInstance {
     /// and the drain state stay.
     fn reset(&mut self, sw: &SuperWeaponType, current_frame: u32) {
         self.paid_selection = None;
+        self.paid_selection_spent_ready = None;
         let frame = current_frame as i32;
         let stopped = self.charge_start_tick == -1;
         self.is_ready = false;
@@ -1655,7 +1944,7 @@ impl SuperWeaponInstance {
                 _ => None,
             }
         } else {
-            self.is_ready.then_some(SuperWeaponStatus::Ready)
+            (self.is_ready || self.stored_charges > 0).then_some(SuperWeaponStatus::Ready)
         };
         SuperWeaponDisplay {
             stage: self.anim_stage(sw, frame, ratio, ares),
@@ -1716,7 +2005,11 @@ fn is_charged(
     super_weapons
         .get(&owner)
         .and_then(|weapons| weapons.get(&sw_type))
-        .is_some_and(|instance| instance.is_ready)
+        .is_some_and(|instance| {
+            instance.is_ready
+                || instance.stored_charges > 0
+                || instance.building_charges.iter().any(|c| c.left <= 0)
+        })
 }
 
 /// The `[SuperWeaponTypes]` entries whose `Type=` value (`+0xB4`) is
@@ -1849,7 +2142,7 @@ fn next_timer_place(super_weapons: &SuperWeapons) -> u32 {
         .flat_map(|(_, weapons)| weapons.values())
         .filter_map(|instance| instance.timer_place)
         .max()
-        .map_or(0, |place| place + 1)
+        .map_or(0, |place| place.saturating_add(1))
 }
 
 /// A Super of the timer list `0x00A83D50` as TacticalClass::Draw reads it
@@ -2074,6 +2367,7 @@ pub fn superweapon_views_for_owner(
                 None
             },
             ready_shots: inst.ready_shots(),
+            stored_charges: inst.stored_charges,
             building_shots: {
                 let mut shots = Vec::new();
                 if inst.charge_owner.is_some() || !inst.building_charges.is_empty() {
@@ -2191,6 +2485,174 @@ pub(crate) fn weed_charge_step(
     }
 }
 
+/// Effective superweapon cooldown rate for a house under the offline trainer's
+/// 3-faction independent cooldown multipliers (`sw_player_rate`, `sw_ally_rate`,
+/// `sw_enemy_rate`). Always `Normal` outside offline trainer sessions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SwCooldownRate {
+    /// Pause charging and prevent firing (Ally/Enemy AI `0=禁用`).
+    Disabled,
+    /// `0.5x` speed: advance 1 recharge frame every 2 sim ticks.
+    Half,
+    /// `1.0x` vanilla speed.
+    Normal,
+    /// `2.0x` speed: advance 2 recharge frames per sim tick.
+    Fast2x,
+    /// `4.0x` speed: advance 4 recharge frames per sim tick.
+    Fast4x,
+    /// `8.0x` speed: advance 8 recharge frames per sim tick.
+    Fast8x,
+    /// Instant (`极速`): immediately charge to 100% ready.
+    Instant,
+}
+
+impl SwCooldownRate {
+    /// Extra recharge frames to deduct per sim tick beyond the natural 1-frame
+    /// progression (`Fast2x -> 1`, `Fast4x -> 3`, `Fast8x -> 7`).
+    #[inline]
+    const fn extra_frames_per_tick(self) -> i32 {
+        match self {
+            Self::Fast2x => 1,
+            Self::Fast4x => 3,
+            Self::Fast8x => 7,
+            _ => 0,
+        }
+    }
+}
+
+fn sw_local_player_house(sim: &Simulation) -> Option<InternedId> {
+    crate::sim::cheats::trainer_owner(&sim.debug_tools).or_else(|| {
+        sim.houses.order().iter().copied().find(|id| {
+            sim.houses
+                .get(id)
+                .is_some_and(|house| house.is_controlled_by_human(sim.session.rule_policy()))
+        })
+    })
+}
+
+/// Resolve the active 3-faction superweapon cooldown rate for `owner`.
+/// Only an Offline, non-lockstep session honours trainer rates; every other
+/// context (Network, Replay, lockstep, unknown) returns [`SwCooldownRate::Normal`].
+pub(crate) fn sw_cooldown_rate_for(sim: &Simulation, owner: InternedId) -> SwCooldownRate {
+    use crate::sim::cheats::DebugSessionContext;
+    if sim.debug_session_context() != DebugSessionContext::Offline
+        || sim.session.execution_topology().is_lockstep()
+    {
+        return SwCooldownRate::Normal;
+    }
+    let flags = sim.cheat_flags();
+    if flags.sw_player_rate == 1
+        && flags.sw_ally_rate == 2
+        && flags.sw_enemy_rate == 2
+        && !flags.instant_superweapons
+    {
+        return SwCooldownRate::Normal;
+    }
+    let is_human = sim
+        .houses
+        .get(&owner)
+        .is_some_and(|house| house.is_controlled_by_human(sim.session.rule_policy()));
+    let player_house = sw_local_player_house(sim);
+    if is_human || player_house == Some(owner) {
+        if flags.instant_superweapons {
+            return SwCooldownRate::Instant;
+        }
+        return match flags.sw_player_rate {
+            0 => SwCooldownRate::Half,
+            1 => SwCooldownRate::Normal,
+            2 => SwCooldownRate::Fast2x,
+            3 => SwCooldownRate::Fast4x,
+            4 => SwCooldownRate::Fast8x,
+            _ => SwCooldownRate::Instant,
+        };
+    }
+    let is_ally = crate::sim::cheats::trainer_is_helper_ai_house(&sim.debug_tools, owner)
+        || player_house
+            .is_some_and(|player| sim.house_alliances.is_allied(&sim.interner, player, owner));
+    let raw = if is_ally {
+        flags.sw_ally_rate
+    } else {
+        flags.sw_enemy_rate
+    };
+    match raw {
+        0 => SwCooldownRate::Disabled,
+        1 => SwCooldownRate::Half,
+        2 => SwCooldownRate::Normal,
+        3 => SwCooldownRate::Fast2x,
+        _ => SwCooldownRate::Fast4x,
+    }
+}
+
+/// Effective charge stockpile cap (`超武蓄能库`) for `owner`: nonzero only for
+/// the local player house outside Network/Replay sessions.
+pub(crate) fn sw_stockpile_cap_for(sim: &Simulation, owner: InternedId) -> u16 {
+    use crate::sim::cheats::DebugSessionContext;
+    if matches!(
+        sim.debug_session_context(),
+        DebugSessionContext::Network | DebugSessionContext::Replay
+    ) {
+        return 0;
+    }
+    let cap = sim.cheat_flags().sw_charge_cap;
+    if cap == 0 {
+        return 0;
+    }
+    let is_human = sim
+        .houses
+        .get(&owner)
+        .is_some_and(|house| house.is_controlled_by_human(sim.session.rule_policy()));
+    if is_human || sw_local_player_house(sim) == Some(owner) {
+        u16::from(cap)
+    } else {
+        0
+    }
+}
+
+/// Offline single-player superweapon range, designator, and inhibitor bypass:
+/// active only in `DebugSessionContext::Offline` (non-lockstep) for manual
+/// target checks (`!automatic`) by the local human house when at least one
+/// sandbox superweapon modifier (`sw_formation_mode`, `sw_charge_cap`, or
+/// `sw_player_rate > 1`) is enabled.
+pub(crate) fn sw_offline_range_designator_bypass_for(
+    sim: &Simulation,
+    owner: InternedId,
+    automatic: bool,
+) -> bool {
+    use crate::sim::cheats::DebugSessionContext;
+    if automatic
+        || sim.debug_session_context() != DebugSessionContext::Offline
+        || sim.session.execution_topology().is_lockstep()
+    {
+        return false;
+    }
+    let flags = sim.cheat_flags();
+    if flags.sw_formation_mode == 0 && flags.sw_charge_cap == 0 && flags.sw_player_rate <= 1 {
+        return false;
+    }
+    sw_local_player_house(sim) == Some(owner)
+}
+
+pub(crate) fn effective_concurrent_storm_cap(sim: &Simulation, rules: &RuleSet) -> i32 {
+    use crate::sim::cheats::DebugSessionContext;
+    let base = rules.general.lightning_storm_max_concurrent;
+    if sim.debug_session_context() != DebugSessionContext::Offline
+        || sim.session.execution_topology().is_lockstep()
+    {
+        return base;
+    }
+    base.max(256)
+}
+
+pub(crate) fn effective_concurrent_dominator_cap(sim: &Simulation, rules: &RuleSet) -> i32 {
+    use crate::sim::cheats::DebugSessionContext;
+    if sim.debug_session_context() != DebugSessionContext::Offline
+        || sim.session.execution_topology().is_lockstep()
+    {
+        return 1;
+    }
+    rules.general.lightning_storm_max_concurrent.max(256)
+}
+
 /// House4F8E28..4F8E84: each existing stock Super's AI6CBCA0, in type
 /// registry order, after this House's power/teams/EVA and before its defeat.
 /// Hold/revoke50AF10 and grant50B1D0 have their own reached caller phases.
@@ -2207,6 +2669,8 @@ pub(crate) fn tick_house_superweapon_instances(
             .houses
             .get(&owner)
             .is_some_and(|house| house.is_controlled_by_human(sim.session.rule_policy()));
+    let sw_rate = sw_cooldown_rate_for(sim, owner);
+    let sw_cap = sw_stockpile_cap_for(sim, owner);
     for name in &rules.super_weapon_order {
         let Some(type_id) = house_super(&sim.interner, &sim.super_weapons, owner, name) else {
             continue;
@@ -2221,6 +2685,9 @@ pub(crate) fn tick_house_superweapon_instances(
         if let Some(sw) = sw
             && sw.use_weeds
         {
+            if sw_rate == SwCooldownRate::Disabled {
+                continue;
+            }
             let amount = sw
                 .use_weeds_amount
                 .unwrap_or(rules.general.weed_capacity)
@@ -2233,6 +2700,9 @@ pub(crate) fn tick_house_superweapon_instances(
                 let Some(instance) = sim.super_weapons.instance_mut(&owner, &type_id) else {
                     continue;
                 };
+                if !instance.is_active || instance.is_suspended {
+                    continue;
+                }
                 let step = weed_charge_step(
                     total,
                     amount,
@@ -2265,20 +2735,108 @@ pub(crate) fn tick_house_superweapon_instances(
             }
             continue;
         }
-        let (fade, ready, drain_ended) = {
+        let (fade, announce_ready, drain_ended) = {
             let instance = sim
                 .super_weapons
                 .instance_mut(&owner, &type_id)
                 .expect("selected retained Super");
             // The fade head precedes the granted/held/readiness gates.
             let fade = instance.step_fade();
-            instance.step_building_charges();
             let charge_drain = sw.is_some_and(|sw| sw.use_charge_drain);
-            let running = instance.is_active
+            let frame_i32 = current_frame as i32;
+
+            // Stockpile at capacity: `cap` banked shots are exactly `cap` ready
+            // shots, so the background recharge holds (re-anchored at its full
+            // length every frame, never expiring) until a launch drops the bank
+            // below `cap`, then it runs normally again.
+            let stockpile_full = sw_cap > 0
+                && instance.stored_charges >= sw_cap
+                && instance.is_active
+                && !instance.is_suspended
+                && !charge_drain;
+            if stockpile_full {
+                if let Some(sw) = sw {
+                    let recharge = instance.recharge_time(sw);
+                    if !instance.is_ready && instance.charge_start_tick != -1 {
+                        instance.store_charge_timer(CdTimer::started(frame_i32, recharge));
+                    }
+                    let hold_frames = recharge.max(1);
+                    for charge in &mut instance.building_charges {
+                        if charge.left <= 0 {
+                            charge.left = hold_frames;
+                        }
+                    }
+                }
+            } else {
+                // Step independent per-building charges and adjust the native
+                // charge timer according to this house's 3-faction cooldown rate.
+                match sw_rate {
+                    SwCooldownRate::Disabled => {
+                        if instance.is_active
+                            && (!instance.is_ready
+                                || (charge_drain && instance.charge_drain_state == 0))
+                            && !instance.is_suspended
+                            && instance.charge_start_tick != -1
+                            && (!charge_drain || instance.charge_drain_state == 0)
+                        {
+                            instance.charge_start_tick = instance.charge_start_tick.wrapping_add(1);
+                        }
+                    }
+                    SwCooldownRate::Half => {
+                        if current_frame % 2 == 0 {
+                            if instance.is_active
+                                && !instance.is_ready
+                                && !instance.is_suspended
+                                && instance.charge_start_tick != -1
+                                && !charge_drain
+                            {
+                                instance.charge_start_tick =
+                                    instance.charge_start_tick.wrapping_add(1);
+                            }
+                        } else {
+                            instance.step_building_charges_by(1);
+                        }
+                    }
+                    SwCooldownRate::Normal => {
+                        instance.step_building_charges_by(1);
+                    }
+                    SwCooldownRate::Fast2x | SwCooldownRate::Fast4x | SwCooldownRate::Fast8x => {
+                        let extra = sw_rate.extra_frames_per_tick();
+                        instance.step_building_charges_by(1 + extra);
+                        if instance.is_active
+                            && !instance.is_ready
+                            && !instance.is_suspended
+                            && instance.charge_start_tick != -1
+                            && !charge_drain
+                        {
+                            let rem = instance.charge_timer().remaining(frame_i32);
+                            if rem > 0 {
+                                instance.store_charge_timer(CdTimer::started(
+                                    frame_i32,
+                                    rem.saturating_sub(extra).max(0),
+                                ));
+                            }
+                        }
+                    }
+                    SwCooldownRate::Instant => {
+                        instance.step_building_charges_by(1);
+                        if let Some(sw) = sw
+                            && instance.needs_debug_instant_charge(sw, current_frame)
+                        {
+                            instance.debug_charge_full(sw, current_frame);
+                        }
+                    }
+                }
+            }
+
+            let running = (sw_rate != SwCooldownRate::Disabled
+                || (charge_drain && instance.charge_drain_state == 2))
+                && !stockpile_full
+                && instance.is_active
                 && (!instance.is_ready || charge_drain)
                 && !instance.is_suspended
                 && instance.charge_start_tick != -1;
-            let expired = running && instance.charge_timer().expired(current_frame as i32);
+            let expired = running && instance.charge_timer().expired(frame_i32);
             // Ares SuperClass_Update_DrainMoney100358A0 (hook 6CBD6B), on a
             // running draining timer: every Money.DrainDelay frames left it
             // transacts Money.DrainAmount; an unaffordable one ends the drain
@@ -2290,7 +2848,7 @@ pub(crate) fn tick_house_superweapon_instances(
                     && charge_drain
                     && instance.charge_drain_state == 2
                     && sw.is_some_and(|sw| {
-                        let remaining = instance.charge_remaining(current_frame as i32);
+                        let remaining = instance.charge_remaining(frame_i32);
                         !drain_money(
                             &mut sim.houses,
                             &mut sim.sound_events,
@@ -2314,7 +2872,16 @@ pub(crate) fn tick_house_superweapon_instances(
             if ready {
                 instance.mark_ready(current_frame);
             }
-            (fade, ready, drain_ended)
+            let banked = if sw_cap > 0
+                && let Some(sw) = sw
+            {
+                instance.try_bank_stockpile(sw, sw_cap, current_frame)
+            } else {
+                false
+            };
+            // Avoid spamming EVA "Ready" on repeated stockpile refills (2..99).
+            let announce_ready = (ready && !banked) || (banked && instance.stored_charges == 1);
+            (fade, announce_ready, drain_ended)
         };
         if drain_ended && let Some(sw) = sw {
             // Ares Progress_Charged at 0x1003573F deactivates the draining type
@@ -2355,7 +2922,7 @@ pub(crate) fn tick_house_superweapon_instances(
                 world_z_leptons: z,
             });
         }
-        if ready {
+        if announce_ready {
             sim.sound_events.emit(SimSoundEvent::SuperWeaponReady {
                 owner,
                 sw_type: type_id,
@@ -3498,12 +4065,17 @@ fn sync_building_charges(
     rules: &RuleSet,
     owner: InternedId,
 ) {
+    let offline_multi_silo = !session.execution_topology().is_lockstep();
     let mut buildings: std::collections::BTreeMap<InternedId, Vec<u64>> = Default::default();
+    let mut nuke_silo_buildings: std::collections::BTreeMap<InternedId, Vec<u64>> =
+        Default::default();
     for building in owned_live_buildings(entities, houses, owner) {
-        if !string_interner
-            .object_type(building.type_ref(), rules)
-            .is_some_and(|object| object.super_weapon_per_building)
-        {
+        let Some(object) = string_interner.object_type(building.type_ref(), rules) else {
+            continue;
+        };
+        let explicit_per_bldg = object.super_weapon_per_building;
+        let auto_nuke_silo = !explicit_per_bldg && offline_multi_silo && object.nuke_silo;
+        if !explicit_per_bldg && !auto_nuke_silo {
             continue;
         }
         for name in provided_supers(
@@ -3517,7 +4089,14 @@ fn sync_building_charges(
             false,
         ) {
             if let Some(id) = string_interner.get(name) {
-                buildings.entry(id).or_default().push(building.stable_id());
+                if explicit_per_bldg {
+                    buildings.entry(id).or_default().push(building.stable_id());
+                } else {
+                    nuke_silo_buildings
+                        .entry(id)
+                        .or_default()
+                        .push(building.stable_id());
+                }
             }
         }
     }
@@ -3534,7 +4113,16 @@ fn sync_building_charges(
             && !sw.post_click;
         let recharge = instance.recharge_time(sw);
         if stacks {
-            let ids = buildings.get(type_id).cloned().unwrap_or_default();
+            let ids = if let Some(explicit_ids) = buildings.get(type_id) {
+                explicit_ids.clone()
+            } else if let Some(silo_ids) = nuke_silo_buildings.get(type_id)
+                && (silo_ids.len() >= 2
+                    || (silo_ids.len() == 1 && instance.charge_owner().is_some()))
+            {
+                silo_ids.clone()
+            } else {
+                Vec::new()
+            };
             instance.set_building_count(&ids, recharge, frame);
         } else {
             instance.set_building_count(&[], recharge, frame);
@@ -3814,10 +4402,12 @@ pub fn trigger_grant_super(
         false,
     );
     if !one_time {
-        super_weapons
-            .instance_mut(&owner, &type_id)
-            .unwrap()
-            .can_lose = false;
+        let inst = super_weapons.instance_mut(&owner, &type_id).unwrap();
+        inst.can_lose = false;
+        if inst.trainer_grant_mask != 0 {
+            // Subsequent permanent trigger grant supersedes pre-trainer revocability.
+            inst.trainer_grant_mask = 0x01 | 0x02;
+        }
     }
     true
 }
@@ -3935,16 +4525,70 @@ pub(crate) fn grant_super_for_trainer(
     type_id: InternedId,
     one_time: bool,
 ) -> Option<TrainerSuperGrantReceipt> {
+    grant_super_for_trainer_ready(
+        interner,
+        session,
+        substrate,
+        houses,
+        super_weapons,
+        rules,
+        owner,
+        type_id,
+        one_time,
+        true,
+    )
+}
+
+/// [`grant_super_for_trainer`] that leaves a newly granted superweapon on its
+/// normal recharge timer (`ready_now = false`) instead of snapping it to 100%
+/// Ready: the `bypass_map_sw_fallback` T3 guarantee grants through this so the
+/// fallback weapon charges like any other. An already-active instance keeps its
+/// current charge.
+pub(crate) fn grant_super_for_trainer_charging(
+    interner: &StringInterner,
+    session: &ScenarioSession,
+    substrate: &mut ObjectSubstrate,
+    houses: &mut Houses,
+    super_weapons: &mut SuperWeapons,
+    rules: &RuleSet,
+    owner: InternedId,
+    type_id: InternedId,
+    one_time: bool,
+) -> Option<TrainerSuperGrantReceipt> {
+    grant_super_for_trainer_ready(
+        interner,
+        session,
+        substrate,
+        houses,
+        super_weapons,
+        rules,
+        owner,
+        type_id,
+        one_time,
+        false,
+    )
+}
+
+/// Shared body of the trainer grants; `ready_now` snaps the weapon to 100%
+/// Ready (the trainer button) or leaves its normal recharge running.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn grant_super_for_trainer_ready(
+    interner: &StringInterner,
+    session: &ScenarioSession,
+    substrate: &mut ObjectSubstrate,
+    houses: &mut Houses,
+    super_weapons: &mut SuperWeapons,
+    rules: &RuleSet,
+    owner: InternedId,
+    type_id: InternedId,
+    one_time: bool,
+    ready_now: bool,
+) -> Option<TrainerSuperGrantReceipt> {
     let sw = rules.super_weapon(interner.resolve(type_id))?;
     let frame = session.binary_frame();
-    let (prev_active, prev_can_lose, prev_one_time, prev_suspended) = {
+    let (prev_active, prev_can_lose, prev_one_time) = {
         let inst = super_weapons.ensure_house_instance(owner, type_id, frame as i32);
-        (
-            inst.is_active(),
-            inst.can_lose(),
-            inst.is_one_time(),
-            inst.is_suspended(),
-        )
+        (inst.is_active(), inst.can_lose(), inst.is_one_time())
     };
     if !prev_active {
         grant_super(
@@ -3960,20 +4604,25 @@ pub(crate) fn grant_super_for_trainer(
             false,
         );
     }
-    let upgrade_permanent = (!prev_active && !one_time)
-        || (prev_active && (!one_time || prev_suspended));
+    let upgrade_permanent = !one_time && (!prev_active || prev_can_lose || prev_one_time);
+    let modified_ownership = !prev_active || upgrade_permanent;
     if let Some(instance) = super_weapons.instance_mut(&owner, &type_id) {
+        if modified_ownership {
+            instance.record_trainer_grant_origin(prev_active, prev_can_lose, prev_one_time);
+        }
         if upgrade_permanent {
             instance.set_trainer_permanent();
         }
-        instance.debug_ready_now(sw, frame);
+        if ready_now {
+            instance.debug_ready_now(sw, frame);
+        }
     }
     houses.request_house_tech_tree_recheck(owner);
     Some(TrainerSuperGrantReceipt {
         prev_active,
         prev_can_lose,
         prev_one_time,
-        modified_ownership: !prev_active || upgrade_permanent,
+        modified_ownership,
     })
 }
 
@@ -4057,6 +4706,147 @@ pub(crate) fn revoke_super_for_trainer(
     };
     houses.request_house_tech_tree_recheck(owner);
     deactivated
+}
+
+/// Return the paired `PostClick` destination superweapon ID when `(source, sw)`
+/// forms an Ares money-bearing two-stage superweapon pair.
+pub fn paid_two_stage_destination(
+    interner: &StringInterner,
+    rules: &RuleSet,
+    source: InternedId,
+    sw: &SuperWeaponType,
+) -> Option<InternedId> {
+    two_stage::destination_for_source(interner, rules, source, sw)
+}
+
+/// Preflight check for VERA AI before issuing `BeginPaidSuperWeapon` +
+/// `CompletePaidSuperWeapon` in one frame so neither stage can refuse mid-pair
+/// and leave the source superweapon stuck in pending selection.
+#[allow(clippy::too_many_arguments)]
+pub fn can_ai_fire_paid_two_stage_pair(
+    sim: &crate::sim::world::Simulation,
+    rules: &RuleSet,
+    owner: InternedId,
+    source: InternedId,
+    source_sw: &SuperWeaponType,
+    destination: InternedId,
+    destination_sw: &SuperWeaponType,
+    src_cell: (u16, u16),
+    dst_cell: (u16, u16),
+) -> bool {
+    if !rules.ares_form() || src_cell == dst_cell {
+        return false;
+    }
+    if two_stage::destination_for_source(sim.interner(), rules, source, source_sw)
+        != Some(destination)
+    {
+        return false;
+    }
+    if !two_stage::source_available(
+        sim.entities(),
+        sim.interner(),
+        sim.session(),
+        sim.houses(),
+        sim.power_states(),
+        &sim.super_weapons,
+        rules,
+        owner,
+        source,
+        source_sw,
+    ) {
+        return false;
+    }
+    let Some(house_supers) = sim.super_weapons().get(&owner) else {
+        return false;
+    };
+    if !house_supers
+        .get(&source)
+        .is_some_and(|inst| inst.is_active() && (inst.is_ready() || inst.stored_charges() > 0) && !inst.is_suspended())
+        || !house_supers
+            .get(&destination)
+            .is_some_and(|inst| inst.is_active() && !inst.is_suspended())
+    {
+        return false;
+    }
+    if rules.refuses_warp_of_held_chronosphere()
+        && house_supers
+            .get(&source)
+            .is_some_and(|inst| inst.is_suspended())
+    {
+        return false;
+    }
+    if source_sw.money_amount < 0 {
+        let available = crate::sim::credit_income::available_money(sim.houses(), owner);
+        if available < source_sw.money_amount.saturating_neg() {
+            return false;
+        }
+    }
+    can_ai_fire_ares_two_stage_cells(
+        sim,
+        rules,
+        owner,
+        source_sw,
+        destination_sw,
+        src_cell,
+        dst_cell,
+    )
+}
+
+/// Preflight target check for both paid and non-paid Ares two-stage superweapon
+/// pairs (`Manual` target semantics matching `LaunchSuperWeapon` /
+/// `BeginPaidSuperWeapon` + `CompletePaidSuperWeapon`).
+pub fn can_ai_fire_ares_two_stage_cells(
+    sim: &crate::sim::world::Simulation,
+    rules: &RuleSet,
+    owner: InternedId,
+    source_sw: &SuperWeaponType,
+    destination_sw: &SuperWeaponType,
+    src_cell: (u16, u16),
+    dst_cell: (u16, u16),
+) -> bool {
+    if !rules.ares_form() || src_cell == dst_cell {
+        return false;
+    }
+    let terrain = sim.resolved_terrain();
+    let bounds = sim.playfield_bounds();
+    targeting::on_map(bounds, terrain, src_cell)
+        && targeting::on_map(bounds, terrain, dst_cell)
+        && targeting::check(
+            sim.occupancy(),
+            sim.entities(),
+            sim.interner(),
+            sim.session(),
+            &sim.fog,
+            &sim.house_alliances,
+            sim.houses(),
+            terrain,
+            sim.power_states(),
+            &sim.super_weapons,
+            rules,
+            owner,
+            source_sw,
+            src_cell,
+            false,
+        )
+        .is_ok()
+        && targeting::check(
+            sim.occupancy(),
+            sim.entities(),
+            sim.interner(),
+            sim.session(),
+            &sim.fog,
+            &sim.house_alliances,
+            sim.houses(),
+            terrain,
+            sim.power_states(),
+            &sim.super_weapons,
+            rules,
+            owner,
+            destination_sw,
+            dst_cell,
+            false,
+        )
+        .is_ok()
 }
 
 #[cfg(any(test, feature = "test-support"))]

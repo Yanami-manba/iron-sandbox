@@ -306,6 +306,7 @@ impl Probe {
                         viewer: None,
                         fog: None,
                         fog_of_war: false,
+                        house_colors: None,
                     },
                     &mut bodies,
                 );

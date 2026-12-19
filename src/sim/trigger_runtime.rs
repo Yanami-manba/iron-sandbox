@@ -801,14 +801,19 @@ impl TriggerRuntime {
         self.module.listens(kind) || self.forwards_to_clients(kind)
     }
 
+    /// Whether `subject` currently has an attached map/script trigger tag.
+    #[inline]
+    pub(crate) fn has_object_tag(&self, subject: u64) -> bool {
+        self.attachments
+            .contains_key(&TagAttachment::Object(subject))
+    }
+
     /// Whether object event `kind` raised on `subject` reaches anything: the
     /// object's attached Tag, or a module or client listening for `kind`
     /// (the two receivers of `Simulation::dispatch_object_tag_event`).
     #[inline]
     pub(crate) fn object_event_listened(&self, subject: u64, kind: i32) -> bool {
-        self.attachments
-            .contains_key(&TagAttachment::Object(subject))
-            || self.module_listens(kind)
+        self.has_object_tag(subject) || self.module_listens(kind)
     }
 
     /// Whether an event of `kind` goes to the client outbox.
@@ -888,6 +893,10 @@ impl TriggerRuntime {
     #[cfg(any(test, feature = "test-support"))]
     pub fn attachments_for_test(&self) -> &BTreeMap<TagAttachment, usize> {
         &self.attachments
+    }
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn attachments_mut_for_test(&mut self) -> &mut BTreeMap<TagAttachment, usize> {
+        &mut self.attachments
     }
     #[cfg(any(test, feature = "test-support"))]
     pub fn action_trace_for_test(&self) -> &[(i32, i32)] {

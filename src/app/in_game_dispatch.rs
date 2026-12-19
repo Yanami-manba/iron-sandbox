@@ -949,9 +949,10 @@ fn tactical_left_up(
             match_state.input.selection_order(),
             match_state.input.selection_order_pending(),
         );
-        let map_order = map_entity_creation_order(sim.entities());
         let held_type_select = type_select_held;
+        let map_order: Vec<u64>;
         let scope_order = if match_state.input.type_select().across_map() {
+            map_order = map_entity_creation_order(sim.entities());
             map_order.as_slice()
         } else {
             screen_order.as_slice()

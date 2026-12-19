@@ -821,6 +821,10 @@ fn http_token(byte: u8) -> bool {
 }
 
 fn serve_connection(stream: &mut TcpStream, shared: &Shared, id: u64) -> io::Result<()> {
+    // On Windows Winsock2, `accept()` inherits `FIONBIO` from the non-blocking
+    // listener; explicitly switch back to blocking so `SO_RCVTIMEO`/`SO_SNDTIMEO`
+    // block in the kernel instead of busy-spinning 100% CPU on `WouldBlock`.
+    stream.set_nonblocking(false)?;
     stream.set_nodelay(true)?;
     stream.set_read_timeout(Some(POLL))?;
     stream.set_write_timeout(Some(POLL))?;

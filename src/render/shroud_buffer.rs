@@ -1068,6 +1068,15 @@ pub struct ShroudBuffer {
     redraw_required: bool,
     /// Counts the compositions `drawn_blits` alone does not describe.
     epoch: u64,
+    /// Mass-battle fast render mode: throttle fog-only recomposes when the
+    /// camera/zoom/options are stationary so 33-52 MP zoomed-out A-planes do
+    /// not rebuild and invalidate `TerrainPicture` every tick.
+    fast_mass_battle: bool,
+    /// Remaining stationary fog-only frames to skip before recomposing again.
+    fog_cooldown: u8,
+    /// True when `fog_cooldown` deferred a dirty fog update; keeps `RedrawGate`
+    /// from settling on `Stands` until the deferred shroud recompose runs.
+    pending_fog_update: bool,
 }
 
 /// Same virtual-pixel coverage as the camera projection; no arbitrary4096
@@ -1230,6 +1239,9 @@ impl ShroudBuffer {
             next_alpha_shapes: Vec::new(),
             epoch: 0,
             redraw_required: true,
+            fast_mass_battle: false,
+            fog_cooldown: 0,
+            pending_fog_update: false,
         }
     }
 
@@ -1268,12 +1280,29 @@ impl ShroudBuffer {
         }
     }
 
+    /// Enable or disable mass-battle fog-only recompose throttling.
+    pub fn set_fast_mass_battle(&mut self, enabled: bool) {
+        self.fast_mass_battle = enabled;
+        if !enabled {
+            self.fog_cooldown = 0;
+            self.pending_fog_update = false;
+        }
+    }
+
+    /// True when stationary fog throttling deferred a fog change that still
+    /// needs a redraw on an upcoming frame.
+    pub fn has_pending_fog_update(&self) -> bool {
+        self.pending_fog_update
+    }
+
     /// Invalidate the fog dirty-gate so the next frame rebuilds regardless of
     /// generation (F10): the view-cache generation restarts from zero after a
     /// load, so an equal counter value no longer proves an unchanged view.
     pub fn mark_stale(&mut self) {
         self.last_fog_gen = u64::MAX;
         self.redraw_required = true;
+        self.fog_cooldown = 0;
+        self.pending_fog_update = false;
     }
 
     /// Recompose the plane if the camera moved, fog changed, or the screen
@@ -1335,8 +1364,20 @@ impl ShroudBuffer {
             && cam_y_r == self.last_cam_y
             && (zoom - self.last_zoom).abs() < 1e-6;
         if same_view && fog.view_generation() == self.last_fog_gen {
+            self.fog_cooldown = self.fog_cooldown.saturating_sub(1);
+            self.pending_fog_update = false;
             return false;
         }
+        // In MassBattleFastRender mode, throttle stationary fog-only recomposes
+        // to at most once every 4 frames. Camera panning, zooming, resizes,
+        // alpha-shape updates, owner/options changes, and loads always bypass
+        // throttling immediately so shroud never leaves stale black holes.
+        if self.fast_mass_battle && same_view && !self.redraw_required && self.fog_cooldown > 0 {
+            self.fog_cooldown -= 1;
+            self.pending_fog_update = true;
+            return false;
+        }
+        self.pending_fog_update = false;
         self.last_fog_gen = fog.view_generation();
         self.last_owner = Some(owner);
         self.last_fog_options = fog_options;
@@ -1346,6 +1387,12 @@ impl ShroudBuffer {
 
         let mut blits = std::mem::take(&mut self.next_blits);
         self.collect_blits(fog, owner, native_cells, fog_options, &mut blits);
+        if self.fast_mass_battle && same_view {
+            const FAST_FOG_COOLDOWN_FRAMES: u8 = 3;
+            self.fog_cooldown = FAST_FOG_COOLDOWN_FRAMES;
+        } else {
+            self.fog_cooldown = 0;
+        }
         if same_view && !self.redraw_required && blits == self.drawn_blits {
             self.next_blits = blits;
             return false;

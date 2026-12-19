@@ -52,7 +52,7 @@ use crate::sim::teams::TeamRoster;
 use crate::sim::terrain_object::TerrainObjectStore;
 use crate::sim::vision::FogState;
 use crate::sim::world::gated::DebugTools;
-use crate::sim::world::jumpjet_cruise::airborne_jumpjet_bound_for;
+use crate::sim::world::jumpjet_cruise::airborne_jumpjet_destinations;
 use crate::sim::world::network_commands::network_timing_host_house;
 use crate::sim::world::object_entry::mover_can_enter;
 use crate::sim::world::world_commands::command_actor_outside_scope;
@@ -2154,13 +2154,20 @@ fn keep_jumpjets_off_promised_cells(
     if range <= 0 {
         return;
     }
+    let member_id_by_cmd: std::collections::BTreeMap<usize, u64> = members
+        .iter()
+        .map(|member| (member.command_index, member.entity_id))
+        .collect();
+    // Pre-index airborne Jumpjet destinations once (cell -> (first_id, count))
+    // so `promised(cell)` is O(log J_air) instead of rescanning all `airborne_ids()`
+    // per candidate ring cell per ordered Jumpjet.
+    let mut airborne_dests: std::collections::BTreeMap<(i16, i16), (u64, u32)> =
+        std::collections::BTreeMap::new();
+    let mut airborne_indexed = false;
+    let mut offsets: Vec<(i32, i32, i32)> = Vec::new();
     let mut given = std::collections::BTreeSet::new();
     for assignment in assignments {
-        let Some(id) = members
-            .iter()
-            .find(|member| member.command_index == assignment.command_index)
-            .map(|member| member.entity_id)
-        else {
+        let Some(&id) = member_id_by_cmd.get(&assignment.command_index) else {
             continue;
         };
         let jumpjet = entities.get(id).is_some_and(|entity| {
@@ -2171,28 +2178,42 @@ fn keep_jumpjets_off_promised_cells(
         if !jumpjet {
             continue;
         }
-        let promised = |cell: (i16, i16), given: &std::collections::BTreeSet<(i16, i16)>| {
-            given.contains(&cell) || airborne_jumpjet_bound_for(entities, cell, id).is_some()
-        };
-        let from = assignment.destination;
-        if promised(from, &given) {
-            let mut cells: Vec<(i32, i32, i32)> = Vec::new();
+        if !airborne_indexed {
+            airborne_indexed = true;
+            airborne_dests = airborne_jumpjet_destinations(entities);
             for dy in -range..=range {
                 for dx in -range..=range {
                     let distance = dx * dx + dy * dy;
                     if distance != 0 && distance <= range * range {
-                        cells.push((distance, dy, dx));
+                        offsets.push((distance, dy, dx));
                     }
                 }
             }
-            cells.sort_unstable();
-            let free = cells.into_iter().find_map(|(_, dy, dx)| {
+            offsets.sort_unstable();
+        }
+        let promised = |cell: (i16, i16), given: &std::collections::BTreeSet<(i16, i16)>| {
+            given.contains(&cell)
+                || airborne_dests
+                    .get(&cell)
+                    .is_some_and(|&(first_id, count)| count > 1 || first_id != id)
+        };
+        let from = assignment.destination;
+        if promised(from, &given) {
+            let free = offsets.iter().find_map(|&(_, dy, dx)| {
                 let x = i16::try_from(i32::from(from.0) + dx)
                     .ok()
                     .filter(|x| *x >= 0)?;
                 let y = i16::try_from(i32::from(from.1) + dy)
                     .ok()
                     .filter(|y| *y >= 0)?;
+                if promised((x, y), &given) {
+                    // Preserve `SharedCellDummy` coordinate stamping when an
+                    // out-of-diamond cell would previously have reached `mover_can_enter`.
+                    if let Some(t) = terrain {
+                        let _ = NativeCellQuery::canonical(t).lookup((x, y));
+                    }
+                    return None;
+                }
                 let clear = mover_can_enter(
                     playfield_bounds,
                     object_placement_scope_depth,
@@ -2218,7 +2239,7 @@ fn keep_jumpjets_off_promised_cells(
                     rules,
                 )
                 .is_ok_and(|code| code == 0);
-                (clear && !promised((x, y), &given)).then_some((x, y))
+                clear.then_some((x, y))
             });
             if let Some(cell) = free {
                 assignment.destination = cell;

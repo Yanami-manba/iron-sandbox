@@ -2235,6 +2235,7 @@ pub(in crate::sim::world) use scan_batch::batched_scans;
 pub use scan_batch::batched_scans_used;
 pub(crate) use scan_batch::finish_batched_scans;
 pub(in crate::sim::world) use scan_batch::install_scan_answers;
+pub(in crate::sim::world) use scan_batch::install_scan_spatial_tiles;
 pub(crate) use scan_batch::note_disguise_blink_started;
 pub(in crate::sim::world) use scan_batch::release_batched_scan_pick;
 pub use target_scan::engage_check;

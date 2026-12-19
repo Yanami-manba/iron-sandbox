@@ -1,3 +1,4 @@
+// Modified for IronSandbox (2026-12-17) — GPLv3-only
 //! A launcher's online room (docs/en/spawn.md "Online rooms").
 //!
 //! `[Relay] Room` names a file beside spawn.ini that holds the room's options
@@ -294,6 +295,10 @@ pub fn download_official_rules(
         complete: bool,
     }
 
+    anyhow::ensure!(
+        !crate::app::lobby_http::is_blocked_upstream_host(service_url),
+        "IronSandbox 非官方单机衍生版已禁用上游官方在线大厅连接"
+    );
     pin.validate(mode)?;
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .https_only(service_url.starts_with("https://"))

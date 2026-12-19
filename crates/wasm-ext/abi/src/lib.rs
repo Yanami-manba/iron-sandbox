@@ -858,10 +858,20 @@ impl Limits {
     /// Memory a "mod AI" seat adds to the mod module (RFC 0001 15.4).
     pub const SEAT_MEMORY: usize = 8 << 20;
 
-    /// These limits with `seats` "mod AI" seats added.
+    /// Maximum "mod AI" seats allowed per module (8-player skirmish ceiling).
+    pub const MAX_SEATS: usize = 8;
+
+    /// These limits with `seats` "mod AI" seats added (bounded and saturating).
     pub const fn with_seats(self, seats: usize) -> Self {
+        let bounded = if seats > Self::MAX_SEATS {
+            Self::MAX_SEATS
+        } else {
+            seats
+        };
         Self {
-            memory_bytes: self.memory_bytes + seats * Self::SEAT_MEMORY,
+            memory_bytes: self
+                .memory_bytes
+                .saturating_add(bounded.saturating_mul(Self::SEAT_MEMORY)),
         }
     }
 }

@@ -1,3 +1,4 @@
+// Modified for IronSandbox (2026-12-17) — GPLv3-only
 //! The target scan every Techno shares, and its gates:
 //! - `TechnoClass::Retaliate_And_Scan @ 0x00709820` (vt+0x39C), the one
 //!   scanner: the passive block calls it with mask 1, `FootClass::
@@ -651,6 +652,22 @@ impl PassiveScanWorld<'_> {
 /// ([`retaliate_and_scan`]), then the scan's writes to its scanner
 /// ([`Simulation::commit_threat_scan`]: Foot `+0x688`'s clear). Nothing is
 /// assigned or debited, and `+0x50C` stays as it is.
+/// Deterministic high-entity-count staggered passive targeting delay.
+/// Below 512 live entities, returns `base` unchanged so native timings and
+/// small-skirmish tests stay bit-for-bit identical. At massive unit counts,
+/// staggers rescanning deterministically by `entity_id` without consuming RNG.
+pub(super) fn high_load_targeting_delay(base: i32, entity_count: usize, entity_id: u64) -> i32 {
+    if entity_count < 512 {
+        base
+    } else if entity_count < 1024 {
+        base.saturating_add(8 + ((entity_id as i32) & 7))
+    } else if entity_count < 2048 {
+        base.saturating_add(16 + ((entity_id as i32) & 15))
+    } else {
+        base.saturating_add(24 + ((entity_id as i32) & 15))
+    }
+}
+
 pub(in crate::sim::world) fn commit_empty_passive_scan(
     entities: &mut EntityStore,
     scenario_rng: &mut SimRng,
@@ -664,11 +681,12 @@ pub(in crate::sim::world) fn commit_empty_passive_scan(
         .is_some_and(|entity| entity.mission.current().raw() == AREA_GUARD_MISSION);
     let draw = scenario_rng.next_range_i32_inclusive(0, 2);
     let general = &rules.general;
-    let delay = if area_guard {
+    let base_delay = if area_guard {
         general.guard_area_targeting_delay
     } else {
         general.normal_targeting_delay
     };
+    let delay = high_load_targeting_delay(base_delay, entities.len(), id);
     if let Some(scan) = entities.passive_scan_mut(id) {
         scan.stamp_scan(frame);
         scan.arm_timer(frame, delay.wrapping_add(draw) as u32);
@@ -1076,6 +1094,52 @@ pub(super) fn fire_error_at(
     weapon_index: i32,
     check_range: bool,
 ) -> FireError {
+    fire_error_at_for_trainer(
+        occupancy,
+        entities,
+        bombs,
+        voxel_anims,
+        interner,
+        terrain_objects,
+        session,
+        fog,
+        alliances,
+        active_wave_links,
+        houses,
+        terrain,
+        overlays,
+        power_states,
+        None,
+        rules,
+        id,
+        target,
+        weapon_index,
+        check_range,
+    )
+}
+
+pub(super) fn fire_error_at_for_trainer(
+    occupancy: &OccupancyGrid,
+    entities: &EntityStore,
+    bombs: &crate::sim::bomb::BombList,
+    voxel_anims: &VoxelAnimStore,
+    interner: &StringInterner,
+    terrain_objects: &TerrainObjectStore,
+    session: &ScenarioSession,
+    fog: &FogState,
+    alliances: &HouseAlliances,
+    active_wave_links: &ActiveWaveLinks,
+    houses: &Houses,
+    terrain: Option<&ResolvedTerrainGrid>,
+    overlays: Option<&crate::sim::overlay_grid::OverlayGrid>,
+    power_states: &PowerStates,
+    debug_tools: Option<&crate::sim::world::gated::DebugTools>,
+    rules: &RuleSet,
+    id: u64,
+    target: Option<TargetKind>,
+    weapon_index: i32,
+    check_range: bool,
+) -> FireError {
     fire_subject(
         occupancy,
         entities,
@@ -1097,7 +1161,7 @@ pub(super) fn fire_error_at(
         weapon_index,
     )
     .map_or(FireError::Illegal, |subject| {
-        subject.fire_error(check_range)
+        subject.fire_error_for_trainer(debug_tools, check_range)
     })
 }
 
@@ -1503,11 +1567,12 @@ impl<'r> ScanHost for WorldScan<'_, 'r> {
 
     fn targeting_delay(&self, area_guard: bool) -> i32 {
         let general = &self.rules.general;
-        if area_guard {
+        let base = if area_guard {
             general.guard_area_targeting_delay
         } else {
             general.normal_targeting_delay
-        }
+        };
+        high_load_targeting_delay(base, self.sim.substrate.entities.len(), self.id)
     }
 
     fn arm_targeting_timer(&mut self, start: i32, duration: i32) {
@@ -1618,6 +1683,7 @@ impl<'r> ScanHost for WorldScan<'_, 'r> {
             self.sim.map.overlay_grid.as_ref(),
             self.sim.map.bridge_state.as_ref(),
             &self.sim.power_states,
+            Some(&self.sim.debug_tools),
             ScanCall::Turn,
             self.rules,
             self.ctx.overlay_registry,
@@ -1711,16 +1777,20 @@ impl Simulation {
         mask: ScanMission,
         scan_coord: Option<[i32; 3]>,
     ) -> Option<TargetKind> {
-        greatest_threat_represented_with_bridge_state(
+        let result = threat_scan(
             self.playfield_bounds(),
             self.playfield_size_height(),
-            &mut self.substrate,
+            &self.substrate.display,
+            &self.substrate.occupancy,
+            &self.substrate.raw_cell_occupation,
+            &self.substrate.entities,
             &self.bombs,
+            &self.substrate.voxel_anims,
             &self.interner,
             &self.type_tech_levels,
             &self.terrain_objects,
             &self.session,
-            &mut self.scenario_rng,
+            &self.scenario_rng,
             &self.fog,
             &self.house_alliances,
             &self.active_wave_links,
@@ -1732,12 +1802,14 @@ impl Simulation {
             self.map.overlay_grid.as_ref(),
             self.map.bridge_state.as_ref(),
             &self.power_states,
+            Some(&self.debug_tools),
             rules,
             overlay_registry,
             id,
             mask,
             scan_coord,
-        )
+        );
+        Simulation::commit_threat_scan(&mut self.scenario_rng, &mut self.substrate.entities, id, result)
     }
 }
 
@@ -1798,6 +1870,7 @@ pub(crate) fn greatest_threat_represented_with_bridge_state(
         overlays,
         bridge_state,
         power_states,
+        None,
         rules,
         overlay_registry,
         id,
@@ -1891,6 +1964,7 @@ fn batched_greatest_threat(
     overlays: Option<&crate::sim::overlay_grid::OverlayGrid>,
     bridge_state: Option<&crate::sim::bridge_state::BridgeRuntimeState>,
     power_states: &PowerStates,
+    debug_tools: Option<&crate::sim::world::gated::DebugTools>,
     call: ScanCall,
     rules: &RuleSet,
     overlay_registry: Option<&OverlayTypeRegistry>,
@@ -1934,7 +2008,7 @@ fn batched_greatest_threat(
     };
     let result = match batched {
         Some(answer) => answer,
-        None => threat_scan(
+        None => threat_scan_with_tiles(
             playfield_bounds,
             playfield_size_height,
             &substrate.display,
@@ -1959,6 +2033,8 @@ fn batched_greatest_threat(
             overlays,
             bridge_state,
             power_states,
+            debug_tools,
+            None,
             rules,
             overlay_registry,
             id,
@@ -2008,6 +2084,76 @@ pub(super) fn threat_scan(
     overlays: Option<&crate::sim::overlay_grid::OverlayGrid>,
     bridge_state: Option<&crate::sim::bridge_state::BridgeRuntimeState>,
     power_states: &PowerStates,
+    debug_tools: Option<&crate::sim::world::gated::DebugTools>,
+    rules: &RuleSet,
+    overlay_registry: Option<&OverlayTypeRegistry>,
+    id: u64,
+    mask: ScanMission,
+    scan_coord: Option<[i32; 3]>,
+) -> crate::sim::combat::greatest_threat::ThreatScanOutcome {
+    threat_scan_with_tiles(
+        playfield_bounds,
+        playfield_size_height,
+        display,
+        occupancy,
+        raw_occupation,
+        entities,
+        bombs,
+        voxel_anims,
+        interner,
+        type_tech_levels,
+        terrain_objects,
+        session,
+        rng,
+        fog,
+        alliances,
+        active_wave_links,
+        teams,
+        houses,
+        zone_grid,
+        path_grid,
+        terrain,
+        overlays,
+        bridge_state,
+        power_states,
+        debug_tools,
+        None,
+        rules,
+        overlay_registry,
+        id,
+        mask,
+        scan_coord,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn threat_scan_with_tiles(
+    playfield_bounds: Option<PlayfieldBounds>,
+    playfield_size_height: Option<i32>,
+    display: &DisplayLayers,
+    occupancy: &OccupancyGrid,
+    raw_occupation: &RawCellOccupationGrid,
+    entities: &EntityStore,
+    bombs: &crate::sim::bomb::BombList,
+    voxel_anims: &VoxelAnimStore,
+    interner: &StringInterner,
+    type_tech_levels: &TypeTechLevels,
+    terrain_objects: &TerrainObjectStore,
+    session: &ScenarioSession,
+    rng: &SimRng,
+    fog: &FogState,
+    alliances: &HouseAlliances,
+    active_wave_links: &ActiveWaveLinks,
+    teams: &dyn TeamRoster,
+    houses: &Houses,
+    zone_grid: Option<&ZoneGrid>,
+    path_grid: Option<&crate::sim::pathfinding::PathGrid>,
+    terrain: Option<&ResolvedTerrainGrid>,
+    overlays: Option<&crate::sim::overlay_grid::OverlayGrid>,
+    bridge_state: Option<&crate::sim::bridge_state::BridgeRuntimeState>,
+    power_states: &PowerStates,
+    debug_tools: Option<&crate::sim::world::gated::DebugTools>,
+    spatial_tiles: Option<&crate::sim::combat::greatest_threat::SpatialEnemyTileGrid>,
     rules: &RuleSet,
     overlay_registry: Option<&OverlayTypeRegistry>,
     id: u64,
@@ -2015,7 +2161,7 @@ pub(super) fn threat_scan(
     scan_coord: Option<[i32; 3]>,
 ) -> crate::sim::combat::greatest_threat::ThreatScanOutcome {
     let _area = crate::sim::frame_profile::area(crate::sim::frame_profile::phase::TARGETING);
-    crate::sim::combat::combat_targeting::greatest_threat_for_entity(
+    crate::sim::combat::combat_targeting::greatest_threat_for_entity_with_trainer(
         entities,
         occupancy,
         rules,
@@ -2058,8 +2204,10 @@ pub(super) fn threat_scan(
             terrain,
             overlays,
             power_states,
+            spatial_tiles,
         }),
         scan_coord,
+        debug_tools,
     )
 }
 
@@ -2169,6 +2317,7 @@ pub(crate) fn direct_greatest_threat(
         overlays,
         bridge_state,
         power_states,
+        None,
         ScanCall::Direct,
         rules,
         overlay_registry,

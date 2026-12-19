@@ -1,3 +1,4 @@
+// Modified for IronSandbox (2026-12-17) — GPLv3-only
 //! What a house may build: `HouseClass::CanBuild @ 0x004F7870`,
 //! `ObjectTypeClass::FindFactory @ 0x005F7900` (vtable `+0x94` of every
 //! TechnoType class) and `HouseClass::CheckBuildLimit @ 0x0050B370`.
@@ -63,6 +64,243 @@ pub enum CanBuild {
     Yes,
     /// -1: the house is at the type's build limit.
     AtLimit,
+}
+
+pub(crate) fn dynamic_ai_preset(
+    debug_tools: &DebugTools,
+    houses: &Houses,
+    rules: &RuleSet,
+    owner: InternedId,
+) -> Option<&'static crate::sim::ai_doctrine::AiDoctrinePreset> {
+    crate::sim::ai_base_defense::dynamic_ai_preset_for_rules(debug_tools, houses, rules, owner)
+}
+
+pub(crate) fn dynamic_ai_whitelisted_cap_bypass(
+    preset: Option<&crate::sim::ai_doctrine::AiDoctrinePreset>,
+    rules: &RuleSet,
+    obj: &ObjectType,
+) -> bool {
+    crate::sim::ai_base_defense::dynamic_ai_whitelisted_cap_bypass(preset, rules, obj)
+}
+
+pub(crate) fn dynamic_ai_live_and_queued_count(
+    interner: &StringInterner,
+    production: &ProductionState,
+    houses: &Houses,
+    rules: &RuleSet,
+    owner: InternedId,
+    preset: Option<&crate::sim::ai_doctrine::AiDoctrinePreset>,
+    obj: &ObjectType,
+) -> i32 {
+    crate::sim::ai_base_defense::dynamic_ai_live_and_queued_count(
+        interner, production, houses, rules, owner, preset, obj,
+    )
+}
+
+fn cross_subfaction_factory_owners_qualifies(
+    entities: &EntityStore,
+    interner: &StringInterner,
+    rules: &RuleSet,
+    house: &HouseState,
+    target: &ObjectType,
+) -> bool {
+    if crate::sim::factory_owners::qualifies(entities, interner, rules, house, target) {
+        return true;
+    }
+    let allowed = target.factory_owners();
+    let forbidden = target.forbidden_factory_owners();
+    let country_name = interner.resolve(house.house_type_id());
+    let matches_country = |cid: &str| -> bool {
+        !cid.is_empty()
+            && crate::sim::factory_owners::parent_or_self_country(rules, cid).is_some_and(|cidx| {
+                (allowed.is_empty() || allowed.contains(&cidx)) && !forbidden.contains(&cidx)
+            })
+    };
+    let any_side_country_accepted = matches_country(country_name)
+        || rules.cooperative_country_candidates().any(|(cid, _)| {
+            rules.country_side_index_raw(cid) == Some(house.side_index())
+                && !rules.country_or_parent_multiplay_passive(cid)
+                && matches_country(cid)
+        });
+    if !any_side_country_accepted {
+        return false;
+    }
+    house.base_projection().buildings().iter().any(|&id| {
+        entities.get(id).is_some_and(|building| {
+            interner
+                .object_type(building.type_ref(), rules)
+                .is_some_and(|ty| {
+                    ty.factory_has_all_plans()
+                        || ty.factory_type() == Some(FactoryType::for_category(target.category))
+                })
+        })
+    })
+}
+
+fn owns_prerequisites_or_whitelisted_fallback(
+    entities: &EntityStore,
+    interner: &StringInterner,
+    rules: &RuleSet,
+    house: &HouseState,
+    obj: &ObjectType,
+    dyn_preset: Option<&'static crate::sim::ai_doctrine::AiDoctrinePreset>,
+) -> bool {
+    if owns_prerequisites(entities, interner, rules, house, obj) {
+        return true;
+    }
+    if obj.category == ObjectCategory::Building
+        || !dynamic_ai_whitelisted_cap_bypass(dyn_preset, rules, obj)
+    {
+        return false;
+    }
+    let Some(preset) = dyn_preset else {
+        return false;
+    };
+    let cross_subfaction = preset.ext.cross_subfaction;
+    let country_name = interner.resolve(house.house_type_id());
+    let country_masks = crate::sim::ai_buildable::CountryBuildMasks::for_country(rules, country_name);
+    let side_index = house.side_index();
+
+    let is_side_buildable_bldg = |b_idx: i32| -> bool {
+        let Some(b) = rules.building_type_at(b_idx) else {
+            return false;
+        };
+        if b.wall || b.build_limit == 0 || preset.ext.forbids_building(&b.id) {
+            return false;
+        }
+        if rules
+            .base_tech_manifest()
+            .get(&b.id)
+            .is_some_and(|e| e.has_ai_lock)
+        {
+            return false;
+        }
+        if b.construction_yard {
+            return b.planned_for_side(side_index)
+                && if cross_subfaction {
+                    crate::sim::ai_buildable::side_cross_subfaction_admits(
+                        b,
+                        country_name,
+                        side_index,
+                        rules,
+                    )
+                } else {
+                    crate::sim::ai_buildable::owner_allows(b, country_masks.owner_bit(), rules)
+                };
+        }
+        let b_base_tl = rules
+            .base_tech_manifest()
+            .get(&b.id)
+            .map_or(b.tech_level, |e| e.tech_level);
+        if b_base_tl < 0 {
+            return false;
+        }
+        if crate::sim::ai_buildable::building_requires_foreign_con_yard(
+            rules,
+            b,
+            country_name,
+            country_masks,
+            side_index,
+            cross_subfaction,
+        ) {
+            return false;
+        }
+        if cross_subfaction {
+            crate::sim::ai_buildable::candidate_allowed_cross_subfaction(
+                b,
+                country_name,
+                side_index,
+                true,
+                rules,
+            )
+        } else {
+            crate::sim::ai_buildable::candidate_allowed(b, country_masks, side_index, true, rules)
+        }
+    };
+
+    let eff_owner_mask = if cross_subfaction {
+        crate::sim::ai_buildable::side_owner_mask(rules, country_name, side_index)
+    } else {
+        country_masks.owner_bit()
+    };
+
+    let entry_satisfiable_by_own_tree = |entry: Prerequisite| -> bool {
+        if rules.ares_form()
+            && let Some(group) = rules.ares_prerequisite_group(entry)
+        {
+            return group.members().iter().any(|m| match *m {
+                Prerequisite::Building(idx) => is_side_buildable_bldg(idx),
+                Prerequisite::Group(_) | Prerequisite::GenericGroup(_) => false,
+            }) || group.alternates().iter().any(|alt| {
+                rules
+                    .object_in_category(alt.category(), alt.id())
+                    .is_some_and(|o| {
+                        crate::sim::ai_buildable::owner_allows(o, eff_owner_mask, rules)
+                    })
+            });
+        }
+        match entry {
+            Prerequisite::Building(idx) => is_side_buildable_bldg(idx),
+            Prerequisite::Group(grp) => rules.prerequisite_list(grp).iter().any(|m| match *m {
+                Prerequisite::Building(idx) => is_side_buildable_bldg(idx),
+                Prerequisite::Group(_) | Prerequisite::GenericGroup(_) => false,
+            }),
+            Prerequisite::GenericGroup(_) => false,
+        }
+    };
+
+    let any_list_satisfiable_by_own_tree = if rules.ares_form() {
+        let mut lists = obj.ares_prerequisite_lists().peekable();
+        if lists.peek().is_none() {
+            true
+        } else {
+            lists.any(|list| list.iter().copied().all(entry_satisfiable_by_own_tree))
+        }
+    } else {
+        obj.prerequisite
+            .iter()
+            .copied()
+            .all(entry_satisfiable_by_own_tree)
+    };
+    if any_list_satisfiable_by_own_tree {
+        return false;
+    }
+
+    // `obj` depends on an off-side / stolen-tech / unbuildable prerequisite building:
+    // admit once the AI owns a live matching-category primary factory (+ T2/T3 tech tier).
+    let wanted_ft = FactoryType::for_category(obj.category);
+    let wanted_naval = obj.category == ObjectCategory::Vehicle && obj.naval;
+    let owns_matching_factory = house.base_projection().buildings().iter().any(|&id| {
+        entities.get(id).is_some_and(|b| {
+            !b.lifecycle.in_limbo()
+                && b.lifecycle.object_alive()
+                && !b.death.is_dying()
+                && entity_object_type(interner, b, rules).is_some_and(|bt| {
+                    bt.factory_type() == Some(wanted_ft) && bt.naval == wanted_naval
+                })
+        })
+    });
+    if !owns_matching_factory {
+        return false;
+    }
+    let base_tl = rules
+        .base_tech_manifest()
+        .get(&obj.id)
+        .map_or(obj.tech_level, |e| e.tech_level);
+    let owns_build_tech = house.base_projection().buildings().iter().any(|&id| {
+        entities.get(id).is_some_and(|b| {
+            !b.lifecycle.in_limbo()
+                && entity_object_type(interner, b, rules)
+                    .is_some_and(|bt| rules.is_build_tech(&bt.id))
+        })
+    });
+    if base_tl >= 8 {
+        owns_build_tech || crate::sim::armory::house_owns_t3_tech(entities, interner, rules, house)
+    } else if base_tl >= 5 {
+        owns_build_tech || crate::sim::armory::house_owns_t2_tech(entities, interner, rules, house)
+    } else {
+        true
+    }
 }
 
 /// Brutal VERA leaves civilians out of its production roster, including
@@ -139,13 +377,62 @@ pub fn can_build(
     if brutal_vera_bans_civilian(houses, owner, obj) {
         return CanBuild::No;
     }
+    if crate::sim::cheats::trainer_is_dynamic_ai_house(debug_tools, owner)
+        && crate::sim::commander_bridge::is_spawner_child_object(rules, obj)
+    {
+        return CanBuild::No;
+    }
+    let dyn_preset = dynamic_ai_preset(debug_tools, houses, rules, owner);
+    if let Some(p) = dyn_preset {
+        let tier_idx = crate::sim::ai_base_defense::dynamic_ai_tier_idx(debug_tools);
+        if (obj.category == ObjectCategory::Building && p.ext.forbids_building(&obj.id))
+            || p.ext.effective_unit_cap(&obj.id, tier_idx) == Some(0)
+        {
+            return CanBuild::No;
+        }
+        if obj.category != ObjectCategory::Building
+            && p.ext.is_pre_t3_only_unit(&obj.id)
+            && houses.get(&owner).is_some_and(|house| {
+                crate::sim::ai_base_defense::dynamic_ai_house_owns_active_t3_tech_lab(
+                    entities, interner, rules, house,
+                )
+            })
+        {
+            return CanBuild::No;
+        }
+    }
     let trainer = debug_flags_for(session, debug_tools, houses, owner);
     if trainer.tech_all {
+        if let Some(house) = houses.get(&owner)
+            && house.uses_player_rules(session.rule_policy())
+        {
+            if !owns_upgrade_host_on_map(interner, rules, house, obj) {
+                return CanBuild::No;
+            }
+            if !rules.base_tech_manifest().is_empty() {
+                let base = rules.base_tech_manifest().get(&obj.id);
+                let is_curated =
+                    crate::sim::armory::curated_side_super_unit_side_for_rules(&obj.id, rules)
+                        .is_some();
+                if obj.civilian
+                    || base.is_some_and(|e| {
+                        e.has_ai_lock
+                            || (!is_curated && (!e.has_explicit_owner || e.owner_sides_mask == 0))
+                    })
+                    || (!is_curated
+                        && base.is_some_and(|e| e.tech_level < 1 || e.tech_level > 10))
+                {
+                    return CanBuild::No;
+                }
+            }
+        }
         return build_limit(
             entities,
             interner,
+            type_tech_levels,
             production,
             session,
+            debug_tools,
             houses,
             rules,
             owner,
@@ -182,8 +469,10 @@ pub fn can_build(
         return build_limit(
             entities,
             interner,
+            type_tech_levels,
             production,
             session,
+            debug_tools,
             houses,
             rules,
             owner,
@@ -196,6 +485,96 @@ pub fn can_build(
     };
     let player_rules = house.uses_player_rules(session.rule_policy());
     let ares = rules.ares_form();
+    let tech_grant = crate::sim::cheats::trainer_player_tech_grant(
+        session,
+        debug_tools,
+        houses,
+        rules,
+        owner,
+        obj,
+    );
+    let ignore_prereqs = crate::sim::cheats::trainer_ignore_prerequisites(
+        session,
+        debug_tools,
+        houses,
+        owner,
+    );
+
+    // Custom Attached Units, Commander Armory Branches, and Curated Faction Super-Units
+    // unlock naturally by T1/T2/T3 tier + matching factory (without flooding the sidebar!).
+    if let crate::sim::armory::TechGrantKind::TierBoundSpecial { required_tier } = tech_grant {
+        if player_rules && !owns_upgrade_host_on_map(interner, rules, house, obj) {
+            return CanBuild::No;
+        }
+        let base_entry = rules.base_tech_manifest().get(&obj.id);
+        let is_curated =
+            crate::sim::armory::curated_side_super_unit_side_for_rules(&obj.id, rules).is_some();
+        if player_rules
+            && (base_entry.is_some_and(|e| e.has_ai_lock)
+                || (!is_curated
+                    && base_entry.is_some_and(|e| e.tech_level < 1 || e.tech_level > 10)))
+        {
+            return CanBuild::No;
+        }
+        if ares {
+            let prerequisites = obj.techno_combat().prerequisites();
+            if !prerequisites.admits_theater(session.theater())
+                || prerequisites
+                    .negatives()
+                    .iter()
+                    .any(|&entry| prerequisite_on_map(entities, interner, rules, house, entry))
+            {
+                return CanBuild::No;
+            }
+        }
+        let tier_ok = ignore_prereqs
+            || required_tier <= 1
+            || (required_tier == 2
+                && crate::sim::armory::house_owns_t2_tech(entities, interner, rules, house))
+            || (required_tier >= 3
+                && crate::sim::armory::house_owns_t3_tech(entities, interner, rules, house));
+        if !tier_ok {
+            return CanBuild::No;
+        }
+        if ares {
+            match query_factory(
+                entities,
+                interner,
+                type_tech_levels,
+                production,
+                session,
+                debug_tools,
+                houses,
+                triggers,
+                ext_modules,
+                rules,
+                owner,
+                obj,
+                true,
+                true,
+                false,
+                true,
+            ) {
+                FactorySearch::Missing | FactorySearch::BuildLimitRefused => return CanBuild::No,
+                FactorySearch::Offline => return CanBuild::AtLimit,
+                FactorySearch::Online(_) | FactorySearch::Primary(_) => {}
+            }
+        }
+        return build_limit(
+            entities,
+            interner,
+            type_tech_levels,
+            production,
+            session,
+            debug_tools,
+            houses,
+            rules,
+            owner,
+            obj,
+            count_in_production,
+        );
+    }
+
     let status = requirements_met(
         entities,
         interner,
@@ -208,13 +587,16 @@ pub fn can_build(
         house,
         obj,
     );
-    let bypass_prerequisites = status == RequirementStatus::Overridden;
-    if !ares && bypass_prerequisites {
+    // ONLY `RequirementStatus::Overridden` skips `status < Complete`; `ignore_prereqs`
+    // must NEVER bypass `TechLevel=-1/11`, `AILOCK`, or Forbidden status checks!
+    if !ares && status == RequirementStatus::Overridden {
         return build_limit(
             entities,
             interner,
+            type_tech_levels,
             production,
             session,
+            debug_tools,
             houses,
             rules,
             owner,
@@ -232,11 +614,36 @@ pub fn can_build(
     if !rules.ares_form() && !player_rules {
         return CanBuild::Yes;
     }
-    if !bypass_prerequisites
-        && player_rules
-        && !owns_prerequisites(entities, interner, rules, house, obj)
-    {
-        return CanBuild::No;
+    if status != RequirementStatus::Overridden && player_rules {
+        let cross_side_preset = tech_grant == crate::sim::armory::TechGrantKind::PresetNormalTree
+            && crate::sim::cheats::trainer_commander_preset_side(debug_tools, house.side_index())
+                .is_some_and(|s| i32::from(s) != house.side_index());
+        // Even when prerequisites are skipped, a `PowersUpBuilding=` upgrade still requires
+        // its host building on the map.
+        if (ignore_prereqs || cross_side_preset)
+            && !owns_upgrade_host_on_map(interner, rules, house, obj)
+        {
+            return CanBuild::No;
+        }
+        if !ignore_prereqs {
+            if cross_side_preset {
+                let base_tl = rules
+                    .base_tech_manifest()
+                    .get(&obj.id)
+                    .map_or(obj.tech_level, |e| e.tech_level);
+                let tier_ok = base_tl < 5
+                    || (base_tl < 8
+                        && crate::sim::armory::house_owns_t2_tech(entities, interner, rules, house))
+                    || crate::sim::armory::house_owns_t3_tech(entities, interner, rules, house);
+                if !tier_ok {
+                    return CanBuild::No;
+                }
+            } else if !owns_prerequisites_or_whitelisted_fallback(
+                entities, interner, rules, house, obj, dyn_preset,
+            ) {
+                return CanBuild::No;
+            }
+        }
     }
     if ares {
         match query_factory(
@@ -265,8 +672,10 @@ pub fn can_build(
     build_limit(
         entities,
         interner,
+        type_tech_levels,
         production,
         session,
+        debug_tools,
         houses,
         rules,
         owner,
@@ -277,6 +686,11 @@ pub fn can_build(
 
 /// The eligible online producer for a new player order. A type at its
 /// build limit can remain on the sidebar, but cannot start another item.
+///
+/// VERA (IronSandbox): a computer house's CanBuild asks no build limit
+/// (stock) or may skip it (Ares `AllowBypassBuildLimit=`), so for a house
+/// without player rules the sandbox check also requires room under the limit
+/// ([`ai_order_within_build_limit`]); a player's answer is unchanged.
 pub(crate) fn player_factory_for_new_order(
     entities: &EntityStore,
     interner: &StringInterner,
@@ -307,6 +721,63 @@ pub(crate) fn player_factory_for_new_order(
         false,
         false,
     ) != CanBuild::Yes
+    {
+        return None;
+    }
+    let is_dynamic_ai = crate::sim::cheats::trainer_is_dynamic_ai_house(debug_tools, owner);
+    let dyn_preset = dynamic_ai_preset(debug_tools, houses, rules, owner);
+    let uses_player_rules = houses[&owner].uses_player_rules(session.rule_policy());
+    if !uses_player_rules
+        && type_tech_levels.get(obj) < 0
+        && !dynamic_ai_whitelisted_cap_bypass(dyn_preset, rules, obj)
+        && !buildable_by_player(
+            entities,
+            interner,
+            type_tech_levels,
+            production,
+            session,
+            debug_tools,
+            houses,
+            triggers,
+            ext_modules,
+            rules,
+            owner,
+            obj,
+        )
+    {
+        return None;
+    }
+    if obj.category == ObjectCategory::Aircraft
+        && obj.airport_bound
+        && ai_airport_docks_full(
+            interner,
+            production,
+            houses,
+            rules,
+            owner,
+            primary_factory_category(obj),
+        )
+    {
+        return None;
+    }
+    if is_dynamic_ai && is_mcv_type(rules, obj)
+        && !ai_mcv_order_allowed(entities, interner, production, debug_tools, rules, owner)
+    {
+        return None;
+    }
+    if !uses_player_rules
+        && !ai_order_within_build_limit(
+            entities,
+            interner,
+            type_tech_levels,
+            production,
+            session,
+            debug_tools,
+            houses,
+            rules,
+            owner,
+            obj,
+        )
     {
         return None;
     }
@@ -377,6 +848,16 @@ pub fn buildable_by_player(
     let Some(house) = houses.get(&owner) else {
         return false;
     };
+    // The human arm refuses `TechLevel=-1` (`requirements_met`'s player
+    // branch). Ares' computer arm (`100220FE`) does not. In single-player, a
+    // campaign map's `TechLevel=-1` lock or an Ares AI-only type never reaches
+    // a player-grade order unless granted by an override (`PrerequisiteOverride=`,
+    // secret lab grant, or reverse engineering).
+    let dyn_preset = dynamic_ai_preset(debug_tools, houses, rules, owner);
+    let whitelisted_cap_bypass = dynamic_ai_whitelisted_cap_bypass(dyn_preset, rules, obj);
+    let computer_tech_locked = !whitelisted_cap_bypass
+        && !house.uses_player_rules(session.rule_policy())
+        && type_tech_levels.get(obj) < 0;
     match requirements_met(
         entities,
         interner,
@@ -390,9 +871,309 @@ pub fn buildable_by_player(
         obj,
     ) {
         RequirementStatus::Overridden => true,
-        RequirementStatus::Complete => owns_prerequisites(entities, interner, rules, house, obj),
+        RequirementStatus::Complete => {
+            !computer_tech_locked
+                && owns_upgrade_host_on_map(interner, rules, house, obj)
+                && owns_prerequisites_or_whitelisted_fallback(
+                    entities, interner, rules, house, obj, dyn_preset,
+                )
+        }
         _ => false,
     }
+}
+
+/// VERA (IronSandbox): whether a computer order for one more `obj` stays
+/// within its `BuildLimit=`, as VERA's own computer choosers ask it before
+/// they order (`sim::ai_unit_choice`, `sim::commander_bridge`, and the
+/// dynamic-AI start in `production::factory_ai`).
+///
+/// [`can_build`] answers a stock computer house Yes before its build limit
+/// (`0x004F7BE5`), Ares lets `[GlobalControls] AllowBypassBuildLimit=` skip
+/// it, and its held-object exception admits a type a factory already holds.
+/// Each lets two factories, or one factory twice, start the same
+/// `BuildLimit=1` hero or superweapon. This asks none of them: the house's
+/// tracked objects (each active build already holds its limbo object from
+/// StartProduction) and its orders still waiting in a queue must leave room
+/// for one more. An `AirportBound=` aircraft also needs a free dock, counting
+/// what every factory of the house holds.
+/// Whether `obj` is a Mobile Construction Vehicle (deploying into a
+/// `ConstructionYard=yes` building or listed in `[General] BaseUnit=`).
+fn is_mcv_type(rules: &RuleSet, obj: &ObjectType) -> bool {
+    obj.category == ObjectCategory::Vehicle
+        && (obj
+            .deploys_into
+            .as_deref()
+            .and_then(|name| rules.object_in_category(ObjectCategory::Building, name))
+            .is_some_and(|b| b.construction_yard)
+            || rules
+                .general
+                .base_unit_types
+                .iter()
+                .any(|id| id.eq_ignore_ascii_case(&obj.id)))
+}
+
+/// VERA (IronSandbox): throttle MCV orders for dynamic / VERA AI houses.
+/// - Concurrency cap = 1 across every factory holder (`Building` / `House` /
+///   `PlayerBuilding`) so multiple War Factories never start parallel MCVs.
+/// - For dynamically spawned AI houses (`trainer_is_dynamic_ai_house`), also
+///   cap live undeployed MCVs at `< 1` and live `ConstructionYard` structures
+///   at `< 2` (preserving yard-loss rebuilds and 1 expansion while preventing
+///   multi-MCV / 12-ConYard spam).
+fn ai_mcv_order_allowed(
+    entities: &EntityStore,
+    interner: &StringInterner,
+    production: &ProductionState,
+    debug_tools: &DebugTools,
+    rules: &RuleSet,
+    owner: InternedId,
+) -> bool {
+    ai_mcv_order_allowed_for(
+        entities,
+        interner,
+        production,
+        rules,
+        owner,
+        crate::sim::cheats::trainer_is_dynamic_ai_house(debug_tools, owner),
+    )
+}
+
+fn ai_mcv_order_allowed_for(
+    entities: &EntityStore,
+    interner: &StringInterner,
+    production: &ProductionState,
+    rules: &RuleSet,
+    owner: InternedId,
+    is_dynamic_ai: bool,
+) -> bool {
+    let mcv_in_production = production
+        .factories()
+        .holders_insertion_ordered()
+        .any(|(_, factory)| {
+            factory.owner() == owner
+                && factory.object().is_some_and(|held| {
+                    interner
+                        .object_type(held.type_id, rules)
+                        .is_some_and(|ty| is_mcv_type(rules, ty))
+                })
+        });
+    if mcv_in_production {
+        return false;
+    }
+    if is_dynamic_ai {
+        let live_mcvs = entities
+            .owned_ids(owner, EntityCategory::Unit)
+            .iter()
+            .filter_map(|&id| entities.get(id))
+            .filter(|e| {
+                e.lifecycle.object_alive()
+                    && !e.lifecycle.in_limbo()
+                    && !e.death.is_dying()
+                    && interner
+                        .object_type(e.type_ref(), rules)
+                        .is_some_and(|ty| is_mcv_type(rules, ty))
+            })
+            .count();
+        if live_mcvs >= 1 {
+            return false;
+        }
+        let live_yards = entities
+            .owned_ids(owner, EntityCategory::Structure)
+            .iter()
+            .filter_map(|&id| entities.get(id))
+            .filter(|e| {
+                e.lifecycle.object_alive()
+                    && !e.lifecycle.in_limbo()
+                    && !e.death.is_dying()
+                    && interner
+                        .object_type(e.type_ref(), rules)
+                        .is_some_and(|ty| ty.construction_yard)
+            })
+            .count();
+        if live_yards >= 2 {
+            return false;
+        }
+    }
+    true
+}
+
+pub(crate) fn ai_order_within_build_limit(
+    entities: &EntityStore,
+    interner: &StringInterner,
+    type_tech_levels: &TypeTechLevels,
+    production: &ProductionState,
+    session: &ScenarioSession,
+    debug_tools: &DebugTools,
+    houses: &Houses,
+    rules: &RuleSet,
+    owner: InternedId,
+    obj: &ObjectType,
+) -> bool {
+    let strip = primary_factory_category(obj);
+    if crate::sim::cheats::trainer_is_dynamic_ai_house(debug_tools, owner)
+        && crate::sim::commander_bridge::is_spawner_child_object(rules, obj)
+    {
+        return false;
+    }
+    if obj.category == ObjectCategory::Aircraft
+        && obj.airport_bound
+        && ai_airport_docks_full(interner, production, houses, rules, owner, strip)
+    {
+        return false;
+    }
+    if is_mcv_type(rules, obj)
+        && !ai_mcv_order_allowed(entities, interner, production, debug_tools, rules, owner)
+    {
+        return false;
+    }
+    let dyn_preset = dynamic_ai_preset(debug_tools, houses, rules, owner);
+    if obj.category == ObjectCategory::Building
+        && dyn_preset.is_some_and(|p| p.ext.forbids_building(&obj.id))
+    {
+        return false;
+    }
+    if obj.category != ObjectCategory::Building
+        && dyn_preset.is_some_and(|p| p.ext.is_pre_t3_only_unit(&obj.id))
+        && houses.get(&owner).is_some_and(|house| {
+            crate::sim::ai_base_defense::dynamic_ai_house_owns_active_t3_tech_lab(
+                entities, interner, rules, house,
+            )
+        })
+    {
+        return false;
+    }
+    if let Some(max_alive) =
+        crate::sim::ai_base_defense::dynamic_ai_effective_building_or_unit_cap(
+            debug_tools, dyn_preset, obj,
+        )
+        && dynamic_ai_live_and_queued_count(
+            interner, production, houses, rules, owner, dyn_preset, obj,
+        ) >= i32::from(max_alive)
+    {
+        return false;
+    }
+    if crate::sim::cheats::trainer_ignore_build_limit(session, debug_tools, houses, owner)
+        || dyn_preset.is_some_and(|p| p.ext.bypasses_build_limit(&obj.id))
+    {
+        return true;
+    }
+    let Some(house) = houses.get(&owner) else {
+        return false;
+    };
+    let limit = crate::sim::ai_base_defense::apply_dynamic_ai_superweapon_build_limit(
+        crate::sim::cheats::trainer_effective_build_limit(
+            session,
+            debug_tools,
+            houses,
+            rules,
+            owner,
+            obj,
+        ),
+        interner,
+        session,
+        debug_tools,
+        houses,
+        rules,
+        type_tech_levels,
+        owner,
+        obj,
+    );
+    let type_id = interner.get(&obj.id);
+    let waiting = type_id.map_or(0, |id| waiting_orders(production, owner, strip, id));
+    if rules.ares_form() {
+        return ares_build_limit_remaining_with_limit(
+            entities, interner, houses, rules, owner, obj, limit,
+        )
+        .saturating_sub(waiting)
+            > 0;
+    }
+    if limit < 1 {
+        let produced = rules
+            .type_array_index(obj.category, &obj.id)
+            .map_or(0, |index| house.produced_count(obj.category, index));
+        return produced.saturating_add(waiting) < limit.wrapping_abs();
+    }
+    let owned = type_id.map_or(0, |id| {
+        house
+            .tracking()
+            .owned_count(EntityCategory::from(obj.category), id)
+    });
+    owned
+        .saturating_add(captured_vehicle_thief_count(entities, rules, owner, obj))
+        .saturating_add(waiting)
+        < limit
+}
+
+/// `owner`'s orders of `type_id` that hold no object yet: what
+/// [`ProductionState::count_total`] counts for the strip, less each held
+/// object it counts, which the house's tracking already holds.
+fn waiting_orders(
+    production: &ProductionState,
+    owner: InternedId,
+    strip: super::ProductionCategory,
+    type_id: InternedId,
+) -> i32 {
+    use super::factory::FactoryHolder;
+    let held = production
+        .factories()
+        .holders_insertion_ordered()
+        .filter(|(holder, factory)| {
+            factory.owner() == owner
+                && matches!(
+                    holder,
+                    FactoryHolder::House(_, category) | FactoryHolder::PlayerBuilding(_, category)
+                        if *category == strip
+                )
+                && factory
+                    .object()
+                    .is_some_and(|object| object.type_id == type_id && object.entity_id.is_some())
+        })
+        .count() as i32;
+    production
+        .count_total(owner, strip, type_id)
+        .saturating_sub(held)
+        .max(0)
+}
+
+/// [`airport_docks_full`] for a computer house whose airfields each hold
+/// their own factory: the `[General] PadAircraft=` aircraft on the map, in
+/// the house's queues, and held by any of its factories reach its docks.
+fn ai_airport_docks_full(
+    interner: &StringInterner,
+    production: &ProductionState,
+    houses: &Houses,
+    rules: &RuleSet,
+    owner: InternedId,
+    strip: super::ProductionCategory,
+) -> bool {
+    use super::factory::FactoryHolder;
+    let tracking = houses.get(&owner).map(HouseState::tracking);
+    let pads: Vec<InternedId> = rules
+        .general
+        .pad_aircraft_types
+        .iter()
+        .filter_map(|name| rules.object_in_category(ObjectCategory::Aircraft, name))
+        .filter_map(|pad| interner.get(&pad.id))
+        .collect();
+    let on_map_and_queued = pads
+        .iter()
+        .map(|&pad| {
+            tracking
+                .map_or(0, |tracking| tracking.active_count(EntityCategory::Aircraft, pad))
+                .saturating_add(production.count_total(owner, strip, pad))
+        })
+        .fold(0, i32::saturating_add);
+    let held_by_buildings = production
+        .factories()
+        .holders_insertion_ordered()
+        .filter(|(holder, factory)| {
+            matches!(holder, FactoryHolder::Building(_))
+                && factory.owner() == owner
+                && factory
+                    .object()
+                    .is_some_and(|object| pads.contains(&object.type_id))
+        })
+        .count() as i32;
+    on_map_and_queued.saturating_add(held_by_buildings) >= tracking.map_or(0, HouseTracking::airport_docks)
 }
 
 /// `HouseClass::CanBuild`'s qualification ahead of the prerequisites
@@ -435,6 +1216,14 @@ pub(crate) fn requirements_met(
 ) -> RequirementStatus {
     let trainer = debug_flags_for(session, debug_tools, houses, owner);
     let player_rules = house.uses_player_rules(session.rule_policy());
+    let dyn_preset = dynamic_ai_preset(debug_tools, houses, rules, owner);
+    if obj.category == ObjectCategory::Building
+        && dyn_preset.is_some_and(|p| p.ext.forbids_building(&obj.id))
+    {
+        return RequirementStatus::Forbidden;
+    }
+    let whitelisted_cap_bypass = dynamic_ai_whitelisted_cap_bypass(dyn_preset, rules, obj);
+    let cross_subfaction = dyn_preset.is_some_and(|p| p.ext.cross_subfaction);
     let override_on_map = obj.prerequisite_override.iter().any(|&entry| {
         if rules.ares_form() {
             // Ares3.0 qualification10021FF0 calls
@@ -475,7 +1264,9 @@ pub(crate) fn requirements_met(
         if house.has_ares_reverse_engineered(obj.category, &obj.id) {
             return RequirementStatus::Overridden;
         }
-        if !house.has_ares_stolen_techs(prerequisites.required_stolen_techs()) {
+        if !whitelisted_cap_bypass
+            && !house.has_ares_stolen_techs(prerequisites.required_stolen_techs())
+        {
             return RequirementStatus::Incomplete;
         }
     }
@@ -486,33 +1277,107 @@ pub(crate) fn requirements_met(
     }
     // `0x004F7976..0x004F79E2`: each `RequiresStolen*Tech=` needs the
     // house's stolen-tech byte, which a spy's BuildTech infiltration sets.
-    let type_tech_level = type_tech_levels.get(obj);
+    let tech_grant = crate::sim::cheats::trainer_player_tech_grant(
+        session,
+        debug_tools,
+        houses,
+        rules,
+        owner,
+        obj,
+    );
+    let bypass_map_lock =
+        crate::sim::cheats::trainer_bypass_map_tech_lock(session, debug_tools, houses, owner);
+    let ignore_prereqs =
+        crate::sim::cheats::trainer_ignore_prerequisites(session, debug_tools, houses, owner);
+    let enemy_sw_mut = crate::sim::cheats::trainer_enemy_sw_mutation_for(
+        session,
+        debug_tools,
+        houses,
+        interner,
+        rules,
+        owner,
+    );
+    let base_entry = rules.base_tech_manifest().get(&obj.id);
+    if player_rules
+        && (bypass_map_lock
+            || ignore_prereqs
+            || tech_grant != crate::sim::armory::TechGrantKind::None)
+        && base_entry.is_some_and(|e| e.has_ai_lock)
+        && !matches!(
+            tech_grant,
+            crate::sim::armory::TechGrantKind::TierBoundSpecial { .. }
+        )
+    {
+        return RequirementStatus::Forbidden;
+    }
+    let mut type_tech_level = type_tech_levels.get(obj);
+    if whitelisted_cap_bypass && (type_tech_level < 0 || type_tech_level > 10) {
+        let pre_map_tl = base_entry.map_or(obj.tech_level, |e| e.tech_level);
+        type_tech_level = pre_map_tl.clamp(1, 12);
+    } else if (bypass_map_lock
+        || tech_grant != crate::sim::armory::TechGrantKind::None
+        || (enemy_sw_mut && base_entry.is_some_and(|e| e.has_superweapon)))
+        && (type_tech_level < 0 || type_tech_level > 10)
+        && let Some(base) = base_entry
+        && !base.has_ai_lock
+        && (1..=10).contains(&base.tech_level)
+    {
+        type_tech_level = base.tech_level;
+    }
     // Installed qualification100220FE calls10020AD0, the same session-
     //aware human predicate; only its human arm rejects TechLevel=-1.
     if (type_tech_level == -1 && (!rules.ares_form() || player_rules))
-        || !house.has_stolen_tech_for(obj)
+        || (!whitelisted_cap_bypass
+            && tech_grant == crate::sim::armory::TechGrantKind::None
+            && !house.has_stolen_tech_for(obj))
     {
         return RequirementStatus::Incomplete;
     }
-    let house_bit =
-        crate::sim::ai_buildable::house_country_bit(rules, interner.resolve(house.house_type_id()));
-    let required = obj.required_houses_mask(rules);
-    if required != u32::MAX && required & house_bit == 0 {
-        return RequirementStatus::Forbidden;
+    if tech_grant == crate::sim::armory::TechGrantKind::None && !whitelisted_cap_bypass {
+        let country_name = interner.resolve(house.house_type_id());
+        if cross_subfaction && !obj.owner.is_empty() {
+            if !crate::sim::ai_buildable::side_cross_subfaction_admits(
+                obj,
+                country_name,
+                house.side_index(),
+                rules,
+            ) {
+                return RequirementStatus::Forbidden;
+            }
+            if ares
+                && !cross_subfaction_factory_owners_qualifies(
+                    entities, interner, rules, house, obj,
+                )
+            {
+                return RequirementStatus::Incomplete;
+            }
+        } else {
+            let house_bit = crate::sim::ai_buildable::house_country_bit(rules, country_name);
+            let required = obj.required_houses_mask(rules);
+            if required != u32::MAX && required & house_bit == 0 {
+                return RequirementStatus::Forbidden;
+            }
+            // CanBuild4F7A7D treats raw-1 as its skip sentinel, even when a
+            // nonempty authored list actually resolved to all32 Country bits.
+            let forbidden = obj.forbidden_houses_mask(rules);
+            if forbidden != u32::MAX && forbidden & house_bit != 0 {
+                return RequirementStatus::Forbidden;
+            }
+            if ares
+                && !crate::sim::factory_owners::qualifies(entities, interner, rules, house, obj)
+            {
+                return RequirementStatus::Incomplete;
+            }
+        }
     }
-    // CanBuild4F7A7D treats raw-1 as its skip sentinel, even when a
-    // nonempty authored list actually resolved to all32 Country bits.
-    let forbidden = obj.forbidden_houses_mask(rules);
-    if forbidden != u32::MAX && forbidden & house_bit != 0 {
-        return RequirementStatus::Forbidden;
-    }
-    if ares && !crate::sim::factory_owners::qualifies(entities, interner, rules, house, obj) {
-        return RequirementStatus::Incomplete;
-    }
+    let whitelisted_sw_anchor = dyn_preset.is_some_and(|p| p.ext.is_whitelisted_type(&obj.id));
     // Ares disabled-shell predicate10021A00..10021A6A bypasses this
     // skirmish-shell restriction in mode0, before inspecting the Type.
     if (!rules.ares_form() || session.rule_policy().uses_room_options())
         && !session.game_options().super_weapons
+        && !bypass_map_lock
+        && !enemy_sw_mut
+        && !whitelisted_sw_anchor
         && obj.category == ObjectCategory::Building
         && let Some(super_weapon) = obj.super_weapon.as_deref()
         && !rules.is_build_tech(&obj.id)
@@ -522,11 +1387,59 @@ pub(crate) fn requirements_met(
     {
         return RequirementStatus::Forbidden;
     }
-    let exceeds_tech_level = type_tech_level > house.tech_level() && !trainer.tech_boost;
-    if exceeds_tech_level {
+    if obj.category == ObjectCategory::Building
+        && (obj.super_weapon.is_some() || obj.super_weapon2.is_some())
+        && !dyn_preset.is_some_and(|p| {
+            p.ext
+                .building_periodic_spawns
+                .iter()
+                .any(|s| s.anchor_buildings.iter().any(|a| a.eq_ignore_ascii_case(&obj.id)))
+        })
+        && crate::sim::cheats::trainer_ai_sw_disabled(session, debug_tools, houses, owner)
+    {
+        return RequirementStatus::Forbidden;
+    }
+    // Playable tech levels are strictly `<= 10`. Values `11`/`12` in base
+    // rules mark unbuildable internal actors (Recon Probe, cargo planes, animals,
+    // dummy addons, "Do Not Use" structures). `bypass_map_lock` / `tech_boost` /
+    // `PresetNormalTree` lift a campaign-restricted `house.tech_level()` up to 10
+    // (while lines above restore any map-locked unit whose *base* TechLevel was 1..=10),
+    // NEVER admitting base `TechLevel >= 11` internal junk into the player sidebar!
+    let effective_house_tl = if whitelisted_cap_bypass {
+        house.tech_level().max(12)
+    } else if trainer.tech_boost
+        || bypass_map_lock
+        || tech_grant != crate::sim::armory::TechGrantKind::None
+    {
+        house.tech_level().max(10)
+    } else {
+        house.tech_level()
+    };
+    if type_tech_level > effective_house_tl {
         return RequirementStatus::Incomplete;
     }
     RequirementStatus::Complete
+}
+
+/// Whether `house` has the `PowersUpBuilding=` host building on the map when `obj` is a
+/// building upgrade plugin. Non-upgrade types always return `true`.
+fn owns_upgrade_host_on_map(
+    interner: &StringInterner,
+    rules: &RuleSet,
+    house: &HouseState,
+    obj: &ObjectType,
+) -> bool {
+    if obj.category != ObjectCategory::Building {
+        return true;
+    }
+    let Some(host_name) = obj.building_upgrade().host() else {
+        return true;
+    };
+    let host_id = rules
+        .object_in_category(ObjectCategory::Building, host_name)
+        .and_then(|host| interner.get(&host.id))
+        .or_else(|| interner.get(host_name));
+    host_id.is_some_and(|id| house.tracking().active_count(EntityCategory::Structure, id) > 0)
 }
 
 /// Whether `house` has every `Prerequisite=` entry of `obj` on the map
@@ -806,7 +1719,26 @@ pub fn ares_build_limit_remaining(
     owner: InternedId,
     obj: &ObjectType,
 ) -> i32 {
-    let limit = obj.build_limit;
+    ares_build_limit_remaining_with_limit(
+        entities,
+        interner,
+        houses,
+        rules,
+        owner,
+        obj,
+        obj.build_limit,
+    )
+}
+
+fn ares_build_limit_remaining_with_limit(
+    entities: &EntityStore,
+    interner: &StringInterner,
+    houses: &Houses,
+    rules: &RuleSet,
+    owner: InternedId,
+    obj: &ObjectType,
+    limit: i32,
+) -> i32 {
     if limit < 0 {
         let produced = rules
             .type_array_index(obj.category, &obj.id)
@@ -832,17 +1764,70 @@ pub fn ares_build_limit_remaining(
 fn build_limit(
     entities: &EntityStore,
     interner: &StringInterner,
+    type_tech_levels: &TypeTechLevels,
     production: &ProductionState,
     session: &ScenarioSession,
+    debug_tools: &DebugTools,
     houses: &Houses,
     rules: &RuleSet,
     owner: InternedId,
     obj: &ObjectType,
     count_in_production: bool,
 ) -> CanBuild {
-    let limit = obj.build_limit;
+    let dyn_preset = dynamic_ai_preset(debug_tools, houses, rules, owner);
+    if let Some(max_alive) =
+        crate::sim::ai_base_defense::dynamic_ai_effective_building_or_unit_cap(
+            debug_tools, dyn_preset, obj,
+        )
+    {
+        if max_alive == 0 {
+            return CanBuild::No;
+        }
+        let count = dynamic_ai_live_and_queued_count(
+            interner, production, houses, rules, owner, dyn_preset, obj,
+        );
+        let held_here = count_in_production
+            && interner.get(&obj.id).is_some_and(|tid| {
+                production
+                    .factories()
+                    .holders_insertion_ordered()
+                    .any(|(_, factory)| {
+                        factory.owner() == owner
+                            && factory.object().is_some_and(|o| {
+                                o.type_id == tid && o.entity_id.is_some()
+                            })
+                    })
+            });
+        if count >= i32::from(max_alive) && !held_here {
+            return CanBuild::AtLimit;
+        }
+    }
+    if crate::sim::cheats::trainer_ignore_build_limit(session, debug_tools, houses, owner)
+        || dyn_preset.is_some_and(|p| p.ext.bypasses_build_limit(&obj.id))
+    {
+        return CanBuild::Yes;
+    }
+    let limit = crate::sim::ai_base_defense::apply_dynamic_ai_superweapon_build_limit(
+        crate::sim::cheats::trainer_effective_build_limit(
+            session,
+            debug_tools,
+            houses,
+            rules,
+            owner,
+            obj,
+        ),
+        interner,
+        session,
+        debug_tools,
+        houses,
+        rules,
+        type_tech_levels,
+        owner,
+        obj,
+    );
     let ares = rules.ares_form();
     if ares
+        && dyn_preset.is_none()
         && houses.get(&owner).is_some_and(|house| {
             !house.uses_player_rules(session.rule_policy())
                 && rules.ares_ai_bypasses_build_limit(house.difficulty().table_index())
@@ -871,7 +1856,9 @@ fn build_limit(
         // remaining capacity for every class. Its held-object exception also
         // admits Infantry above the limit, unlike the original
         // gamemd-specific class branch below.
-        let remaining = ares_build_limit_remaining(entities, interner, houses, rules, owner, obj);
+        let remaining = ares_build_limit_remaining_with_limit(
+            entities, interner, houses, rules, owner, obj, limit,
+        );
         if limit > 0 && remaining <= 0 {
             return if count_in_production && held_in_factory() {
                 CanBuild::Yes
@@ -959,7 +1946,18 @@ pub(crate) fn check_build_limit(
             obj,
         )
     } else {
-        stock_check_build_limit(entities, interner, production, houses, rules, owner, obj)
+        stock_check_build_limit(
+            entities,
+            interner,
+            type_tech_levels,
+            production,
+            session,
+            debug_tools,
+            houses,
+            rules,
+            owner,
+            obj,
+        )
     }
 }
 
@@ -980,17 +1978,53 @@ pub(crate) fn check_build_limit(
 fn stock_check_build_limit(
     entities: &EntityStore,
     interner: &StringInterner,
+    type_tech_levels: &TypeTechLevels,
     production: &ProductionState,
+    session: &ScenarioSession,
+    debug_tools: &DebugTools,
     houses: &Houses,
     rules: &RuleSet,
     owner: InternedId,
     obj: &ObjectType,
 ) -> bool {
     let strip = primary_factory_category(obj);
+    let dyn_preset = dynamic_ai_preset(debug_tools, houses, rules, owner);
+    if let Some(max_alive) =
+        crate::sim::ai_base_defense::dynamic_ai_effective_building_or_unit_cap(
+            debug_tools, dyn_preset, obj,
+        )
+        && dynamic_ai_live_and_queued_count(
+            interner, production, houses, rules, owner, dyn_preset, obj,
+        ) >= i32::from(max_alive)
+    {
+        return true;
+    }
     if obj.category == ObjectCategory::Aircraft && obj.airport_bound {
         return airport_docks_full(interner, production, houses, rules, owner, strip);
     }
-    let limit = obj.build_limit;
+    if crate::sim::cheats::trainer_ignore_build_limit(session, debug_tools, houses, owner)
+        || dyn_preset.is_some_and(|p| p.ext.bypasses_build_limit(&obj.id))
+    {
+        return false;
+    }
+    let limit = crate::sim::ai_base_defense::apply_dynamic_ai_superweapon_build_limit(
+        crate::sim::cheats::trainer_effective_build_limit(
+            session,
+            debug_tools,
+            houses,
+            rules,
+            owner,
+            obj,
+        ),
+        interner,
+        session,
+        debug_tools,
+        houses,
+        rules,
+        type_tech_levels,
+        owner,
+        obj,
+    );
     let type_id = interner.get(&obj.id);
     let queued = type_id.map_or(0, |type_id| production.count_total(owner, strip, type_id));
     if limit < 1 {
@@ -1050,18 +2084,55 @@ fn ares_check_build_limit(
     {
         return true;
     }
+    let limit = crate::sim::ai_base_defense::apply_dynamic_ai_superweapon_build_limit(
+        crate::sim::cheats::trainer_effective_build_limit(
+            session,
+            debug_tools,
+            houses,
+            rules,
+            owner,
+            obj,
+        ),
+        interner,
+        session,
+        debug_tools,
+        houses,
+        rules,
+        type_tech_levels,
+        owner,
+        obj,
+    );
     let factories = production.factories();
     let queued = interner.get(&obj.id).map_or(0, |type_id| {
         let total = production.count_total(owner, strip, type_id);
-        let held = obj.build_limit > 0
+        let held = limit > 0
             && factories
                 .view(owner, strip)
                 .and_then(|factory| factory.object)
                 .is_some_and(|object| object.type_id == type_id);
         if held { total.wrapping_sub(1) } else { total }
     });
-    ares_build_limit_remaining(entities, interner, houses, rules, owner, obj).wrapping_sub(queued)
-        <= 0
+    let dyn_preset = dynamic_ai_preset(debug_tools, houses, rules, owner);
+    if let Some(max_alive) =
+        crate::sim::ai_base_defense::dynamic_ai_effective_building_or_unit_cap(
+            debug_tools, dyn_preset, obj,
+        )
+        && dynamic_ai_live_and_queued_count(
+            interner, production, houses, rules, owner, dyn_preset, obj,
+        ) >= i32::from(max_alive)
+    {
+        return true;
+    }
+    let ignore_limit =
+        crate::sim::cheats::trainer_ignore_build_limit(session, debug_tools, houses, owner)
+            || dyn_preset.is_some_and(|p| p.ext.bypasses_build_limit(&obj.id));
+    let over_limit = !ignore_limit
+        && ares_build_limit_remaining_with_limit(
+            entities, interner, houses, rules, owner, obj, limit,
+        )
+        .wrapping_sub(queued)
+            <= 0;
+    over_limit
         || !matches!(
             query_factory(
                 entities,
@@ -1668,6 +2739,53 @@ fn scan_factories<'a>(
     let double_owned = session.rule_policy().double_owned();
     let ownable = get_ownable(obj, rules, double_owned);
     let naval_unit = obj.category == ObjectCategory::Vehicle && obj.naval;
+    let dyn_preset = dynamic_ai_preset(debug_tools, houses, rules, owner);
+    let whitelisted_cap_bypass = dynamic_ai_whitelisted_cap_bypass(dyn_preset, rules, obj);
+    let cross_subfaction_admits_obj = dyn_preset.is_some_and(|p| p.ext.cross_subfaction)
+        && !obj.owner.is_empty()
+        && houses.get(&owner).is_some_and(|house| {
+            let country_name = interner.resolve(house.house_type_id());
+            crate::sim::ai_buildable::side_cross_subfaction_admits(
+                obj,
+                country_name,
+                house.side_index(),
+                rules,
+            )
+        });
+    let has_player_tech_grant = crate::sim::cheats::trainer_player_tech_grant(
+        session,
+        debug_tools,
+        houses,
+        rules,
+        owner,
+        obj,
+    ) != crate::sim::armory::TechGrantKind::None;
+    let relax_factory_owner =
+        has_player_tech_grant || whitelisted_cap_bypass || cross_subfaction_admits_obj;
+    let relax_offside_built_at = has_player_tech_grant
+        || (whitelisted_cap_bypass
+            && !obj.built_at().is_empty()
+            && houses.get(&owner).is_some_and(|house| {
+                let country_name = interner.resolve(house.house_type_id());
+                let masks =
+                    crate::sim::ai_buildable::CountryBuildMasks::for_country(rules, country_name);
+                let side_idx = house.side_index();
+                let cross = dyn_preset.is_some_and(|p| p.ext.cross_subfaction);
+                !obj.built_at().iter().any(|&b_idx| {
+                    rules.building_type_at(b_idx).is_some_and(|bt| {
+                        if cross {
+                            crate::sim::ai_buildable::side_cross_subfaction_admits(
+                                bt,
+                                country_name,
+                                side_idx,
+                                rules,
+                            )
+                        } else {
+                            crate::sim::ai_buildable::owner_allows(bt, masks.owner_bit(), rules)
+                        }
+                    })
+                })
+            }));
     let mut candidate = FactorySearch::Missing;
     for FactoryCandidate {
         id,
@@ -1696,7 +2814,7 @@ fn scan_factories<'a>(
                     true,
                     true,
                 ) == CanBuild::Yes)
-            && ownable & get_ownable(building_type, rules, double_owned) != 0
+            && (relax_factory_owner || ownable & get_ownable(building_type, rules, double_owned) != 0)
             && if !skip_busy_airfield
                 && obj.category == ObjectCategory::Aircraft
                 && !building.seldom.radio_contacts.is_empty()
@@ -1704,7 +2822,13 @@ fn scan_factories<'a>(
                 // 0x005F79C7..0x005F79FB: unless arg1 skips it, an
                 // AircraftType (`What_Am_I` 3) needs a free contact slot in a
                 // factory In_Radio_Contact (0x0065AE30, 0x0065ADC0).
+                // Dock-only auxiliary extension runways (`Helipad=yes`,
+                // `NumberOfDocks>0`, no `Factory=AircraftType`) credit docks to
+                // `HouseTracking::airport_docks()` and accept aircraft overflow
+                // during `exit_aircraft`, so keep an aircraft factory unblocked
+                // while any owned online auxiliary helipad has an open pad.
                 building.seldom.radio_contacts.first_free().is_some()
+                    || has_free_auxiliary_helipad_dock(entities, interner, houses, rules, owner, obj)
             } else {
                 // 0x005F7A09..0x005F7A49: a naval UnitType needs a naval
                 // factory, anything else a non-naval one.
@@ -1713,7 +2837,9 @@ fn scan_factories<'a>(
         {
             if ares {
                 //10020E65 ->1003D9A0.
-                if !ares_can_be_built_at(rules, obj, building_type) {
+                let built_at_ok = ares_can_be_built_at(rules, obj, building_type)
+                    || (relax_offside_built_at && !building_type.factory_explicit_only());
+                if !built_at_ok {
                     continue;
                 }
                 //10020E73..10020E92 preserves offline availability separately
@@ -1747,6 +2873,52 @@ fn scan_factories<'a>(
         }
     }
     candidate
+}
+
+/// True when `owner` owns an online, non-selling dock-only auxiliary helipad
+/// (`Helipad=yes`, `NumberOfDocks>0`, no `Factory=`) that still has an open
+/// docking slot. Used so `scan_factories` does not reject the main airfield
+/// while extension runways have free pads for aircraft delivery.
+fn has_free_auxiliary_helipad_dock(
+    entities: &EntityStore,
+    interner: &StringInterner,
+    houses: &Houses,
+    rules: &RuleSet,
+    owner: InternedId,
+    obj: &ObjectType,
+) -> bool {
+    let Some(house) = houses.get(&owner) else {
+        return false;
+    };
+    house
+        .base_projection()
+        .buildings()
+        .iter()
+        .any(|&id| {
+            let Some(building) = entities.get(id) else {
+                return false;
+            };
+            if building.category() != EntityCategory::Structure
+                || building.owner() != owner
+                || building.lifecycle.in_limbo()
+                || !building.lifecycle.object_alive()
+                || building.mission.current().known() == Some(MissionType::Selling)
+                || !building.building_online()
+                || building.deactivated.is_offline()
+            {
+                return false;
+            }
+            let Some(ty) = entity_object_type(interner, building, rules) else {
+                return false;
+            };
+            let dock_ok = obj.dock.is_empty()
+                || obj.dock.iter().any(|d| d.eq_ignore_ascii_case(&ty.id));
+            ty.helipad
+                && ty.factory_type().is_none()
+                && ty.number_of_docks > 0
+                && dock_ok
+                && building.seldom.radio_contacts.first_free().is_some()
+        })
 }
 
 /// VERA-only (`PerFactoryQueues=yes`): every factory of `owner` that the
@@ -1997,3 +3169,657 @@ mod produced_history_tests;
 #[cfg(all(test, tests_sim_production))]
 #[path = "can_build_factory_owners_tests.rs"]
 mod factory_owners_tests;
+
+#[cfg(all(test, tests_sim_production))]
+mod trainer_remediation_tests {
+    use super::*;
+    use crate::rules::base_tech_manifest::BaseTechManifest;
+    use crate::rules::ini_parser::IniFile;
+    use crate::sim::cheats::{CheatFlags, DebugSessionContext};
+
+    fn offline_sim_with_player(
+        side: i32,
+        country_name: &str,
+        tech_level: i32,
+    ) -> (Simulation, InternedId) {
+        let mut sim = Simulation::new();
+        sim.set_debug_session_context(DebugSessionContext::Offline);
+        let owner = sim.interner.intern("Player");
+        let country = sim.interner.intern(country_name);
+        sim.houses
+            .register(HouseState::new(owner, side, Some(country), true, 10000, tech_level));
+        sim.session.set_current_house_for_test(Some(owner));
+        // Bind `debug_tools.owner` to the local human house via public API.
+        sim.set_cheat_flags(CheatFlags::default()).unwrap();
+        (sim, owner)
+    }
+
+    fn ask_can_build(sim: &Simulation, rules: &RuleSet, owner: InternedId, id: &str) -> CanBuild {
+        let obj = rules.object(id).unwrap();
+        can_build(
+            &sim.substrate.entities,
+            &sim.interner,
+            &sim.type_tech_levels,
+            &sim.production,
+            &sim.session,
+            &sim.debug_tools,
+            &sim.houses,
+            &sim.trigger_runtime,
+            &sim.ext_modules,
+            rules,
+            owner,
+            obj,
+            false,
+            true,
+        )
+    }
+
+    fn ask_check_build_limit(
+        sim: &Simulation,
+        rules: &RuleSet,
+        owner: InternedId,
+        id: &str,
+    ) -> bool {
+        let obj = rules.object(id).unwrap();
+        check_build_limit(
+            &sim.substrate.entities,
+            &sim.interner,
+            &sim.type_tech_levels,
+            &sim.production,
+            &sim.session,
+            &sim.debug_tools,
+            &sim.houses,
+            &sim.trigger_runtime,
+            &sim.ext_modules,
+            rules,
+            owner,
+            obj,
+        )
+    }
+
+    #[test]
+    fn a2_ignore_prerequisites_never_bypasses_tl_or_ailock_in_stock_or_ares() {
+        let base_ini_str = "\
+[Sides]
+GDI=Americans
+Nod=Russians
+[Countries]
+0=Americans
+1=Russians
+[General]
+BaseUnit=AMCV
+[BuildingTypes]
+0=GAWEAP
+1=GAPILE
+[VehicleTypes]
+0=MTNK
+1=RECON
+2=LOCKED_T3
+3=UNB
+[GAWEAP]
+Strength=1000
+Owner=Americans
+Factory=UnitType
+TechLevel=1
+[GAPILE]
+Strength=800
+Owner=Americans
+Factory=InfantryType
+TechLevel=1
+[MTNK]
+Strength=300
+Owner=Americans
+Prerequisite=GAWEAP,GAPILE
+TechLevel=2
+[RECON]
+Strength=100
+Owner=Americans
+TechLevel=11
+[LOCKED_T3]
+Strength=600
+Owner=Americans
+Prerequisite=AILOCK
+TechLevel=9
+[UNB]
+Strength=200
+Owner=Americans
+TechLevel=-1
+";
+        let ini = IniFile::from_str(base_ini_str);
+        let manifest = BaseTechManifest::from_base_ini(&ini);
+
+        for ares in [false, true] {
+            let mut rules = RuleSet::from_ini(&ini).unwrap();
+            rules.set_ares_form_for_test(ares);
+            rules.set_base_tech_manifest(manifest.clone());
+
+            let (mut sim, owner) = offline_sim_with_player(0, "Americans", 10);
+            sim.trainer_update_commander_profile(|p| {
+                p.tech.ignore_prerequisites = true;
+            })
+            .unwrap();
+            sim.spawn_object("GAWEAP", "Player", 10, 10, 0, &rules).unwrap();
+
+            // Valid TL=2 unit skips missing GAPILE prereq when ignore_prerequisites=true.
+            assert_eq!(
+                ask_can_build(&sim, &rules, owner, "MTNK"),
+                CanBuild::Yes,
+                "ares={ares}"
+            );
+            // TL=11, TL=-1, and AILOCK stay refused even with ignore_prerequisites=true!
+            assert_eq!(
+                ask_can_build(&sim, &rules, owner, "RECON"),
+                CanBuild::No,
+                "ares={ares}"
+            );
+            assert_eq!(
+                ask_can_build(&sim, &rules, owner, "UNB"),
+                CanBuild::No,
+                "ares={ares}"
+            );
+            assert_eq!(
+                ask_can_build(&sim, &rules, owner, "LOCKED_T3"),
+                CanBuild::No,
+                "ares={ares}"
+            );
+        }
+    }
+
+    #[test]
+    fn a2_powers_up_building_requires_host_even_when_prereqs_skipped_or_tech_all() {
+        let ini_str = "\
+[Sides]
+ThirdSide=ThirdCountry
+[Countries]
+0=ThirdCountry
+[General]
+BaseUnit=AMCV
+[BuildingTypes]
+0=TEST_YARD
+1=TECH_HOST
+2=TECH_PLUG
+[TEST_YARD]
+Strength=1000
+Owner=ThirdCountry
+Factory=BuildingType
+TechLevel=1
+[TECH_HOST]
+Strength=800
+Owner=ThirdCountry
+TechLevel=5
+Upgrades=1
+[TECH_PLUG]
+Strength=400
+Owner=ThirdCountry
+Prerequisite=TEST_YARD,TECH_HOST
+PowersUpBuilding=TECH_HOST
+TechLevel=8
+";
+        let ini = IniFile::from_str(ini_str);
+        let mut rules = RuleSet::from_ini(&ini).unwrap();
+        rules.set_base_tech_manifest(BaseTechManifest::from_base_ini(&ini));
+
+        let (mut sim, owner) = offline_sim_with_player(2, "ThirdCountry", 10);
+        sim.spawn_object("TEST_YARD", "Player", 10, 10, 0, &rules).unwrap();
+
+        // The missing host blocks the upgrade even with prerequisite or tech overrides.
+        sim.trainer_update_commander_profile(|p| {
+            p.tech.ignore_prerequisites = true;
+        })
+        .unwrap();
+        assert_eq!(ask_can_build(&sim, &rules, owner, "TECH_PLUG"), CanBuild::No);
+        sim.set_cheat_flags(CheatFlags {
+            tech_all: true,
+            ..CheatFlags::default()
+        })
+        .unwrap();
+        assert_eq!(ask_can_build(&sim, &rules, owner, "TECH_PLUG"), CanBuild::No);
+
+        // Once the host stands, the upgrade is buildable.
+        sim.spawn_object("TECH_HOST", "Player", 16, 10, 0, &rules).unwrap();
+        assert_eq!(ask_can_build(&sim, &rules, owner, "TECH_PLUG"), CanBuild::Yes);
+        sim.set_cheat_flags(CheatFlags::default()).unwrap();
+        assert_eq!(ask_can_build(&sim, &rules, owner, "TECH_PLUG"), CanBuild::Yes);
+    }
+
+    #[test]
+    fn a2_tech_all_rejects_zero_owner_sides_mask_and_preserves_classic_refit_unit() {
+        let ini_str = "\
+[Sides]
+GDI=Americans
+Nod=Russians
+Neutral=Neutral
+[Countries]
+0=Americans
+1=Russians
+2=Neutral
+[General]
+BaseUnit=AMCV
+[BuildingTypes]
+0=NAWEAP
+[VehicleTypes]
+0=SIDE3_INF
+1=HTNK
+[NAWEAP]
+Strength=1000
+Owner=Russians
+Factory=UnitType
+TechLevel=1
+[SIDE3_INF]
+Strength=500
+Owner=Americans,Russians
+RequiredHouses=Neutral
+TechLevel=10
+[HTNK]
+Strength=400
+Owner=Russians
+TechLevel=2
+";
+        let ini = IniFile::from_str(ini_str);
+        let mut rules = RuleSet::from_ini(&ini).unwrap();
+        rules.set_base_tech_manifest(BaseTechManifest::from_base_ini(&ini));
+
+        let (mut sim, owner) = offline_sim_with_player(1, "Russians", 10);
+        sim.set_cheat_flags(CheatFlags {
+            tech_all: true,
+            ..CheatFlags::default()
+        })
+        .unwrap();
+        sim.trainer_update_commander_profile(|p| {
+            p.armory.sandbox_unlock_all = true;
+        })
+        .unwrap();
+        sim.trainer_select_armory_slot("soviet_mbt", Some("refit_soviet_iron"))
+            .unwrap();
+
+        // SIDE3_INF has owner_sides_mask == 0 -> blocked even under tech_all.
+        assert_eq!(ask_can_build(&sim, &rules, owner, "SIDE3_INF"), CanBuild::No);
+        // Pure ClassicRefit enhances stock HTNK without hiding it from the sidebar.
+        assert_eq!(ask_can_build(&sim, &rules, owner, "HTNK"), CanBuild::Yes);
+    }
+
+    #[test]
+    fn a3_check_build_limit_uses_trainer_effective_build_limit_stock_and_ares() {
+        let base_ini_str = "\
+[Sides]
+GDI=Americans
+[Countries]
+0=Americans
+[General]
+BaseUnit=AMCV
+[BuildingTypes]
+0=GAWEAP
+[VehicleTypes]
+0=MTNK
+[GAWEAP]
+Strength=1000
+Owner=Americans
+Factory=UnitType
+TechLevel=1
+[MTNK]
+Strength=300
+Owner=Americans
+Prerequisite=GAWEAP
+TechLevel=2
+";
+        let map_ini_str = base_ini_str.replace("TechLevel=2\n", "TechLevel=2\nBuildLimit=0\n");
+        let base_manifest = BaseTechManifest::from_base_ini(&IniFile::from_str(base_ini_str));
+
+        for ares in [false, true] {
+            let mut rules = RuleSet::from_ini(&IniFile::from_str(&map_ini_str)).unwrap();
+            rules.set_ares_form_for_test(ares);
+            rules.set_base_tech_manifest(base_manifest.clone());
+
+            let (mut sim, owner) = offline_sim_with_player(0, "Americans", 10);
+            sim.spawn_object("GAWEAP", "Player", 10, 10, 0, &rules).unwrap();
+
+            // With bypass_map_tech_lock=false, map BuildLimit=0 grays out cameo (at limit = true).
+            sim.trainer_update_commander_profile(|p| {
+                p.tech.bypass_map_tech_lock = false;
+            })
+            .unwrap();
+            assert!(
+                ask_check_build_limit(&sim, &rules, owner, "MTNK"),
+                "ares={ares}"
+            );
+
+            // With bypass_map_tech_lock=true, effective build limit restores base unlimited -> clickable!
+            sim.trainer_update_commander_profile(|p| {
+                p.tech.bypass_map_tech_lock = true;
+            })
+            .unwrap();
+            assert!(
+                !ask_check_build_limit(&sim, &rules, owner, "MTNK"),
+                "ares={ares}"
+            );
+        }
+    }
+
+    #[test]
+    fn e1_ai_sw_disabled_blocks_both_super_weapon_and_super_weapon2_buildings() {
+        let ini_str = "\
+[Sides]
+GDI=Americans
+Nod=Russians
+[Countries]
+0=Americans
+1=Russians
+[General]
+BaseUnit=AMCV
+[SuperWeaponTypes]
+0=NukeSpecial
+1=IronCurtainSpecial
+[NukeSpecial]
+RechargeTime=5
+[IronCurtainSpecial]
+RechargeTime=5
+[BuildingTypes]
+0=NACNST
+1=NAMISL
+2=NADUAL
+[NACNST]
+Strength=1000
+Owner=Americans,Russians
+Factory=BuildingType
+TechLevel=1
+[NAMISL]
+Strength=1000
+Owner=Americans,Russians
+SuperWeapon=NukeSpecial
+TechLevel=8
+[NADUAL]
+Strength=1000
+Owner=Americans,Russians
+SuperWeapon2=IronCurtainSpecial
+TechLevel=8
+";
+        let rules = RuleSet::from_ini(&IniFile::from_str(ini_str)).unwrap();
+        let (mut sim, player) = offline_sim_with_player(0, "Americans", 10);
+        let enemy = sim.interner.intern("EnemyAI");
+        let ally = sim.interner.intern("AllyAI");
+        let ussr = sim.interner.intern("Russians");
+        let us = sim.interner.intern("Americans");
+        sim.houses
+            .register(HouseState::new(enemy, 1, Some(ussr), false, 10000, 10));
+        sim.houses
+            .register(HouseState::new(ally, 0, Some(us), false, 10000, 10));
+
+        // Ally `AllyAI` with `Player` and refresh cached ally list via `apply_debug_tools`.
+        let mut graph = sim.house_alliances.as_map().clone();
+        graph
+            .entry(crate::map::houses::normalize_house_name("Player"))
+            .or_default()
+            .insert(crate::map::houses::normalize_house_name("AllyAI"));
+        graph
+            .entry(crate::map::houses::normalize_house_name("AllyAI"))
+            .or_default()
+            .insert(crate::map::houses::normalize_house_name("Player"));
+        sim.house_alliances = crate::sim::house_diplomacy::HouseAlliances::new(graph);
+        sim.apply_debug_tools(&rules);
+
+        // Enemy SW disabled (`0`) -> blocks both SuperWeapon and SuperWeapon2 for enemy, not ally or human.
+        sim.set_cheat_flags(CheatFlags {
+            sw_enemy_rate: 0,
+            sw_ally_rate: 2,
+            ..CheatFlags::default()
+        })
+        .unwrap();
+        sim.apply_debug_tools(&rules);
+        assert_eq!(ask_can_build(&sim, &rules, enemy, "NAMISL"), CanBuild::No);
+        assert_eq!(ask_can_build(&sim, &rules, enemy, "NADUAL"), CanBuild::No);
+        assert_eq!(ask_can_build(&sim, &rules, ally, "NAMISL"), CanBuild::Yes);
+        assert_eq!(ask_can_build(&sim, &rules, player, "NAMISL"), CanBuild::Yes);
+        assert_eq!(ask_can_build(&sim, &rules, player, "NADUAL"), CanBuild::Yes);
+
+        // Ally SW disabled (`0`) -> blocks both for ally, still never blocks local human player.
+        sim.set_cheat_flags(CheatFlags {
+            sw_enemy_rate: 0,
+            sw_ally_rate: 0,
+            ..CheatFlags::default()
+        })
+        .unwrap();
+        assert_eq!(ask_can_build(&sim, &rules, ally, "NAMISL"), CanBuild::No);
+        assert_eq!(ask_can_build(&sim, &rules, ally, "NADUAL"), CanBuild::No);
+        assert_eq!(ask_can_build(&sim, &rules, player, "NAMISL"), CanBuild::Yes);
+    }
+
+    #[test]
+    fn campaign_ai_cannot_bypass_tech_level_neg1_or_build_limit_1_in_stock_or_ares() {
+        let ini_str = "\
+[GlobalControls]
+AllowBypassBuildLimit=yes,yes,yes
+[Sides]
+GDI=Americans
+[Countries]
+0=Americans
+[General]
+BaseUnit=AMCV
+[BuildingTypes]
+0=GAPILE
+[InfantryTypes]
+0=TANY
+1=LOCKED
+[GAPILE]
+Strength=800
+Owner=Americans
+Factory=InfantryType
+TechLevel=1
+[TANY]
+Strength=200
+Owner=Americans
+Prerequisite=GAPILE
+TechLevel=10
+BuildLimit=1
+[LOCKED]
+Strength=200
+Owner=Americans
+Prerequisite=GAPILE
+TechLevel=-1
+";
+        let ini = IniFile::from_str(ini_str);
+        for ares in [false, true] {
+            let mut rules = RuleSet::from_ini(&ini).unwrap();
+            rules.set_ares_form_for_test(ares);
+
+            // Campaign policy (`vera_commander_player_rules == false`) with an AI house:
+            // enforced by default without requiring opt-in cheat flags.
+            let mut sim = Simulation::new();
+            sim.set_debug_session_context(DebugSessionContext::Offline);
+            let ai = sim.interner.intern("CampaignAI");
+            let us = sim.interner.intern("Americans");
+            sim.houses
+                .register(HouseState::new(ai, 0, Some(us), false, 10000, 10));
+            sim.spawn_object("GAPILE", "CampaignAI", 10, 10, 0, &rules)
+                .unwrap();
+
+            let locked = rules.object("LOCKED").unwrap();
+            assert!(
+                !buildable_by_player(
+                    &sim.substrate.entities,
+                    &sim.interner,
+                    &sim.type_tech_levels,
+                    &sim.production,
+                    &sim.session,
+                    &sim.debug_tools,
+                    &sim.houses,
+                    &sim.trigger_runtime,
+                    &sim.ext_modules,
+                    &rules,
+                    ai,
+                    locked,
+                ),
+                "TechLevel=-1 must be refused for campaign AI (ares={ares})"
+            );
+
+            let tany = rules.object("TANY").unwrap();
+            assert!(
+                crate::sim::commander_bridge::player_can_build(
+                    &sim.substrate.entities,
+                    &sim.interner,
+                    &sim.type_tech_levels,
+                    &sim.production,
+                    &sim.session,
+                    &sim.debug_tools,
+                    &sim.houses,
+                    &sim.trigger_runtime,
+                    &sim.ext_modules,
+                    &rules,
+                    ai,
+                    tany,
+                ),
+                "first BuildLimit=1 hero is buildable (ares={ares})"
+            );
+
+            // Once 1 hero already exists on map, both player_can_build and
+            // player_factory_for_new_order must refuse a second copy even under
+            // non-Ares or Ares AllowBypassBuildLimit=yes,yes,yes!
+            sim.spawn_object("TANY", "CampaignAI", 12, 12, 0, &rules)
+                .unwrap();
+            assert!(
+                !crate::sim::commander_bridge::player_can_build(
+                    &sim.substrate.entities,
+                    &sim.interner,
+                    &sim.type_tech_levels,
+                    &sim.production,
+                    &sim.session,
+                    &sim.debug_tools,
+                    &sim.houses,
+                    &sim.trigger_runtime,
+                    &sim.ext_modules,
+                    &rules,
+                    ai,
+                    tany,
+                ),
+                "second BuildLimit=1 hero must be refused by player_can_build (ares={ares})"
+            );
+            assert!(
+                player_factory_for_new_order(
+                    &sim.substrate.entities,
+                    &sim.interner,
+                    &sim.type_tech_levels,
+                    &sim.production,
+                    &sim.session,
+                    &sim.debug_tools,
+                    &sim.houses,
+                    &sim.trigger_runtime,
+                    &sim.ext_modules,
+                    &rules,
+                    ai,
+                    tany,
+                )
+                .is_none(),
+                "second BuildLimit=1 hero must be refused by player_factory_for_new_order (ares={ares})"
+            );
+        }
+    }
+
+    #[test]
+    fn ai_mcv_order_throttles_parallel_factories_and_caps_dynamic_ai_at_two_yards() {
+        let ini_str = "\
+[Sides]
+GDI=Americans
+[Countries]
+0=Americans
+[General]
+BaseUnit=AMCV
+[BuildingTypes]
+0=GACNST
+1=GAWEAP
+[VehicleTypes]
+0=AMCV
+[GACNST]
+Strength=1000
+Owner=Americans
+ConstructionYard=yes
+TechLevel=-1
+[GAWEAP]
+Strength=1000
+Owner=Americans
+Factory=UnitType
+TechLevel=1
+[AMCV]
+Strength=800
+Owner=Americans
+Prerequisite=GAWEAP
+DeploysInto=GACNST
+TechLevel=5
+";
+        let rules = RuleSet::from_ini(&IniFile::from_str(ini_str)).unwrap();
+        let (mut sim, _player) = offline_sim_with_player(0, "Americans", 10);
+        let ai = sim.interner.intern("AllyAI_1");
+        let us = sim.interner.intern("Americans");
+        sim.houses
+            .register(HouseState::new(ai, 0, Some(us), false, 10000, 10));
+        let wf1 = sim
+            .spawn_object("GAWEAP", "AllyAI_1", 10, 10, 0, &rules)
+            .unwrap();
+        let amcv = rules.object("AMCV").unwrap();
+        let amcv_id = sim.interner.intern("AMCV");
+        assert!(is_mcv_type(&rules, amcv));
+
+        // 0 yards, 0 MCVs, 0 in production -> allowed.
+        assert!(ai_mcv_order_allowed_for(
+            &sim.substrate.entities,
+            &sim.interner,
+            &sim.production,
+            &rules,
+            ai,
+            true,
+        ));
+
+        // 1 MCV already in production at WF1 -> concurrent MCV order blocked (even non-dynamic)!
+        sim.production.create_building_factory(
+            wf1,
+            ai,
+            super::super::ProductionCategory::Vehicle,
+            amcv_id,
+            3000,
+        );
+        assert!(!ai_order_within_build_limit(
+            &sim.substrate.entities,
+            &sim.interner,
+            &sim.type_tech_levels,
+            &sim.production,
+            &sim.session,
+            &sim.debug_tools,
+            &sim.houses,
+            &rules,
+            ai,
+            amcv,
+        ));
+        sim.production.edit_factories().remove_building_factory(wf1);
+
+        // 1 standing ConYard -> allowed (1 expansion permitted).
+        sim.spawn_object("GACNST", "AllyAI_1", 16, 10, 0, &rules)
+            .unwrap();
+        assert!(ai_mcv_order_allowed_for(
+            &sim.substrate.entities,
+            &sim.interner,
+            &sim.production,
+            &rules,
+            ai,
+            true,
+        ));
+
+        // 2 standing ConYards -> dynamic AI blocked from building further MCVs!
+        sim.spawn_object("GACNST", "AllyAI_1", 24, 10, 0, &rules)
+            .unwrap();
+        assert!(!ai_mcv_order_allowed_for(
+            &sim.substrate.entities,
+            &sim.interner,
+            &sim.production,
+            &rules,
+            ai,
+            true,
+        ));
+        // Non-dynamic VERA AI keeps its existing MCV expansion rules (only concurrency=1 applies).
+        assert!(ai_mcv_order_allowed_for(
+            &sim.substrate.entities,
+            &sim.interner,
+            &sim.production,
+            &rules,
+            ai,
+            false,
+        ));
+    }
+}

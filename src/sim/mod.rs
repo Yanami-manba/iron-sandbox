@@ -1,3 +1,4 @@
+// Modified for IronSandbox (2026-12-17) — GPLv3-only
 //! Deterministic game state, object lifecycle and ordered simulation systems.
 //!
 //! Positions commonly use fixed-point arithmetic. Mechanisms whose native
@@ -25,6 +26,8 @@ pub(crate) mod abduction; // Ares Abductor= weapons (conductAbduction 10054A80)
 pub(crate) mod ai_base_building;
 pub(crate) mod ai_base_defense;
 pub(crate) mod ai_base_site;
+pub mod ai_doctrine;
+pub mod air_interception;
 pub mod ammo;
 pub mod anim_class;
 #[cfg(any(test, feature = "test-support"))]
@@ -68,6 +71,7 @@ pub(crate) mod building_upgrades;
 pub(crate) mod c4_plant;
 pub mod campaign_carry_over; // the record 0x008A38E0 one campaign mission hands to the next start
 pub mod capture_manager;
+pub mod armory;
 pub mod cheats;
 pub mod cloak_disguise;
 pub use vera20k_sim_world::sim::command;

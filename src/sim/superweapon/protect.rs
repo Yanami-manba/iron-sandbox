@@ -229,52 +229,27 @@ fn area_technos_with(
     center: (u16, u16),
     spread: bool,
 ) -> Vec<u64> {
-    let (cx, cy) = (i32::from(center.0 as i16), i32::from(center.1 as i16));
-    let mut cells = Vec::new();
-    if spread && !(height > 0 && (width as i32) > 0) {
-        if height <= 0 && (width as i32) > 0 {
-            for &(dx, dy) in crate::sim::combat::cell_spread::sweep(width as i32 as usize) {
-                cells.push((cx + i32::from(dx), cy + i32::from(dy)));
-            }
-        }
-    } else if height > 0 && (width as i32) > 0 {
-        // for_each_in_rect: width x height cells from center - size/2.
-        let width = width as i32;
-        let (left, top) = (cx - width / 2, cy - height / 2);
-        for y in top..top + height {
-            for x in left..left + width {
-                cells.push((x, y));
-            }
-        }
-    } else if height <= 0 && width >= 0.0 {
-        // CellRangeEnumerator: LTRB of range = 2*floor(r+0.99)+1 from
-        // center - range/2 to left/top + range (inclusive), kept within the
-        // squared cell distance.
-        let radius = f64::from(width);
-        let range = ((radius + 0.99).floor() as i32) * 2 + 1;
-        let (left, top) = (cx - range / 2, cy - range / 2);
-        for y in top..=top + range {
-            for x in left..=left + range {
-                let (dx, dy) = (f64::from(x - cx), f64::from(y - cy));
-                if dx * dx + dy * dy <= radius * radius {
-                    cells.push((x, y));
-                }
-            }
-        }
+    let Some(terrain) = resolved_terrain else {
+        return Vec::new();
+    };
+    let map_w = i64::from(terrain.width());
+    let map_h = i64::from(terrain.height());
+    if map_w <= 0 || map_h <= 0 || !width.is_finite() {
+        return Vec::new();
     }
-    let terrain = resolved_terrain;
+    let (cx, cy) = (i64::from(center.0 as i16), i64::from(center.1 as i16));
     let mut found = std::collections::BTreeMap::new();
-    for (x, y) in cells {
+    let mut visit_cell = |x: i32, y: i32| {
         // MapClass::TryGetCellAt: only real cells.
         let crate::sim::cell_rect::CellRef::Real(real) =
-            crate::sim::cell_rect::get_cellclass_fallback(terrain, x, y)
+            crate::sim::cell_rect::get_cellclass_fallback(Some(terrain), x, y)
         else {
-            continue;
+            return;
         };
         for member in native_cell_content(
             occupancy,
             terrain_objects,
-            resolved_terrain,
+            Some(terrain),
             (real.rx, real.ry),
         ) {
             let CellObjectMember::Entity(id) = member else {
@@ -282,6 +257,76 @@ fn area_technos_with(
             };
             if let Some(entity) = entities.get(id) {
                 found.entry(entity.native_unique_id()).or_insert(id);
+            }
+        }
+    };
+
+    if spread && !(height > 0 && width >= 1.0) {
+        if height <= 0 && width >= 1.0 {
+            let band = (width as i64).clamp(0, i64::from(i32::MAX)) as usize;
+            for &(dx, dy) in crate::sim::combat::cell_spread::sweep(band) {
+                let x = cx.saturating_add(i64::from(dx));
+                let y = cy.saturating_add(i64::from(dy));
+                if (0..map_w).contains(&x) && (0..map_h).contains(&y) {
+                    visit_cell(x as i32, y as i32);
+                }
+            }
+        }
+    } else if height > 0 && width >= 1.0 {
+        // for_each_in_rect: width x height cells from center - size/2, clipped to map extent.
+        let width_i64 = (width as i64).clamp(1, i64::from(i32::MAX));
+        let height_i64 = i64::from(height);
+        let left = cx.saturating_sub(width_i64 / 2);
+        let top = cy.saturating_sub(height_i64 / 2);
+        let x0 = left.max(0);
+        let x1 = left.saturating_add(width_i64).min(map_w);
+        let y0 = top.max(0);
+        let y1 = top.saturating_add(height_i64).min(map_h);
+        for y in y0..y1 {
+            for x in x0..x1 {
+                visit_cell(x as i32, y as i32);
+            }
+        }
+    } else if height <= 0 && width >= 0.0 {
+        // CellRangeEnumerator: LTRB of range = 2*floor(r+0.99)+1 from
+        // center - range/2 to left/top + range (inclusive), kept within the
+        // squared cell distance and clipped to map extent.
+        let radius = f64::from(width);
+        // Any in-map cell `(x, y)` lies in `[0, map_w) x [0, map_h)`, so the
+        // furthest reachable in-map distance from `(cx, cy)` on either axis is
+        // bounded by `max_reach`. Capping `half_span` at `max_reach` preserves
+        // exact circle hits even for off-map centers while preventing `i64`
+        // overflow on huge widths.
+        let max_reach = cx
+            .abs()
+            .saturating_add(map_w)
+            .max(cy.abs().saturating_add(map_h))
+            .saturating_add(2);
+        let floored = (radius + 0.99).floor();
+        let half_span = if floored >= max_reach as f64 {
+            max_reach
+        } else {
+            floored as i64
+        };
+        let range = half_span.saturating_mul(2).saturating_add(1);
+        let left = cx.saturating_sub(range / 2);
+        let top = cy.saturating_sub(range / 2);
+        let x0 = left.max(0);
+        let x1 = left.saturating_add(range).min(map_w - 1);
+        let y0 = top.max(0);
+        let y1 = top.saturating_add(range).min(map_h - 1);
+        let r2 = radius * radius;
+        for y in y0..=y1 {
+            let dy = (y - cy) as f64;
+            let dy2 = dy * dy;
+            if dy2 > r2 {
+                continue;
+            }
+            for x in x0..=x1 {
+                let dx = (x - cx) as f64;
+                if dx * dx + dy2 <= r2 {
+                    visit_cell(x as i32, y as i32);
+                }
             }
         }
     }
@@ -321,4 +366,98 @@ pub(super) fn techno_affected(
         return allowed.intersects(kind);
     }
     true
+}
+
+#[cfg(all(test, tests_sim_superweapon))]
+mod tests {
+    use super::*;
+    use crate::rules::ini_parser::IniFile;
+    use crate::rules::ruleset::RuleSet;
+    use crate::sim::world::Simulation;
+
+    #[test]
+    fn area_technos_handles_huge_radius_huge_rect_nonfinite_and_normal_bounds() {
+        let ini = crate::sim::arena_fixture::clear_ground_ini(
+            "[Countries]\n0=Americans\n[Sides]\nAllied=Americans\n\
+             [VehicleTypes]\n0=MTNK\n\
+             [MTNK]\nStrength=300\nSpeed=6\nSpeedType=Track\nMovementZone=Normal\n\
+             Locomotor={4A582741-9839-11d1-B709-00A024DDAFD1}\n",
+        );
+        let rules = RuleSet::from_ini_with_fixed_art_for_test(&ini, &IniFile::empty()).unwrap();
+        let mut sim = Simulation::with_seed(0);
+        crate::sim::arena_fixture::flat_arena(&mut sim, &rules);
+        let near = sim.spawn_object("MTNK", "Americans", 10, 10, 0, &rules).unwrap();
+        let diag = sim.spawn_object("MTNK", "Americans", 11, 11, 0, &rules).unwrap();
+        let two_away = sim.spawn_object("MTNK", "Americans", 12, 10, 0, &rules).unwrap();
+        let far = sim.spawn_object("MTNK", "Americans", 14, 10, 0, &rules).unwrap();
+        let beyond_spread = sim.spawn_object("MTNK", "Americans", 24, 10, 0, &rules).unwrap();
+
+        let query = |terrain: Option<&ResolvedTerrainGrid>,
+                     range: (f32, i32),
+                     center: (u16, u16),
+                     spread: bool| {
+            area_technos_with(
+                &sim.substrate.occupancy,
+                &sim.substrate.entities,
+                &sim.terrain_objects,
+                terrain,
+                range,
+                center,
+                spread,
+            )
+        };
+        let terrain = sim.map.resolved_terrain.as_ref();
+
+        // Missing terrain with massive rectangle must return empty without allocation.
+        assert!(query(None, (65536.0, 65536), (10, 10), false).is_empty());
+        // Non-finite widths must return empty cleanly.
+        assert!(query(terrain, (f32::INFINITY, 0), (10, 10), false).is_empty());
+        assert!(query(terrain, (f32::NAN, 0), (10, 10), false).is_empty());
+
+        // Huge radius (previously panicked in i32 * 2) must cover the whole map safely.
+        let huge_radius = query(terrain, (1_073_741_824.0_f32, 0), (10, 10), false);
+        assert!(
+            huge_radius.contains(&near)
+                && huge_radius.contains(&diag)
+                && huge_radius.contains(&two_away)
+                && huge_radius.contains(&far)
+                && huge_radius.contains(&beyond_spread)
+        );
+
+        // Huge rectangle (previously materialized 4B Vec entries) must clip to map bounds safely.
+        let huge_rect = query(terrain, (65536.0_f32, 65536), (10, 10), false);
+        assert!(
+            huge_rect.contains(&near)
+                && huge_rect.contains(&diag)
+                && huge_rect.contains(&two_away)
+                && huge_rect.contains(&far)
+                && huge_rect.contains(&beyond_spread)
+        );
+
+        // Huge spread band must clamp inside cell_spread::sweep (max band 11) and exclude dist 14.
+        let huge_spread = query(terrain, (1_073_741_824.0_f32, 0), (10, 10), true);
+        assert!(huge_spread.contains(&near) && huge_spread.contains(&far));
+        assert!(!huge_spread.contains(&beyond_spread));
+
+        // Exact circle radius boundary: radius 1.5 includes (10,10) and diagonal (11,11) (dist sqrt(2) <= 1.5),
+        // excludes (12,10) (dist 2.0 > 1.5); radius 2.0 includes (12,10) and excludes (14,10).
+        let r15 = query(terrain, (1.5_f32, 0), (10, 10), false);
+        assert!(r15.contains(&near) && r15.contains(&diag));
+        assert!(!r15.contains(&two_away) && !r15.contains(&far));
+
+        let r20 = query(terrain, (2.0_f32, 0), (10, 10), false);
+        assert!(r20.contains(&near) && r20.contains(&diag) && r20.contains(&two_away));
+        assert!(!r20.contains(&far));
+
+        // Off-map center strictly exceeding the old `max_dim * 2` cap: derive from terrain size.
+        let t = terrain.unwrap();
+        let max_dim = t.width().max(t.height());
+        let off_cx = t.width() + max_dim * 2 + 10;
+        let hit_radius = (off_cx - 10) as f32;
+        let off_map_hit = query(terrain, (hit_radius, 0), (off_cx, 10), false);
+        assert!(off_map_hit.contains(&near) && off_map_hit.contains(&far));
+
+        let off_map_edge = query(terrain, (hit_radius - 0.5, 0), (off_cx, 10), false);
+        assert!(!off_map_edge.contains(&near) && off_map_edge.contains(&far));
+    }
 }

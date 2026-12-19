@@ -1,3 +1,4 @@
+// Modified for IronSandbox (2026-12-17) — GPLv3-only
 //! The Psychic Dominator: `SuperClass::Launch @ 0x006CC390` case 7
 //! (`0x006CCDBD..0x006CCE61`), `PsyDom::Start @ 0x0053AE50`,
 //! `PsychicDominator::Process @ 0x0053AF40` and
@@ -127,7 +128,7 @@ enum Status {
 
 /// The Dominator's globals. Owned here; the world hash folds the fields in
 /// declaration order, the Ares ones only once set (the `Hash` impl below).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PsychicDominatorState {
     /// `0x00A9FAC0`.
     status: Status,
@@ -153,6 +154,9 @@ pub struct PsychicDominatorState {
     /// while the Dominator tints the scenario.
     #[serde(default)]
     ares_light: Option<crate::rules::superweapon_type::AresSuperWeaponLighting>,
+    /// Concurrent extra Dominator / Great Tempest runtime slots beyond slot 0.
+    #[serde(default)]
+    more: Vec<PsychicDominatorState>,
 }
 
 /// The stock globals hash as the derived hash did, in declaration order; an
@@ -175,15 +179,87 @@ impl std::hash::Hash for PsychicDominatorState {
             self.ares_machine.hash(state);
             self.ares_light.hash(state);
         }
+        if !self.more.is_empty() {
+            b"psychic-dominator-more-v1".hash(state);
+            self.more.hash(state);
+        }
     }
 }
 
 impl PsychicDominatorState {
-    /// CurrentPsyDom's `Light.*`, none without one.
+    fn slot_active(&self) -> bool {
+        self.status != Status::Idle || self.ares_machine
+    }
+
+    /// Number of currently running Psychic Dominator instances.
+    pub(crate) fn count_active(&self) -> i32 {
+        let more = self.more.iter().filter(|s| s.slot_active()).count();
+        i32::from(self.slot_active()) + i32::try_from(more).unwrap_or(i32::MAX)
+    }
+
+    fn instance_count(&self) -> usize {
+        self.more.len() + 1
+    }
+
+    fn instance(&self, slot: usize) -> &PsychicDominatorState {
+        match slot.checked_sub(1) {
+            None => self,
+            Some(index) => &self.more[index],
+        }
+    }
+
+    fn instance_mut(&mut self, slot: usize) -> &mut PsychicDominatorState {
+        match slot.checked_sub(1) {
+            None => self,
+            Some(index) => &mut self.more[index],
+        }
+    }
+
+    fn alloc_slot(&mut self, cap: i32) -> Option<usize> {
+        if cap <= 1 {
+            return Some(0);
+        }
+        if self.count_active() >= cap {
+            return None;
+        }
+        if !self.slot_active() {
+            return Some(0);
+        }
+        if let Some(idx) = self.more.iter().position(|s| !s.slot_active()) {
+            return Some(idx + 1);
+        }
+        if (self.more.len() as i32 + 1) < cap {
+            self.more.push(Self::default());
+            return Some(self.more.len());
+        }
+        None
+    }
+
+    fn trim_idle_more(&mut self) {
+        while self.more.last().is_some_and(|s| !s.slot_active()) {
+            self.more.pop();
+        }
+    }
+
+    /// CurrentPsyDom's `Light.*`, none without one: prioritizes active
+    /// non-`FadingBack` instances before falling back to a finishing fade.
     pub(crate) fn ares_light(
         &self,
     ) -> Option<crate::rules::superweapon_type::AresSuperWeaponLighting> {
-        self.ares_super.and(self.ares_light)
+        std::iter::once(self)
+            .chain(&self.more)
+            .find_map(|s| {
+                (s.slot_active() && s.status != Status::FadingBack)
+                    .then(|| s.ares_super.and(s.ares_light))
+                    .flatten()
+            })
+            .or_else(|| {
+                std::iter::once(self).chain(&self.more).find_map(|s| {
+                    s.slot_active()
+                        .then(|| s.ares_super.and(s.ares_light))
+                        .flatten()
+                })
+            })
     }
 }
 
@@ -192,6 +268,10 @@ pub(crate) fn active(
     psychic_dominator: &crate::sim::superweapon::psychic_dominator::PsychicDominatorState,
 ) -> bool {
     psychic_dominator.status != Status::Idle
+        || psychic_dominator
+            .more
+            .iter()
+            .any(|s| s.status != Status::Idle)
 }
 
 /// UpdateLighting's Dominator test (`0x0053C313..0x0053C31F`): a status
@@ -199,7 +279,9 @@ pub(crate) fn active(
 pub(crate) fn tints_scenario(
     psychic_dominator: &crate::sim::superweapon::psychic_dominator::PsychicDominatorState,
 ) -> bool {
-    !matches!(psychic_dominator.status, Status::Idle | Status::FadingBack)
+    std::iter::once(psychic_dominator)
+        .chain(&psychic_dominator.more)
+        .any(|s| !matches!(s.status, Status::Idle | Status::FadingBack))
 }
 
 /// Launch case 7 for `owner`'s Super of `sw_type` at `cell`: a charged Super
@@ -238,6 +320,7 @@ pub(super) fn launch(
     owner: InternedId,
     sw_type: InternedId,
     (rx, ry): (u16, u16),
+    cap: i32,
 ) -> bool {
     if !super::is_charged(super_weapons, owner, sw_type) {
         return false;
@@ -271,6 +354,7 @@ pub(super) fn launch(
         rules,
         owner,
         (rx as i16, ry as i16),
+        cap,
     );
     // `0x006CCDFF..0x006CCE28`: the cell's GetCoords (`0x00486840`), no deck.
     let ground = crate::sim::projectile::cell_ground_coord(resolved_terrain.as_ref(), rx, ry);
@@ -314,6 +398,7 @@ fn start(
     rules: &RuleSet,
     owner: InternedId,
     cell: (i16, i16),
+    cap: i32,
 ) {
     let general = &rules.general;
     if general.dominator_first_anim.trim().is_empty()
@@ -321,8 +406,14 @@ fn start(
     {
         return;
     }
-    psychic_dominator.owner = Some(owner);
-    psychic_dominator.cell = cell;
+    let Some(slot) = psychic_dominator.alloc_slot(cap) else {
+        return;
+    };
+    {
+        let inst = psychic_dominator.instance_mut(slot);
+        inst.owner = Some(owner);
+        inst.cell = cell;
+    }
     let crate::sim::projectile::ProjectileCoord { x, y, z } =
         crate::sim::projectile::cell_ground_coord(
             resolved_terrain.as_ref(),
@@ -353,8 +444,11 @@ fn start(
         &general.dominator_first_anim,
         [x, y, z.wrapping_add(FIRST_ANIM_LIFT)],
     );
-    psychic_dominator.anim = anim;
-    psychic_dominator.status = Status::Started;
+    {
+        let inst = psychic_dominator.instance_mut(slot);
+        inst.anim = anim;
+        inst.status = Status::Started;
+    }
     let frame = session.binary_frame() as i32;
     session
         .lighting_mut()
@@ -368,107 +462,118 @@ fn start(
 }
 
 /// `PsychicDominator::Process @ 0x0053AF40` for one frame. Returns whether
-/// the strike changed a bridge.
+/// any strike changed a bridge.
 pub(super) fn process(
     sim: &mut Simulation,
     rules: &RuleSet,
     overlay_registry: Option<&OverlayTypeRegistry>,
     frame_effects: &mut FrameEffects<'_>,
 ) -> bool {
+    let mut bridge_changed = false;
+    let count = sim.psychic_dominator.instance_count();
     // Ares hook 53AF40 (10037B40) skips the stock Process; its state
     // machine (10070BA0) runs in its place. On the switch like the Ares
     // launch and AbortFire in `fire.rs` that start this state.
     if rules.ares_form() {
-        let Some(sw) = ares_process(
-            &mut sim.substrate,
-            &mut sim.interner,
-            &mut sim.terrain_objects,
-            &sim.ore_growth_config,
-            &mut sim.ore_growth_state,
-            &mut sim.session,
-            &sim.object_placement_scope,
-            &mut sim.scenario_rng,
-            &mut sim.native_unique_ids,
-            &mut sim.lifecycle_test_events,
-            &mut sim.sound_events,
-            &mut sim.lighting_sources,
-            &mut sim.projectiles,
-            &mut sim.waves,
-            &mut sim.map,
-            &mut sim.dirty_cells,
-            &sim.lightning_storm,
-            &mut sim.psychic_dominator,
-            &mut sim.alpha_shapes,
-            rules,
-        ) else {
-            return false;
-        };
-        let changed = ares_fire(sim, rules, sw, overlay_registry, frame_effects);
-        sim.psychic_dominator.status = Status::Struck;
-        return changed;
+        for slot in 0..count {
+            if let Some(sw) = ares_process(
+                &mut sim.substrate,
+                &mut sim.interner,
+                &mut sim.terrain_objects,
+                &sim.ore_growth_config,
+                &mut sim.ore_growth_state,
+                &mut sim.session,
+                &sim.object_placement_scope,
+                &mut sim.scenario_rng,
+                &mut sim.native_unique_ids,
+                &mut sim.lifecycle_test_events,
+                &mut sim.sound_events,
+                &mut sim.lighting_sources,
+                &mut sim.projectiles,
+                &mut sim.waves,
+                &mut sim.map,
+                &mut sim.dirty_cells,
+                &sim.lightning_storm,
+                &mut sim.psychic_dominator,
+                slot,
+                &mut sim.alpha_shapes,
+                rules,
+            ) {
+                bridge_changed |= ares_fire(sim, rules, sw, slot, overlay_registry, frame_effects);
+                sim.psychic_dominator.instance_mut(slot).status = Status::Struck;
+            }
+        }
+        sim.psychic_dominator.trim_idle_more();
+        return bridge_changed;
     }
-    match sim.psychic_dominator.status {
-        Status::Idle => {}
-        Status::Started => sim.psychic_dominator.status = Status::Rising,
-        Status::Rising => {
-            let (stage, frames) = anim_progress(
-                &sim.substrate.anims,
-                &sim.interner,
-                &sim.psychic_dominator,
-                rules,
-            );
-            if fires(stage, frames, rules.general.dominator_fire_at_percentage) {
-                sim.psychic_dominator.status = Status::Struck;
-                return mind_control_area(sim, rules, overlay_registry, frame_effects);
-            }
-        }
-        Status::Struck => {
-            let (stage, frames) = anim_progress(
-                &sim.substrate.anims,
-                &sim.interner,
-                &sim.psychic_dominator,
-                rules,
-            );
-            if frames.wrapping_sub(stage) <= ENDING_FRAMES {
-                sim.psychic_dominator.status = Status::Ending;
-            }
-        }
-        Status::Ending => {
-            let (stage, frames) = anim_progress(
-                &sim.substrate.anims,
-                &sim.interner,
-                &sim.psychic_dominator,
-                rules,
-            );
-            if frames.wrapping_sub(stage) <= LAST_FRAMES {
-                let state = &mut sim.psychic_dominator;
-                state.status = Status::FadingBack;
-                state.cell = (0, 0);
-                state.anim = None;
-                update_lighting(
-                    &mut sim.session,
-                    &mut sim.lighting_sources,
-                    &sim.lightning_storm,
-                    &sim.psychic_dominator,
+    for slot in 0..count {
+        match sim.psychic_dominator.instance(slot).status {
+            Status::Idle => {}
+            Status::Started => sim.psychic_dominator.instance_mut(slot).status = Status::Rising,
+            Status::Rising => {
+                let (stage, frames) = anim_progress(
+                    &sim.substrate.anims,
+                    &sim.interner,
+                    sim.psychic_dominator.instance(slot),
+                    rules,
                 );
+                if fires(stage, frames, rules.general.dominator_fire_at_percentage) {
+                    sim.psychic_dominator.instance_mut(slot).status = Status::Struck;
+                    bridge_changed |=
+                        mind_control_area(sim, rules, slot, overlay_registry, frame_effects);
+                }
             }
-        }
-        Status::FadingBack => {
-            // `ScenarioClass+0x3530 == +0x352C` (`0x0053B03F..0x0053B054`).
-            let lighting = &sim.session.lighting();
-            if lighting.current_ambient() == lighting.target_ambient() {
-                sim.psychic_dominator.status = Status::Idle;
-                // Later relights leave PsyDom::Active's arm; no cell refreshes.
-                publish_relight_profile(
-                    &sim.session,
-                    &mut sim.lighting_sources,
-                    &sim.lightning_storm,
-                    &sim.psychic_dominator,
+            Status::Struck => {
+                let (stage, frames) = anim_progress(
+                    &sim.substrate.anims,
+                    &sim.interner,
+                    sim.psychic_dominator.instance(slot),
+                    rules,
                 );
+                if frames.wrapping_sub(stage) <= ENDING_FRAMES {
+                    sim.psychic_dominator.instance_mut(slot).status = Status::Ending;
+                }
+            }
+            Status::Ending => {
+                let (stage, frames) = anim_progress(
+                    &sim.substrate.anims,
+                    &sim.interner,
+                    sim.psychic_dominator.instance(slot),
+                    rules,
+                );
+                if frames.wrapping_sub(stage) <= LAST_FRAMES {
+                    let state = sim.psychic_dominator.instance_mut(slot);
+                    state.status = Status::FadingBack;
+                    state.cell = (0, 0);
+                    state.anim = None;
+                    update_lighting(
+                        &mut sim.session,
+                        &mut sim.lighting_sources,
+                        &sim.lightning_storm,
+                        &sim.psychic_dominator,
+                    );
+                }
+            }
+            Status::FadingBack => {
+                // `ScenarioClass+0x3530 == +0x352C` (`0x0053B03F..0x0053B054`).
+                let lighting = &sim.session.lighting();
+                if lighting.current_ambient() == lighting.target_ambient()
+                    || tints_scenario(&sim.psychic_dominator)
+                {
+                    sim.psychic_dominator.instance_mut(slot).status = Status::Idle;
+                    // Later relights leave PsyDom::Active's arm; no cell refreshes.
+                    publish_relight_profile(
+                        &sim.session,
+                        &mut sim.lighting_sources,
+                        &sim.lightning_storm,
+                        &sim.psychic_dominator,
+                    );
+                }
             }
         }
     }
-    false
+    sim.psychic_dominator.trim_idle_more();
+    bridge_changed
 }
 
 /// Status 2's test (`0x0053AF64..0x0053AFAA`), under the process control
@@ -527,11 +632,12 @@ fn anim_progress(
 fn mind_control_area(
     sim: &mut Simulation,
     rules: &RuleSet,
+    slot: usize,
     overlay_registry: Option<&OverlayTypeRegistry>,
     frame_effects: &mut FrameEffects<'_>,
 ) -> bool {
     let general = &rules.general;
-    let centre = sim.psychic_dominator.cell;
+    let centre = sim.psychic_dominator.instance(slot).cell;
     let ground = crate::sim::projectile::cell_ground_coord(
         sim.map.resolved_terrain.as_ref(),
         centre.0 as u16,
@@ -539,7 +645,7 @@ fn mind_control_area(
     );
     let coords = [ground.x, ground.y, ground.z];
     sim.add_dominator_ion_blast(coords);
-    sim.psychic_dominator.anim = super::spawn_super_anim(
+    sim.psychic_dominator.instance_mut(slot).anim = super::spawn_super_anim(
         sim.object_placement_scope_depth(),
         &mut sim.substrate,
         &mut sim.interner,
@@ -573,7 +679,7 @@ fn mind_control_area(
         // no storm is active, so building kills reached no score and no
         // destroyed-buildings count.
         let storm_house = if rules.books_dominator_kills_to_owner() {
-            sim.psychic_dominator.owner
+            sim.psychic_dominator.instance(slot).owner
         } else {
             sim.lightning_storm.first_owner()
         };
@@ -592,7 +698,7 @@ fn mind_control_area(
         .bridge_state_changed;
     }
 
-    let Some(owner) = sim.psychic_dominator.owner else {
+    let Some(owner) = sim.psychic_dominator.instance(slot).owner else {
         return bridge_changed;
     };
     let band = general.dominator_capture_range.clamp(0, MAX_CAPTURE_BAND) as usize;
@@ -727,23 +833,30 @@ pub(super) fn ares_launch(
     sw_type: InternedId,
     sw: &crate::rules::superweapon_type::SuperWeaponType,
     (rx, ry): (u16, u16),
+    cap: i32,
 ) {
     if !super::is_charged(super_weapons, owner, sw_type) {
         return;
     }
-    let launch = rules
-        .super_weapon_metadata(&sw.id)
-        .map(|metadata| metadata.launch());
-    let deferment = launch.and_then(|launch| launch.deferment()).unwrap_or(0);
-    let state = &mut *psychic_dominator;
-    state.ares_light = launch.map(|launch| launch.lighting());
-    state.ares_super = Some(sw_type);
-    state.ares_deferment = deferment;
-    state.ares_machine = true;
-    state.status = Status::Started;
-    state.owner = Some(owner);
-    state.cell = (rx as i16, ry as i16);
-    state.anim = None;
+    let Some(metadata) = rules.super_weapon_metadata(&sw.id) else {
+        return;
+    };
+    let launch = metadata.launch();
+    let deferment = launch.deferment().unwrap_or(0).max(0);
+    let Some(slot) = psychic_dominator.alloc_slot(cap) else {
+        return;
+    };
+    {
+        let state = psychic_dominator.instance_mut(slot);
+        state.ares_light = Some(launch.lighting());
+        state.ares_super = Some(sw_type);
+        state.ares_deferment = deferment;
+        state.ares_machine = true;
+        state.status = Status::Started;
+        state.owner = Some(owner);
+        state.cell = (rx as i16, ry as i16);
+        state.anim = None;
+    }
     // PsyDom::Active holds from here, through SW.Deferment, before the
     // machine's first step runs UpdateLighting: later relights read the
     // Dominator's Ground/Level and LightConvert555DA0 its RGB, and no cell
@@ -757,15 +870,16 @@ pub(super) fn ares_launch(
 }
 
 /// SW_PsychicDominator::AbortFire (Ares 3.0 `10070780`), from ClickFire
-/// (10035130): a Dominator already active (PsyDom::Active) refuses the
-/// launch; the owner's client prints `Message.Abort`.
+/// (10035130): a Dominator already active refuses the launch once `cap`
+/// concurrent instances are running; the owner's client prints `Message.Abort`.
 pub(super) fn ares_abort_fire(
     sounds: &mut FrameChannel<SimSoundEvent>,
     psychic_dominator: &crate::sim::superweapon::psychic_dominator::PsychicDominatorState,
     owner: InternedId,
     sw_type: InternedId,
+    cap: i32,
 ) -> bool {
-    if !active(psychic_dominator) {
+    if psychic_dominator.count_active() < cap {
         return false;
     }
     sounds.emit(SimSoundEvent::AresSuperWeaponAborted { owner, sw_type });
@@ -811,28 +925,51 @@ fn ares_process<'r>(
     dirty_cells: &mut DirtyCells,
     lightning_storm: &LightningStorm,
     psychic_dominator: &mut crate::sim::superweapon::psychic_dominator::PsychicDominatorState,
+    slot: usize,
     alpha_shapes: &mut AlphaShapes,
     rules: &'r RuleSet,
 ) -> Option<&'r crate::rules::superweapon_type::SuperWeaponType> {
-    if !psychic_dominator.ares_machine {
+    if !psychic_dominator.instance(slot).ares_machine {
         return None;
     }
-    let state = &mut *psychic_dominator;
-    if state.ares_deferment > 0 {
-        state.ares_deferment -= 1;
-        if state.ares_deferment != 0 {
-            return None;
+    {
+        let state = psychic_dominator.instance_mut(slot);
+        if state.ares_deferment > 0 {
+            state.ares_deferment -= 1;
+            if state.ares_deferment != 0 {
+                return None;
+            }
         }
     }
-    let sw = state
+    let Some(sw) = psychic_dominator
+        .instance(slot)
         .ares_super
-        .and_then(|typ| rules.super_weapon(interner.resolve(typ)))?;
-    let metadata = rules.super_weapon_metadata(&sw.id)?;
+        .and_then(|typ| rules.super_weapon(interner.resolve(typ)))
+    else {
+        let state = psychic_dominator.instance_mut(slot);
+        state.ares_machine = false;
+        state.ares_super = None;
+        state.ares_light = None;
+        state.status = Status::Idle;
+        state.anim = None;
+        publish_relight_profile(session, lighting_sources, lightning_storm, &*psychic_dominator);
+        return None;
+    };
+    let Some(metadata) = rules.super_weapon_metadata(&sw.id) else {
+        let state = psychic_dominator.instance_mut(slot);
+        state.ares_machine = false;
+        state.ares_super = None;
+        state.ares_light = None;
+        state.status = Status::Idle;
+        state.anim = None;
+        publish_relight_profile(session, lighting_sources, lightning_storm, &*psychic_dominator);
+        return None;
+    };
     let dominator = metadata.launch().dominator();
     let general = &rules.general;
-    match psychic_dominator.status {
+    match psychic_dominator.instance(slot).status {
         Status::Started => {
-            let (rx, ry) = psychic_dominator.cell;
+            let (rx, ry) = psychic_dominator.instance(slot).cell;
             let ground = crate::sim::projectile::cell_ground_coord(
                 map.resolved_terrain.as_ref(),
                 rx as u16,
@@ -873,7 +1010,7 @@ fn ares_process<'r>(
                     coords,
                 )
             });
-            psychic_dominator.anim = anim;
+            psychic_dominator.instance_mut(slot).anim = anim;
             let sound = match &sw.presentation.activation_sound {
                 Some(sound) => sound.as_deref(),
                 None => general.psychic_dominator_activate_sound.as_deref(),
@@ -890,12 +1027,13 @@ fn ares_process<'r>(
                     flags: 0,
                 });
             }
-            if let (Some(owner), Some(sw_type)) =
-                (psychic_dominator.owner, psychic_dominator.ares_super)
-            {
+            if let (Some(owner), Some(sw_type)) = (
+                psychic_dominator.instance(slot).owner,
+                psychic_dominator.instance(slot).ares_super,
+            ) {
                 sounds.emit(SimSoundEvent::AresSuperWeaponActivated { owner, sw_type });
             }
-            psychic_dominator.status = Status::Rising;
+            psychic_dominator.instance_mut(slot).status = Status::Rising;
             let frame = session.binary_frame() as i32;
             session
                 .lighting_mut()
@@ -908,9 +1046,13 @@ fn ares_process<'r>(
             );
         }
         Status::Rising => {
-            if psychic_dominator.anim.is_some() {
-                let (stage, frames) =
-                    anim_progress(&substrate.anims, interner, psychic_dominator, rules);
+            if psychic_dominator.instance(slot).anim.is_some() {
+                let (stage, frames) = anim_progress(
+                    &substrate.anims,
+                    interner,
+                    psychic_dominator.instance(slot),
+                    rules,
+                );
                 let percent = dominator
                     .fire_at_percentage
                     .unwrap_or(general.dominator_fire_at_percentage);
@@ -921,20 +1063,34 @@ fn ares_process<'r>(
             return Some(sw);
         }
         Status::Struck => {
-            let (stage, frames) =
-                anim_progress(&substrate.anims, interner, psychic_dominator, rules);
-            if psychic_dominator.anim.is_none() || frames.wrapping_sub(stage) <= ENDING_FRAMES {
-                psychic_dominator.status = Status::Ending;
+            let (stage, frames) = anim_progress(
+                &substrate.anims,
+                interner,
+                psychic_dominator.instance(slot),
+                rules,
+            );
+            if psychic_dominator.instance(slot).anim.is_none()
+                || frames.wrapping_sub(stage) <= ENDING_FRAMES
+            {
+                psychic_dominator.instance_mut(slot).status = Status::Ending;
             }
         }
         Status::Ending => {
-            let (stage, frames) =
-                anim_progress(&substrate.anims, interner, psychic_dominator, rules);
-            if psychic_dominator.anim.is_none() || frames.wrapping_sub(stage) <= LAST_FRAMES {
-                let state = &mut *psychic_dominator;
-                state.status = Status::FadingBack;
-                state.cell = (0, 0);
-                state.anim = None;
+            let (stage, frames) = anim_progress(
+                &substrate.anims,
+                interner,
+                psychic_dominator.instance(slot),
+                rules,
+            );
+            if psychic_dominator.instance(slot).anim.is_none()
+                || frames.wrapping_sub(stage) <= LAST_FRAMES
+            {
+                {
+                    let state = psychic_dominator.instance_mut(slot);
+                    state.status = Status::FadingBack;
+                    state.cell = (0, 0);
+                    state.anim = None;
+                }
                 update_lighting(
                     session,
                     lighting_sources,
@@ -945,11 +1101,15 @@ fn ares_process<'r>(
         }
         Status::FadingBack => {
             let lighting = session.lighting();
-            if lighting.current_ambient() == lighting.target_ambient() {
-                let state = &mut *psychic_dominator;
-                state.ares_super = None;
-                state.status = Status::Idle;
-                state.ares_machine = false;
+            if lighting.current_ambient() == lighting.target_ambient()
+                || tints_scenario(psychic_dominator)
+            {
+                {
+                    let state = psychic_dominator.instance_mut(slot);
+                    state.ares_super = None;
+                    state.status = Status::Idle;
+                    state.ares_machine = false;
+                }
                 update_lighting(
                     session,
                     lighting_sources,
@@ -987,6 +1147,7 @@ fn ares_fire(
     sim: &mut Simulation,
     rules: &RuleSet,
     sw: &crate::rules::superweapon_type::SuperWeaponType,
+    slot: usize,
     overlay_registry: Option<&OverlayTypeRegistry>,
     frame_effects: &mut FrameEffects<'_>,
 ) -> bool {
@@ -997,8 +1158,8 @@ fn ares_fire(
     let targeting = metadata.targeting();
     let dominator = launch.dominator();
     let general = &rules.general;
-    let owner = sim.psychic_dominator.owner;
-    let centre = sim.psychic_dominator.cell;
+    let owner = sim.psychic_dominator.instance(slot).owner;
+    let centre = sim.psychic_dominator.instance(slot).cell;
     let ground = crate::sim::projectile::cell_ground_coord(
         sim.map.resolved_terrain.as_ref(),
         centre.0 as u16,
@@ -1017,7 +1178,7 @@ fn ares_fire(
             ),
         });
     }
-    sim.psychic_dominator.anim = None;
+    sim.psychic_dominator.instance_mut(slot).anim = None;
     let second = match &dominator.second_anim {
         Some(anim) => anim.as_deref(),
         None => Some(general.dominator_second_anim.as_str()),
@@ -1028,7 +1189,7 @@ fn ares_fire(
             coords[1],
             coords[2].wrapping_add(dominator.second_anim_height),
         ];
-        sim.psychic_dominator.anim = super::spawn_super_anim(
+        sim.psychic_dominator.instance_mut(slot).anim = super::spawn_super_anim(
             sim.object_placement_scope_depth(),
             &mut sim.substrate,
             &mut sim.interner,

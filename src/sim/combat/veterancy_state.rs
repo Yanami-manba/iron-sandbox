@@ -1,3 +1,4 @@
+// Modified for IronSandbox (2026-12-17) — GPLv3-only
 //! Veterancy component state, rank sampling, ability predicates, and
 //! deterministic experience accumulation math.
 
@@ -47,6 +48,10 @@ pub enum Promotion {
 pub struct Veterancy {
     raw: NativeF32Bits,
     rank_cache: i8,
+    /// Offline trainer Overcap Veterancy level (`0` = stock `0..=2`, `3=王牌, 4=传奇, 5=战神`).
+    /// Skipped in serialization so snapshots and lockstep wire formats remain 100% stock-compatible.
+    #[serde(skip)]
+    overcap_level: u8,
 }
 
 impl Default for Veterancy {
@@ -61,6 +66,36 @@ impl Veterancy {
         Self {
             raw: raw_for_rank(rank_u16),
             rank_cache: LEVEL_UNSAMPLED,
+            overcap_level: 0,
+        }
+    }
+
+    /// Offline trainer Overcap Veterancy level (`0` if stock, or `3..=5`).
+    pub const fn overcap_level(&self) -> u8 {
+        self.overcap_level
+    }
+
+    /// Set offline trainer Overcap Veterancy level (`0` or `3..=5`).
+    pub fn set_overcap_level(&mut self, level: u8) {
+        self.overcap_level = if (3..=5).contains(&level) { level } else { 0 };
+    }
+
+    /// Extra movement speed multiplier from Overcap Veterancy (`Lv.3 +10%, Lv.4 +20%, Lv.5 +30%`).
+    pub const fn overcap_speed_factor(&self) -> f64 {
+        match self.overcap_level {
+            3 => 1.1,
+            4 => 1.2,
+            5 => 1.3,
+            _ => 1.0,
+        }
+    }
+
+    /// Extra self-heal multiplier from Overcap Veterancy (`Lv.4 2x, Lv.5 4x`).
+    pub const fn overcap_self_heal_multiplier(&self) -> u32 {
+        match self.overcap_level {
+            4 => 2,
+            5 => 4,
+            _ => 1,
         }
     }
 
@@ -86,6 +121,7 @@ impl Veterancy {
 
     pub fn inherit(&mut self, from: &Veterancy) {
         self.inherit_raw(from.raw);
+        self.overcap_level = from.overcap_level;
     }
 
     pub fn inherit_raw(&mut self, raw: NativeF32Bits) {
@@ -478,4 +514,31 @@ pub fn accumulate(
         cap
     };
     M::store_f32_masked_chop(stored)
+}
+
+#[cfg(all(test, tests_sim_world))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inherit_preserves_raw_and_overcap_level() {
+        let mut src = Veterancy::new(RANK_ELITE_U16);
+        src.set_overcap_level(5);
+
+        let mut dst = Veterancy::default();
+        dst.inherit(&src);
+
+        assert_eq!(dst.raw(), src.raw());
+        assert_eq!(dst.rank_kind(), VeterancyRank::Elite);
+        assert_eq!(dst.overcap_level(), 5);
+        assert_eq!(dst.overcap_speed_factor(), 1.3);
+        assert_eq!(dst.overcap_self_heal_multiplier(), 4);
+
+        // Vanilla (overcap_level == 0) remains 0 after inherit.
+        let vanilla = Veterancy::new(RANK_VETERAN_U16);
+        let mut dst_vanilla = Veterancy::default();
+        dst_vanilla.inherit(&vanilla);
+        assert_eq!(dst_vanilla.rank_kind(), VeterancyRank::Veteran);
+        assert_eq!(dst_vanilla.overcap_level(), 0);
+    }
 }

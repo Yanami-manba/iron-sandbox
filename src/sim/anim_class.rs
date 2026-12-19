@@ -262,6 +262,8 @@ pub enum AnimSpawnError {
     DuplicateId(AnimId),
     #[error("bouncing animation [{0}] launched outside the verified x87 domain: {1}")]
     LaunchOutOfDomain(String, NativeX87Error),
+    #[error("decorative presentation animation throttled under high load")]
+    Throttled,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

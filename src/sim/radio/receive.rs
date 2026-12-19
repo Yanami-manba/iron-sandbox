@@ -1,3 +1,4 @@
+// Modified for IronSandbox (2026-12-17) — GPLv3-only
 //! Per-class `Receive_Radio` handlers — the receiver half of the radio bus.
 //!
 //! Every receiver runs inline inside the sender's [`crate::sim::radio::transmit`]
@@ -3460,8 +3461,11 @@ fn techno_repair_tick(
             rules.general.repair_step,
         )
     };
-    let heal = heal.max(1);
     let owner = entity.owner();
+    let heal_mult = houses
+        .get(&owner)
+        .map_or(1, |h| h.trainer_heal_rate_multiplier()) as i32;
+    let heal = heal.max(1).saturating_mul(heal_mult);
     if crate::sim::credit_income::available_money(&*houses, owner) < cost {
         return RadioResponse::InsufficientFunds;
     }

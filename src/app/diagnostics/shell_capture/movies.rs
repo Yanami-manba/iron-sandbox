@@ -1,3 +1,4 @@
+// Modified for IronSandbox (2026-12-17) — GPLv3-only
 //! Production-only main-menu family capture routes (Movies & Credits, the
 //! Exit confirmation and campaign selection). Route actions go through the
 //! ordinary main-menu, `0x100`, `0x101`, `0x129` and `0x94` handlers after a
@@ -26,11 +27,14 @@ pub(super) use opening::OpeningTarget;
 /// Diagnostics run from a development checkout, so the release binary does
 /// not embed the corpus (`architecture_guards` keeps fixtures out of builds).
 pub(super) fn native_corpus(path: &str) -> Result<Value> {
+    #[cfg(any(test, debug_assertions))]
     let full = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .ancestors()
         .nth(3)
         .expect("vera20k-app-shell-capture sits under src/app/shell_capture_layer/")
         .join(path);
+    #[cfg(not(any(test, debug_assertions)))]
+    let full = std::env::current_dir()?.join(path);
     let text = std::fs::read_to_string(&full)
         .with_context(|| format!("cannot read native corpus {}", full.display()))?;
     Ok(serde_json::from_str(&text)?)

@@ -32,6 +32,8 @@ pub(super) fn trap_kind(error: &Error) -> TrapKind {
     }
 }
 
+pub(super) fn configure_store(_store: &mut Store<Ctx>) {}
+
 pub(super) fn instantiate(
     linker: &Linker<Ctx>,
     store: &mut Store<Ctx>,

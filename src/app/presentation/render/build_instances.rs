@@ -1,3 +1,4 @@
+// Modified for IronSandbox (2026-12-17) — GPLv3-only
 //! Per-frame sprite instance builders — grouped by rendering phase.
 //!
 //! Each function builds one phase of the rendering pipeline and returns a struct
@@ -48,6 +49,10 @@ use crate::app::strings::Strings;
 /// Game-world sprite instances: terrain tiles, overlays, entities, bridges.
 pub(super) struct WorldInstances {
     pub terrain: crate::render::terrain_instances::TerrainInstances,
+    /// True when `terrain` was reused verbatim from the previous frame's
+    /// scratch buffer on a `DrawMotion`-only interpolation frame, so
+    /// `upload_to_gpu` can keep the existing `"terrain"` GPU stream intact.
+    pub terrain_reused: bool,
     /// Every overlay body, high bridge or ordinary, in the cell body sweep's
     /// order, with each instance's draw beside it.
     pub cell_bodies: Vec<SpriteInstance>,
@@ -240,6 +245,7 @@ pub(super) fn build_world_instances(
     sh: f32,
     bracket_palette: Option<[u16; 2]>,
     cursor: &crate::app::input::cursor::CursorTargets,
+    reuse_terrain: bool,
 ) -> WorldInstances {
     let hover = cursor.hover;
     let terrain_started = Instant::now();
@@ -248,27 +254,36 @@ pub(super) fn build_world_instances(
         .match_presentation
         .huds_mut()
         .take_terrain_scratch();
-    // Terrain tiles use the selected TMP owner exactly. A sparse/null cell in
-    // a positive suffix remains absent instead of borrowing pristine UVs.
-    let uv_fn_closure;
-    let uv_fn: Option<&dyn Fn(u16, u8, u8) -> Option<TilePlacement>> = if let Some(atlas) =
-        match_state.match_presentation.atlases().tile_atlas()
-    {
-        uv_fn_closure = |tile_id: u16, sub_tile: u8, variant: u8| -> Option<TilePlacement> {
-            let uv =
-                lookup_exact_terrain_variant(tile_id, sub_tile, variant, |key| atlas.get_uv(key))?;
-            Some(TilePlacement {
-                uv_origin: uv.uv_origin,
-                uv_size: uv.uv_size,
-                pixel_size: uv.pixel_size,
-                draw_offset: uv.draw_offset,
-            })
+    // On `DrawMotion`-only frames the simulation revision, lighting, camera,
+    // zoom, and viewport are bit-for-bit unchanged from the previous frame, so
+    // the returned `terrain_buffer` already holds the exact terrain instances
+    // and walk order. Reuse it verbatim instead of re-walking up to 40k tiles.
+    let terrain_reused = reuse_terrain
+        && !terrain_buffer.normal.is_empty()
+        && renderer.instance_pool.get("terrain").is_some();
+    let terrain = if terrain_reused {
+        terrain_buffer
+    } else if let Some(grid) = match_state.match_presentation.map_view().terrain_draw_grid() {
+        // Terrain tiles use the selected TMP owner exactly. A sparse/null cell in
+        // a positive suffix remains absent instead of borrowing pristine UVs.
+        let uv_fn_closure;
+        let uv_fn: Option<&dyn Fn(u16, u8, u8) -> Option<TilePlacement>> = if let Some(atlas) =
+            match_state.match_presentation.atlases().tile_atlas()
+        {
+            uv_fn_closure = |tile_id: u16, sub_tile: u8, variant: u8| -> Option<TilePlacement> {
+                let uv =
+                    lookup_exact_terrain_variant(tile_id, sub_tile, variant, |key| atlas.get_uv(key))?;
+                Some(TilePlacement {
+                    uv_origin: uv.uv_origin,
+                    uv_size: uv.uv_size,
+                    pixel_size: uv.pixel_size,
+                    draw_offset: uv.draw_offset,
+                })
+            };
+            Some(&uv_fn_closure)
+        } else {
+            None
         };
-        Some(&uv_fn_closure)
-    } else {
-        None
-    };
-    let terrain = if let Some(grid) = match_state.match_presentation.map_view().terrain_draw_grid() {
         // Terrain draws regardless of shroud — the native tile walk has no
         // explored gate (`CellOverlay_TileDraw @ 0x00480350`); the flat shroud
         // curtain blacks out unexplored ground in the multiply pass.
@@ -670,26 +685,34 @@ pub(super) fn build_world_instances(
         let digital_shift = crate::app::presentation::health_templates::family(
             crate::app::presentation::health_templates::Mark::DigitalDisplay,
         );
+        let convenience_help = match_state.match_presentation.toggles().convenience_help();
+        let digital_display_enabled = match_state
+            .match_presentation
+            .toggles()
+            .digital_display_enabled();
+        let active_rules = crate::app::shell_rules::active_rules(
+            rules_source,
+            shell_rules,
+            match_state.sim_runtime.rules(),
+        );
+        let status_viewport = crate::app::presentation::ui_overlays::StatusViewport {
+            camera: [match_state.input.camera_x(), match_state.input.camera_y()],
+            size: [sw, sh],
+            zoom: match_state.input.zoom_level(),
+            ignore_visibility: match_state.sandbox_full_visibility(),
+        };
+        let health_bars = settings.health_bars();
         for parent in planned_objects.iter_mut() {
             parent.status = frame.object(parent.parent.id).map(|entity| {
                 let mut status = crate::app::presentation::ui_overlays::techno_extras_for_parent(
                     sim,
                     entity,
-                    crate::app::shell_rules::active_rules(
-                        rules_source,
-                        shell_rules,
-                        match_state.sim_runtime.rules(),
-                    ),
+                    active_rules,
                     overlay,
                     hovered,
                     local_owner.as_deref(),
-                    crate::app::presentation::ui_overlays::StatusViewport {
-                        camera: [match_state.input.camera_x(), match_state.input.camera_y()],
-                        size: [sw, sh],
-                        zoom: match_state.input.zoom_level(),
-                        ignore_visibility: match_state.sandbox_full_visibility(),
-                    },
-                    settings.health_bars(),
+                    status_viewport,
+                    health_bars,
                 );
                 status.group = group_labels.remove(&parent.parent.id).unwrap_or_default();
                 // VERA convenience status rows (reload / unit repair): built
@@ -699,27 +722,30 @@ pub(super) fn build_world_instances(
                 // health-bar visibility admission the pips already passed.
                 // Only the local house and its allies: an enemy's row is
                 // never drawn, even when its body is in view.
-                let viewer_allied = local_owner.as_deref().is_some_and(|viewer| {
-                    crate::map::houses::is_allied_with(
-                        sim.house_alliances().as_map(),
-                        viewer,
-                        sim.interner().resolve(entity.owner()),
-                    )
-                });
                 // Buildings' convenience rows (repair/reload) are drawn once
                 // by build_building_status_instances, which owns the building
                 // status anchor. Drawing them here as well produced two repair
                 // countdowns over a captured-and-repairing neutral building.
                 // This TechnoExtras path is for foot/air units only.
+                // Gate on `convenience_help` and non-Structure BEFORE calling
+                // `is_allied_with` to avoid per-entity string HashMap lookups.
                 if let Some(shift) = info_shift
+                    && convenience_help
+                    && entity.category() != crate::map::entities::EntityCategory::Structure
                     && convenience_info_lines_admitted(
-                        match_state.match_presentation.toggles().convenience_help(),
-                        viewer_allied,
+                        convenience_help,
+                        local_owner.as_deref().is_some_and(|viewer| {
+                            crate::map::houses::is_allied_with(
+                                sim.house_alliances().as_map(),
+                                viewer,
+                                sim.interner().resolve(entity.owner()),
+                            )
+                        }),
                         entity.category(),
                     )
                 {
                     let font = &renderer.bit_font;
-                    let camera = [match_state.input.camera_x(), match_state.input.camera_y()];
+                    let camera = status_viewport.camera;
                     let coord = entity.hud.get_coords;
                     let (base_x, base_y) =
                         crate::util::lepton::absolute_leptons_to_screen(coord.x, coord.y, coord.z);
@@ -750,12 +776,8 @@ pub(super) fn build_world_instances(
                 // Phobos DigitalDisplay: built here because the GAME.FNT atlas
                 // lives on the renderer; the value/position owner is
                 // presentation::digital_display.
-                if match_state.match_presentation.toggles().digital_display_enabled()
-                    && let Some(rules) = crate::app::shell_rules::active_rules(
-                        rules_source,
-                        shell_rules,
-                        match_state.sim_runtime.rules(),
-                    )
+                if digital_display_enabled
+                    && let Some(rules) = active_rules
                     && let Some(offset) = digital_shift
                 {
                     let digital =
@@ -767,12 +789,7 @@ pub(super) fn build_world_instances(
                             &renderer.bit_font,
                             hovered,
                             local_owner.as_deref(),
-                            crate::app::presentation::ui_overlays::StatusViewport {
-                                camera: [match_state.input.camera_x(), match_state.input.camera_y()],
-                                size: [sw, sh],
-                                zoom: match_state.input.zoom_level(),
-                                ignore_visibility: match_state.sandbox_full_visibility(),
-                            },
+                            status_viewport,
                             true,
                         );
                     let mut digital = digital;
@@ -898,7 +915,7 @@ pub(super) fn build_world_instances(
                 // Standalone effect (explosion, fire, smoke): hidden over an
                 // unseen cell unless rules declare it as a superweapon effect.
                 let name = sim.interner().resolve(anim.type_id());
-                if instances::is_superweapon_effect_anim(name, &rules.general) {
+                if instances::is_superweapon_effect_anim(name, rules) {
                     return true;
                 }
                 let Some(coord) = frame.anim_coord(id) else {
@@ -1048,6 +1065,7 @@ pub(super) fn build_world_instances(
     WorldInstances {
         module_field,
         terrain,
+        terrain_reused,
         cell_bodies,
         cell_body_draws,
         object_layers,

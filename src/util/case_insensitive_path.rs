@@ -10,14 +10,17 @@ use std::path::{Path, PathBuf};
 /// A case-sensitive file system can hold several spellings: the first in byte
 /// order wins, whatever order the directory lists them in.
 pub fn find(directory: &Path, name: &str) -> Option<PathBuf> {
+    let name_lower = (!name.is_ascii()).then(|| name.to_lowercase());
     crate::util::file_system::read_dir(directory)
         .ok()?
         .filter_map(Result::ok)
         .filter(|entry| {
-            entry
-                .file_name()
-                .to_string_lossy()
-                .eq_ignore_ascii_case(name)
+            let fname = entry.file_name();
+            let s = fname.to_string_lossy();
+            s.eq_ignore_ascii_case(name)
+                || name_lower
+                    .as_deref()
+                    .is_some_and(|lower| s.to_lowercase() == lower)
         })
         .map(|entry| entry.path())
         .min()

@@ -73,10 +73,39 @@ pub(super) fn defer_health_to_frame(layer: &mut ObjectLayerPass, camera: [f32; 2
     }
 }
 
+/// Compact zoomed frame-lattice health strips across all layers into two
+/// contiguous streams (`PIPBRD` backgrounds and `PIPS` fills), collapsing
+/// per-entity draw loops (up to 25,000 draws) into 2 instanced draw calls.
+pub(super) fn collect_frame_health_instances(
+    layers: &[ObjectLayerPass],
+    backgrounds: &mut Vec<SpriteInstance>,
+    fills: &mut Vec<SpriteInstance>,
+) {
+    backgrounds.clear();
+    fills.clear();
+    for layer in layers {
+        for health in &layer.frame_health {
+            if let Some(bg) = health.background {
+                backgrounds.push(layer.extras_instances[bg as usize]);
+            }
+            if let Some(shield_bg) = health.shield_background {
+                backgrounds.push(layer.extras_instances[shield_bg as usize]);
+            }
+            if !health.fills.is_empty() {
+                let start = health.fills.start as usize;
+                let end = health.fills.end as usize;
+                fills.extend_from_slice(&layer.extras_instances[start..end]);
+            }
+        }
+    }
+}
+
 /// Final-frame health keeps the same PIPBRD/E00 and PIPS/600 material owner
 /// as native Extras. Zoomed health is UI above the completed battlefield,
 /// before timers/chrome.
-/// Its quads are not snapped to world pixels ([`draw_health_bar`]'s `on_frame`).
+/// Its quads are not snapped to world pixels (`draw_frame_passthrough_range`).
+/// Default-mode (`MassBattleFastRender=no`) per-entity replay preserves strict
+/// border-over-background-pips painter's order when zoomed bars overlap.
 pub(super) fn draw_frame_health<'a>(
     pass: &mut wgpu::RenderPass<'a>,
     batch: &'a BatchRenderer,
@@ -99,6 +128,31 @@ pub(super) fn draw_frame_health<'a>(
             cameras,
             true,
         );
+    }
+}
+
+/// Mass-battle batched zoomed health strips: draws all `PIPBRD` backgrounds
+/// then all `PIPS` fills in 2 instanced GPU draw calls (`MassBattleFastRender=yes`).
+pub(super) fn draw_frame_health_batched<'a>(
+    pass: &mut wgpu::RenderPass<'a>,
+    batch: &'a BatchRenderer,
+    overlay: Option<&'a SelectionOverlay>,
+    backgrounds: Option<(&'a wgpu::Buffer, u32)>,
+    fills: Option<(&'a wgpu::Buffer, u32)>,
+    cameras: [&'a wgpu::BindGroup; 2],
+) {
+    let Some(overlay) = overlay else {
+        return;
+    };
+    if let (Some(shape), Some((buffer, count))) = (overlay.pipbrd(), backgrounds)
+        && count > 0
+    {
+        batch.draw_frame_passthrough_range(pass, shape.texture(), buffer, cameras[0], 0..count);
+    }
+    if let (Some(shape), Some((buffer, count))) = (overlay.pips(), fills)
+        && count > 0
+    {
+        batch.draw_frame_passthrough_range(pass, shape.texture(), buffer, cameras[1], 0..count);
     }
 }
 
@@ -168,12 +222,13 @@ pub(super) fn draw_status_runs(
     let (Some(overlay), Some(buffer)) = (overlay, buffer) else {
         return;
     };
+    let fast_mass_battle = terrain.mass_battle_fast_render();
     let mut pass = begin_main_load_pass(encoder, color, depth);
     pass.set_scissor_rect(clip[0], clip[1], clip[2], clip[3]);
     let mut next = 0;
     let mut pieces = Vec::new();
     while next < runs.len() {
-        if pulse_marker(&runs[next], instances).is_some() {
+        if !fast_mass_battle && pulse_marker(&runs[next], instances).is_some() {
             //70A64C601 is non-idempotent. Only complete, disjoint parent
             //status clips may commute: prefixes, packed markers, then groups.
             //Any marker/health/scale/font overlap ends this adjacent batch.
@@ -230,6 +285,7 @@ pub(super) fn draw_status_runs(
             instances,
             &runs[next],
             (end - next) as u32,
+            fast_mass_battle,
         );
         next = end;
     }
@@ -249,17 +305,22 @@ pub(super) fn draw_status_run<'a>(
     instances: &[SpriteInstance],
     run: &ObjectExtrasRun,
     rank_count: u32,
+    fast_mass_battle: bool,
 ) {
     draw_status_prefix(pass, batch, overlay, buffer, run, rank_count);
     let ObjectExtrasRun::Status { self_heal, .. } = run else {
         unreachable!("line parents fence status attachment passes");
     };
     if let (Some(index), Some(shape)) = (self_heal, overlay.pips()) {
-        assert_eq!(
-            instances[*index as usize].draw_state.native_selector_bits(),
-            0
-        );
-        batch.draw_with_buffer_passthrough_range(pass, shape.texture(), buffer, *index, 1);
+        if fast_mass_battle && instances[*index as usize].draw_state.native_selector_bits() == 1 {
+            batch.draw_passthrough_shadow_range(pass, shape.texture(), buffer, *index, 1);
+        } else {
+            assert_eq!(
+                instances[*index as usize].draw_state.native_selector_bits(),
+                0
+            );
+            batch.draw_with_buffer_passthrough_range(pass, shape.texture(), buffer, *index, 1);
+        }
     }
     draw_status_group(pass, batch, overlay, buffer, font, run);
 }

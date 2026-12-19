@@ -96,6 +96,10 @@ pub struct GameRenderCtx<'a> {
     pub audio: &'a mut crate::app::audio_runtime::AppAudioRuntime,
     pub settings: &'a crate::app::persistence::options_profile::RetailOptionsProfile,
     pub random: &'a crate::app::process_random::ProcessRandom,
+    /// True when this draw was admitted solely for interpolated unit motion
+    /// (`ProbeVerdict::DrawMotion`): the committed simulation revision, camera,
+    /// zoom, and terrain/minimap state match the immediately preceding frame.
+    pub motion_only: bool,
 }
 
 pub(crate) use build_instances::tactical_world_view;
@@ -267,15 +271,24 @@ pub fn render_game<S>(
     // their 2x picture once the camera has zoomed in or HD art has been on
     // during this run, so they show at once when it zooms in
     // (`UnitAtlas::set_hd_voxels`). A match starts at 100% with HD art on too.
+    let fast_mass_battle = state.settings.mass_battle_fast_render();
     let hd_art_on = crate::app::presentation::sidebar_surface::hd_art_on(state.settings).0;
     // The camera's zoom: the wheel's times the Options zoom's.
-    let zooms_in = state.match_state.input.zoom_level()
-        * state.renderer.frame_scale(state.frontend.screen)
-        > 1.0;
-    let hd_voxels = state
-        .renderer
-        .hd_art_zoom
-        .note_camera_zoom(zooms_in || hd_art_on);
+    let effective_zoom = state.match_state.input.zoom_level()
+        * state.renderer.frame_scale(state.frontend.screen);
+    // In MassBattleFastRender mode, do not permanently latch `hd_voxels = true`
+    // (which allocates 64 MiB 8192x8192 HD textures on every UnitAtlas page and
+    // quadruples CPU voxel rasterization even when zoomed back out to <= 1.0x).
+    // Only enable HD voxels when explicitly requested via HDArt AND zoomed in (>1.05x).
+    let hd_voxels = if fast_mass_battle {
+        hd_art_on && effective_zoom > 1.05
+    } else {
+        let zooms_in = effective_zoom > 1.0;
+        state
+            .renderer
+            .hd_art_zoom
+            .note_camera_zoom(zooms_in || hd_art_on)
+    };
     if let Some(atlas) = state.match_state.match_presentation.atlases_mut().unit_atlas_mut() {
         atlas.set_hd_voxels(hd_voxels);
     }
@@ -285,9 +298,13 @@ pub fn render_game<S>(
     // Posed voxels are drawn afresh each frame: make their HD picture only
     // while the camera zooms in (`VxlPoseFrameCache::set_hd_switches`).
     // The capture zoom above may have changed the wheel's zoom.
-    let zooms_in = state.match_state.input.zoom_level()
-        * state.renderer.frame_scale(state.frontend.screen)
-        > 1.0;
+    let effective_zoom = state.match_state.input.zoom_level()
+        * state.renderer.frame_scale(state.frontend.screen);
+    let zooms_in = if fast_mass_battle {
+        hd_art_on && effective_zoom > 1.05
+    } else {
+        effective_zoom > 1.0
+    };
     let hd = crate::render::unit_pose_cache::HdSwitches {
         voxels: hd_voxels,
         poses: zooms_in,
@@ -316,6 +333,7 @@ pub fn render_game<S>(
     // 1, every draw is the original's.
     let frame_scale = state.renderer.frame_scale(state.frontend.screen);
     let (target_width, target_height) = state.renderer.composition_size(state.frontend.screen);
+    let prev_world_camera = state.renderer.batch_renderer.camera_uniform();
     state.renderer.batch_renderer.update_match_camera(
         state.renderer.gpu.queue(),
         [target_width as f32, target_height as f32],
@@ -344,6 +362,7 @@ pub fn render_game<S>(
     let vsh = sh / z;
 
     let world_camera = state.renderer.batch_renderer.camera_uniform();
+    let reuse_terrain = state.motion_only && world_camera == prev_world_camera;
 
     // Phase 1: Build game-world instances (terrain, overlays, entities).
     let phase1_started = render_started.map(|_| Instant::now());
@@ -479,6 +498,7 @@ pub fn render_game<S>(
         vsh,
         bracket_palette,
         &cursor_targets,
+        reuse_terrain,
     );
     // The skip table the bodies just built name, before any of this picture's
     // command buffers (`PassSubmission` submits inside the draw passes).
@@ -548,6 +568,7 @@ pub fn render_game<S>(
                 .into_iter()
                 .flat_map(|frame| frame.scene.alpha_shapes.iter().cloned()),
         );
+        shroud_buf.set_fast_mass_battle(fast_mass_battle);
         shroud_buf.rebuild_if_needed(
             state.renderer.gpu.device(),
             state.renderer.gpu.queue(),
@@ -668,12 +689,14 @@ pub fn render_game<S>(
         state.strings,
         state.settings,
     );
-    build_instances::update_minimap(
-        state.config,
-        state.renderer,
-        &mut state.match_state,
-        local_owner.as_deref(),
-    );
+    if !state.motion_only {
+        build_instances::update_minimap(
+            state.config,
+            state.renderer,
+            &mut state.match_state,
+            local_owner.as_deref(),
+        );
+    }
     let after_sidebar = render_started.map(|_| Instant::now());
 
     // Phase 6: Upload all instances to GPU buffer pool.
@@ -752,6 +775,10 @@ pub fn render_game<S>(
         state.renderer.depth_target.view(),
         state.renderer.batch_renderer.camera_uniform(),
     );
+    state
+        .renderer
+        .terrain_draw_renderer
+        .set_mass_battle_fast_render(state.settings.mass_battle_fast_render());
     let effects_started = render_started.map(|_| Instant::now());
 
     // Tactical6D4673 -> LineTrail556D40 updates once per actual composite.
@@ -1708,7 +1735,9 @@ fn upload_to_gpu(
     pool.upload("debug_heightmap", &debug.heightmap);
 
     // Terrain + overlays
-    pool.upload("terrain", &world.terrain.normal);
+    if !world.terrain_reused {
+        pool.upload("terrain", &world.terrain.normal);
+    }
     pool.upload("cell_body", &world.cell_bodies);
     pool.upload(
         "building_status_text",

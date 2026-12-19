@@ -1,3 +1,4 @@
+// Modified for IronSandbox (2026-12-17) — GPLv3-only
 //! Application facade and shared imports for the focused orchestrator modules
 //! under `app/`. GPU initialization remains deferred to `resumed()`.
 
@@ -200,6 +201,7 @@ pub(crate) use vera20k_app_services::app::spawn_room;
 use vera20k_app_leaf::app::startup;
 mod state;
 pub(crate) use vera20k_app_leaf::app::strings;
+pub mod sw_formation;
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub use vera20k_app_leaf::app::system_dialog;
 #[cfg(feature = "telemetry-dashboard")]
@@ -227,15 +229,15 @@ pub(crate) use vera20k_app_leaf::app::worker;
 /// this exact title, so `main` hands the same constant to
 /// `util::single_instance::acquire`.
 pub const WINDOW_TITLE: &str = if crate::rules::PHOBOS_ENABLED {
-    "VERA20K [Phobos]"
+    "IronSandbox 钢铁沙盒 (基于 VERA20K 非官方单机衍生版) [Phobos]"
 } else {
-    "VERA20K"
+    "IronSandbox 钢铁沙盒 (基于 VERA20K 非官方单机衍生版)"
 };
 
 /// Identity stamp shared by the status screen and the telemetry capture. Not a
 /// retail build string, and not the tactical view's version description —
 /// that one is Phobos's own text ([`phobos_version`]).
-pub(crate) const BUILD_STAMP: &str = concat!("VERA20K ", env!("CARGO_PKG_VERSION"));
+pub(crate) const BUILD_STAMP: &str = concat!("IronSandbox v1.1.0 (engine ", env!("CARGO_PKG_VERSION"), ")");
 
 /// The build two games must share to play together: the package version and
 /// build.rs's hash of the sources and enabled Cargo features

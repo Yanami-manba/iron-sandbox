@@ -48,8 +48,8 @@ pub fn start_again(restart: Restart) {
         .spawn()
     });
     match started {
-        Ok(_) => log::info!("Starting VERA20k again"),
-        Err(error) => log::warn!("Could not start VERA20k again: {error}"),
+        Ok(_) => log::info!("Starting IronSandbox again"),
+        Err(error) => log::warn!("Could not start IronSandbox again: {error}"),
     }
     log::logger().flush();
 }
@@ -87,9 +87,24 @@ fn command(
             open
         }
         Some(image) => crate::app::app_bundle::app_image_start(&image),
-        None => Command::new(executable),
+        None => {
+            let portable_dir = (crate::util::config::requested_settings_dir().is_none()
+                && std::env::var_os("VERA20K_SETTINGS_DIR")
+                    .filter(|p| !p.is_empty())
+                    .is_none())
+            .then(|| crate::util::config::portable_self_dir_for_exe(&executable))
+            .flatten();
+            let mut cmd = Command::new(executable);
+            if let Some(dir) = portable_dir {
+                cmd.current_dir(dir);
+            }
+            cmd
+        }
     };
     command.args(args);
+    // Clear one-shot launcher popup marker across in-app Mod/Edition/GameFolder
+    // restarts so switching into a Mental Omega directory always prompts cleanly.
+    command.env_remove("IRONSANDBOX_MO_WARNED");
     command
 }
 

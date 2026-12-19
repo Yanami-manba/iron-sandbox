@@ -1,3 +1,4 @@
+// Modified for IronSandbox (2026-12-17) — GPLv3-only
 //! Master game data container loaded from rules.ini.
 //!
 //! RuleSet is the single source of truth for all game object definitions.
@@ -856,6 +857,9 @@ pub struct RuleSet {
     /// VERA AI's built-in values, which a computer house that plays VERA AI
     /// reads in place of the match's ([docs/en/vera-ai.md]).
     vera_ai: crate::rules::vera_ai::VeraAiRules,
+    /// Pre-map base rules tech snapshot (`rules*.ini` / `rulesmd.ini`) for offline
+    /// faction tech loadouts & campaign map tech-lock bypass without editing `.map` files.
+    base_tech_manifest: crate::rules::base_tech_manifest::BaseTechManifest,
     /// `[EndGameScreens]`: per-country score-page music and backgrounds.
     ///
     /// Empty for every rules set without that section — which is all retail
@@ -1115,6 +1119,11 @@ pub struct RuleSet {
     /// Derived: the warhead `radiation.site_warhead` names, as
     /// [`Self::resolve_handles`] resolved it ([`Self::radiation_site_warhead`]).
     radiation_site_warhead: Option<WarheadHandle>,
+    /// Uppercase object IDs referenced by any object's `Spawns=` key,
+    /// precomputed in [`Self::resolve_handles`] so `is_spawner_child_type`
+    /// runs in O(1) instead of scanning all 4 object registries per unit.
+    spawner_child_types: std::collections::BTreeSet<String>,
+    spawner_child_types_resolved: bool,
     /// Phobos `[ShieldTypes]` catalog, read per Rules pass by the ordered
     /// Process owner. Empty in builds without the capability.
     pub(crate) shield_types: crate::rules::phobos_shields::ShieldTypeCatalog,

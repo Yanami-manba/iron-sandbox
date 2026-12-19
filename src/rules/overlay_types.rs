@@ -378,7 +378,9 @@ impl OverlayTypeRegistry {
         for (idx, name) in names.iter().enumerate() {
             // Bridge overlays are identified by hardcoded index position in
             // [OverlayTypes], matching the original engine's direct index checks.
-            let bridge_deck = is_bridge_overlay_index(idx as u8);
+            // Use `u8::try_from` so custom overlays at index >= 256 never wrap
+            // into bridge overlay slots (e.g. 280 -> 24).
+            let bridge_deck = u8::try_from(idx).is_ok_and(is_bridge_overlay_index);
             if let Some(type_section) = ini.section(name) {
                 alpha_images.push(type_section.read_object_alpha_image(""));
                 let tiberium = type_section.read_bool("Tiberium", false);
@@ -480,6 +482,11 @@ impl OverlayTypeRegistry {
         for id in 0..256usize {
             let word = id >> 6;
             let bit = 1u64 << (id & 63);
+            if id == usize::from(u8::MAX) {
+                // `0xFF` is the `NO_OVERLAY` empty-cell sentinel; never mark it as a wall.
+                wall_or_crate_mask[word] |= bit;
+                continue;
+            }
             match flags.get(id) {
                 Some(f) => {
                     if f.wall {
@@ -577,17 +584,23 @@ impl OverlayTypeRegistry {
         self.alpha_images.iter().map(String::as_str)
     }
 
-    /// Look up the name for an overlay ID. Returns None if out of range.
+    /// Look up the name for an overlay ID. Returns None if out of range or `NO_OVERLAY` (`0xFF`).
     pub fn name(&self, overlay_id: u8) -> Option<&str> {
+        if overlay_id == u8::MAX {
+            return None;
+        }
         self.names
             .get(overlay_id as usize)
             .filter(|s| !s.is_empty())
             .map(|s| s.as_str())
     }
 
-    /// Look up the rendering flags for an overlay ID.
+    /// Look up the rendering flags for an overlay ID. Returns None for `NO_OVERLAY` (`0xFF`).
     #[inline]
     pub fn flags(&self, overlay_id: u8) -> Option<&OverlayTypeFlags> {
+        if overlay_id == u8::MAX {
+            return None;
+        }
         self.flags.get(overlay_id as usize)
     }
 
@@ -616,12 +629,14 @@ impl OverlayTypeRegistry {
         art.resolve_declared_picture(&self.names[index], image)
     }
 
-    /// Look up overlay_id by name (case-insensitive). Returns None if not found.
+    /// Look up overlay_id by name (case-insensitive). Returns None if not found
+    /// or outside the map-encodable range `0..=254` (`0xFF` is `NO_OVERLAY`).
     pub fn id_for_name(&self, name: &str) -> Option<u8> {
         self.names
             .iter()
             .position(|n| n.eq_ignore_ascii_case(name))
-            .and_then(|i| u8::try_from(i).ok())
+            .filter(|&i| i < usize::from(u8::MAX))
+            .map(|i| i as u8)
     }
 
     /// Stock flat Riparius overlay variants (`TIB01..TIB12`) in registry order.
@@ -643,7 +658,7 @@ impl OverlayTypeRegistry {
                 return None;
             }
             found[variant] = true;
-            ids.push(u8::try_from(idx).ok()?);
+            ids.push(u8::try_from(idx).ok().filter(|&id| id < u8::MAX)?);
         }
 
         if !found.iter().all(|present| *present) {
@@ -665,7 +680,10 @@ impl OverlayTypeRegistry {
     }
 
     fn tiberium_image_slot(&self, ordinal: i32) -> Result<u8, TiberiumImageError> {
-        let id = u8::try_from(ordinal).map_err(|_| TiberiumImageError::MissingOverlay(ordinal))?;
+        let id = u8::try_from(ordinal)
+            .ok()
+            .filter(|&id| id < u8::MAX)
+            .ok_or(TiberiumImageError::MissingOverlay(ordinal))?;
         self.name(id)
             .ok_or(TiberiumImageError::MissingOverlay(ordinal))?;
         Ok(id)

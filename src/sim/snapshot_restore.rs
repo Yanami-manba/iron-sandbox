@@ -49,6 +49,8 @@ pub struct SnapshotContinuation<Hierarchy> {
     fallback_cell: SavedSharedCellDummy,
     raw_occupation: RawCellOccupation,
     reservation_mask: u128,
+    #[serde(default)]
+    reservation_mask_high: u128,
     kamikaze_timer: crate::sim::timer::CdTimer,
 }
 
@@ -353,6 +355,7 @@ impl Simulation {
             .saved_continuation(),
             raw_occupation: self.substrate.raw_cell_occupation.saved_fallback_cell(),
             reservation_mask: self.substrate.base_reservations.dummy_mask(),
+            reservation_mask_high: self.substrate.base_reservations.dummy_mask_high(),
             kamikaze_timer: self.kamikaze.saved_continuation_timer(),
         })
     }
@@ -822,7 +825,7 @@ impl SnapshotContinuation<[ZoneLevelGraph; ZONE_PRECHECK_LEVELS]> {
             .map_err(InvalidCustomMapContinuation)?;
         sim.substrate
             .base_reservations
-            .restore_saved_dummy_mask(self.reservation_mask);
+            .restore_saved_dummy_mask_pair(self.reservation_mask, self.reservation_mask_high);
         sim.kamikaze.restore_continuation_timer(self.kamikaze_timer);
         Ok(())
     }

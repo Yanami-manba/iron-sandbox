@@ -1,3 +1,4 @@
+// Modified for IronSandbox (2026-12-17) — GPLv3-only
 //! Pure match-layer simulation tick helpers: pass admission decisions,
 //! exact-step receipts, replay recording/sealing, verdict/campaign score
 //! models, pacing inputs, house colour lookups, and tactical world/cell
@@ -45,7 +46,8 @@ pub fn write_replay_log(
     match_diagnostics: &mut MatchDiagnosticsState,
     session_tick: u64,
 ) -> Option<std::path::PathBuf> {
-    match match_diagnostics.flush_to(session_tick, Path::new(REPLAYS_DIR), replay_flush_time()) {
+    let replays_dir = crate::app::recent_replays::active_replays_dir();
+    match match_diagnostics.flush_to(session_tick, &replays_dir, replay_flush_time()) {
         Ok(Some(flush)) => {
             log::info!(
                 "Deterministic diagnostic log flushed: {} ticks -> {}",
@@ -115,9 +117,10 @@ pub fn close_home_replay_segment_for_new_timeline(
     frame_stopped: bool,
 ) {
     let session_tick = seal_replay_log(sim_runtime, match_diagnostics.replay_log_mut(), frame_stopped);
+    let replays_dir = crate::app::recent_replays::active_replays_dir();
     match match_diagnostics.close_segment_for_new_timeline(
         session_tick,
-        Path::new(REPLAYS_DIR),
+        &replays_dir,
         replay_flush_time(),
     ) {
         Ok(Some(flush)) => log::info!(
@@ -626,10 +629,24 @@ pub fn local_pacing_inputs(
                 crate::sim::game_options::clamp_game_speed(sim.session().game_options().game_speed)
             },
         );
-    (
-        game_speed,
-        super::network_match::frame_budget(live_network, sim_runtime),
-    )
+    let mut network_fps = super::network_match::frame_budget(live_network, sim_runtime);
+    if live_network.is_none()
+        && network_fps.is_none()
+        && sim_runtime.runtime().is_some_and(|rt| {
+            rt.simulation.trainer_available() && rt.simulation.cheat_flags().game_speed_mode == 0
+        })
+    {
+        let half_fps = if game_speed == 0 {
+            30_u16
+        } else if game_speed == crate::sim::game_options::GAME_SPEED_90_TPS {
+            45_u16
+        } else {
+            let base_ms = u32::from(game_speed.clamp(1, 6)) * 16;
+            ((1000 / (base_ms * 2)).max(1)) as u16
+        };
+        network_fps = Some(half_fps);
+    }
+    (game_speed, network_fps)
 }
 
 /// Debug speed is limited to an offline Skirmish; online, LAN and campaign

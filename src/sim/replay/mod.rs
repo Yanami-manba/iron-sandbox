@@ -9,6 +9,10 @@ use serde::Deserialize;
 mod player;
 pub use player::*;
 
+/// Hard cap on uncompressed diagnostic replay JSON size (256 MiB) so malformed
+/// `.rpl.gz` archives cannot trigger unbounded decompression OOM.
+pub const MAX_REPLAY_UNCOMPRESSED_BYTES: u64 = 256 * 1024 * 1024;
+
 impl ReplayLog {
     pub fn load(path: &Path) -> Result<Self> {
         Self::load_bound(path).map(|(replay, _)| replay)
@@ -18,7 +22,14 @@ impl ReplayLog {
     pub fn load_bound(path: &Path) -> Result<(Self, String)> {
         use std::io::Read;
         let mut bytes = Vec::new();
-        replay_reader(path)?.read_to_end(&mut bytes)?;
+        replay_reader(path)?
+            .take(MAX_REPLAY_UNCOMPRESSED_BYTES.saturating_add(1))
+            .read_to_end(&mut bytes)?;
+        anyhow::ensure!(
+            bytes.len() as u64 <= MAX_REPLAY_UNCOMPRESSED_BYTES,
+            "diagnostic replay exceeds maximum uncompressed size ({MAX_REPLAY_UNCOMPRESSED_BYTES} bytes): {}",
+            path.display()
+        );
         let replay = Self::decode_json(&bytes)?;
         Ok((replay, crate::util::sha256::sha256_hex(&bytes)))
     }
@@ -27,6 +38,7 @@ impl ReplayLog {
     pub fn inspect(
         path: &Path,
     ) -> Result<(String, crate::sim::scenario_session::ScenarioGameMode)> {
+        use std::io::Read;
         #[derive(Deserialize)]
         struct Inspection {
             header: ReplayHeader,
@@ -34,8 +46,8 @@ impl ReplayLog {
             ending: Option<serde::de::IgnoredAny>,
         }
 
-        let file: Inspection =
-            serde_json::from_reader(std::io::BufReader::new(replay_reader(path)?))?;
+        let bounded = replay_reader(path)?.take(MAX_REPLAY_UNCOMPRESSED_BYTES.saturating_add(1));
+        let file: Inspection = serde_json::from_reader(std::io::BufReader::new(bounded))?;
         let startup = file
             .startup
             .context("diagnostic log has no standalone startup")?;

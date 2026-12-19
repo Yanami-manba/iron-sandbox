@@ -526,6 +526,17 @@ pub fn write_retail_screenshot(
     format: wgpu::TextureFormat,
     pixels: &[u8],
 ) -> Result<PathBuf> {
+    let dir = crate::util::config::active_settings_dir_for_runtime().join("screenshots");
+    write_retail_screenshot_in_dir(&dir, width, height, format, pixels)
+}
+
+pub fn write_retail_screenshot_in_dir(
+    directory: &Path,
+    width: u32,
+    height: u32,
+    format: wgpu::TextureFormat,
+    pixels: &[u8],
+) -> Result<PathBuf> {
     ensure!(
         matches!(
             format,
@@ -556,7 +567,9 @@ pub fn write_retail_screenshot(
     let encoded = crate::assets::pcx_file::encode_direct_rgb(pcx_width, pcx_height, &rgb)
         .map_err(anyhow::Error::new)
         .context("could not encode retail screenshot PCX")?;
-    let path = first_unused_screenshot_path(Path::new("."))
+    std::fs::create_dir_all(directory)
+        .with_context(|| format!("could not create screenshot directory {}", directory.display()))?;
+    let path = first_unused_screenshot_path(directory)
         .context("the SCRN screenshot filename space is exhausted")?;
     std::fs::write(&path, encoded)
         .with_context(|| format!("could not write screenshot {}", path.display()))?;

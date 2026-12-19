@@ -1,3 +1,4 @@
+// Modified for IronSandbox (2026-12-17) — GPLv3-only
 //! `CaptureManagerClass`: mind control (Yuri, Yuri Prime, Psychic Commando,
 //! Mastermind, Psychic Tower).
 //!
@@ -1495,6 +1496,9 @@ impl Simulation {
         };
         // 0x00471DB8: ChangeOwner(controller's house, 1). It refuses only an
         // unchanged house, which CanCapture already excluded.
+        if self.trainer_intercept_mind_control_by(target_id, controller_owner, Some(controller_id)) {
+            return false;
+        }
         announce_controlled_building(
             &self.substrate.entities,
             &mut self.interner,
@@ -1653,6 +1657,9 @@ impl Simulation {
         registry: Option<&OverlayTypeRegistry>,
         frame_effects: &mut FrameEffects<'_>,
     ) {
+        if self.trainer_intercept_mind_control_by(id, house, None) {
+            return;
+        }
         if let Some(controller) = self
             .substrate
             .entities
@@ -1706,6 +1713,7 @@ impl Simulation {
         &mut self,
         id: u64,
         house: InternedId,
+        controller_id: Option<u64>,
         rules: &RuleSet,
         registry: Option<&OverlayTypeRegistry>,
         frame_effects: &mut FrameEffects<'_>,
@@ -1725,7 +1733,15 @@ impl Simulation {
         ) {
             return false;
         }
-        if let Some(controller) = object.seldom.mind_control.controller {
+        if self.trainer_intercept_mind_control_by(id, house, controller_id) {
+            return false;
+        }
+        if let Some(controller) = self
+            .substrate
+            .entities
+            .get(id)
+            .and_then(|object| object.seldom.mind_control.controller)
+        {
             self.free_unit(controller, id, rules, registry, frame_effects);
         }
         self.change_owner_by_mind_control(id, house, rules, registry, frame_effects);
@@ -1812,6 +1828,9 @@ impl Simulation {
         registry: Option<&OverlayTypeRegistry>,
         frame_effects: &mut FrameEffects<'_>,
     ) {
+        if self.trainer_intercept_mind_control_by(id, house, None) {
+            return;
+        }
         if let Some(controller) = self
             .substrate
             .entities
@@ -3315,5 +3334,84 @@ mod tests;
 impl MindControlLink {
     pub fn set_controller_for_test(&mut self, controller: Option<u64>) {
         self.controller = controller;
+    }
+}
+
+#[cfg(all(test, tests_sim_c_g))]
+mod trainer_anti_mc_tests {
+    use super::*;
+    use crate::rules::ini_parser::IniFile;
+    use crate::sim::cheats::DebugSessionContext;
+    use crate::sim::house_state::HouseState;
+
+    #[test]
+    fn side4_antimind_backlash_hits_real_controller_not_closer_decoy() {
+        let rules = RuleSet::from_ini(&IniFile::from_str(
+            "[Countries]\n0=Side4House\n1=YuriCountry\n\
+             [VehicleTypes]\n0=MTNK\n1=YURI\n\
+             [MTNK]\nStrength=400\n\
+             [YURI]\nStrength=300\n",
+        ))
+        .unwrap();
+
+        let mut sim = Simulation::new();
+        sim.resolve_type_handles(&rules);
+        let side4_h = sim.interner.intern("Side4House");
+        let yuri = sim.interner.intern("YuriCountry");
+        sim.houses
+            .register(HouseState::new(side4_h, 0, None, true, 0, 10));
+        sim.houses
+            .register(HouseState::new(yuri, 1, None, false, 1, 10));
+        sim.session.set_current_house_for_test(Some(side4_h));
+        sim.set_debug_session_context(DebugSessionContext::Offline);
+        sim.trainer_update_commander_profile(|p| {
+            p.armory
+                .slot_blueprints
+                .insert("side4_infantry".into(), "refit_side4_antimind".into());
+        })
+        .unwrap();
+
+        let victim = sim.spawn_object("MTNK", "Side4House", 10, 10, 0, &rules).unwrap();
+        // Decoy is 1 cell away from victim; real controller is 6 cells away.
+        let decoy = sim
+            .spawn_object("MTNK", "YuriCountry", 11, 10, 0, &rules)
+            .unwrap();
+        let caster = sim
+            .spawn_object("YURI", "YuriCountry", 16, 10, 0, &rules)
+            .unwrap();
+        sim.substrate
+            .entities
+            .get_mut(caster)
+            .unwrap()
+            .install_capture_manager(Box::new(CaptureManagerState::constructed(1, false)));
+
+        let decoy_hp_before = sim.substrate.entities.get(decoy).unwrap().health.current();
+        let caster_hp_before = sim.substrate.entities.get(caster).unwrap().health.current();
+
+        let captured = sim.capture_unit(caster, victim, &rules, None, &mut FrameEffects::empty());
+        assert!(!captured, "Side4AntiMindRefit must block mind control");
+        assert_eq!(
+            sim.substrate.entities.get(victim).unwrap().owner(),
+            side4_h,
+            "victim stays owned by Side4House"
+        );
+        assert_eq!(
+            sim.substrate.entities.get(decoy).unwrap().health.current(),
+            decoy_hp_before,
+            "closer decoy must not take backlash damage"
+        );
+        assert_eq!(
+            sim.substrate.entities.get(decoy).unwrap().emp_remaining(),
+            0,
+            "closer decoy must not receive backlash EMP"
+        );
+        assert!(
+            sim.substrate.entities.get(caster).unwrap().health.current() < caster_hp_before,
+            "real controller must take backlash damage"
+        );
+        assert!(
+            sim.substrate.entities.get(caster).unwrap().emp_remaining() >= 30,
+            "real controller must receive backlash EMP"
+        );
     }
 }

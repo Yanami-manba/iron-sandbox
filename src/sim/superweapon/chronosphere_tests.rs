@@ -1190,6 +1190,80 @@ fn chrono_clamp_takes_the_nearest_cell_no_other_foot_lands_on() {
 
 #[cfg(tests_sim_superweapon)]
 #[test]
+fn chrono_clamp_falls_back_beyond_radius_16_and_reports_no_playable_cell() {
+    use super::chronosphere::{PlayfieldClamp, clamp_unit_cell_into_playfield_outcome};
+    use std::collections::BTreeSet;
+
+    let (_, sim, _, bounds) = edge_playfield_world(false, &[]);
+    let terrain = sim.map.resolved_terrain.as_ref().expect("terrain");
+
+    // 1) Claim every cell on the map EXCEPT three known distant playable candidates
+    // (all well outside both radius-4 and radius-16 local search windows):
+    //   - equal-distance pair from (17, 17): (40, 35) and (35, 40) -> d2 = 23^2 + 18^2 = 853
+    //   - strictly farther candidate: (41, 36) -> d2 = 24^2 + 19^2 = 937
+    // Deterministic (d2, y, x) tie-breaking MUST pick (40, 35) (smaller y: 35 < 40).
+    let mut sparse_claimed = BTreeSet::new();
+    for ny in 0..i32::from(terrain.height()) {
+        for nx in 0..i32::from(terrain.width()) {
+            sparse_claimed.insert((nx, ny));
+        }
+    }
+    for free_cell in [(40, 35), (35, 40), (41, 36)] {
+        assert!(
+            crate::sim::cell_rect::cell_is_in_playfield_height_aware_in_query(
+                free_cell,
+                Some(bounds),
+                Some(terrain),
+                None,
+            ),
+            "test candidate {free_cell:?} must be inside playfield"
+        );
+        sparse_claimed.remove(&free_cell);
+    }
+    assert_eq!(
+        clamp_unit_cell_into_playfield_outcome(
+            Some(bounds),
+            Some(terrain),
+            (17, 17),
+            &sparse_claimed,
+        ),
+        PlayfieldClamp::Clamped((40, 35)),
+        "fallback scan must select nearest distant cell with deterministic (d2, y, x) tie-break"
+    );
+    // Extreme i32::MIN coordinates must not overflow squared-distance arithmetic.
+    assert_eq!(
+        clamp_unit_cell_into_playfield_outcome(
+            Some(bounds),
+            Some(terrain),
+            (i32::MIN, i32::MIN),
+            &sparse_claimed,
+        ),
+        PlayfieldClamp::Clamped((40, 35)),
+        "extreme (i32::MIN, i32::MIN) coordinates must compute distance in i128 without overflow"
+    );
+
+    // 2) Claim every cell on the entire map: must return NoPlayableCell
+    // (never AlreadyInside) so callers refuse to arm an out-of-playfield warp.
+    let mut all_claimed = BTreeSet::new();
+    for ny in 0..i32::from(terrain.height()) {
+        for nx in 0..i32::from(terrain.width()) {
+            all_claimed.insert((nx, ny));
+        }
+    }
+    assert_eq!(
+        clamp_unit_cell_into_playfield_outcome(Some(bounds), Some(terrain), (17, 17), &all_claimed),
+        PlayfieldClamp::NoPlayableCell,
+        "fully claimed playfield must report NoPlayableCell rather than AlreadyInside"
+    );
+    // Positive control: an in-playfield cell still reports AlreadyInside.
+    assert_eq!(
+        clamp_unit_cell_into_playfield_outcome(Some(bounds), Some(terrain), (30, 30), &all_claimed),
+        PlayfieldClamp::AlreadyInside
+    );
+}
+
+#[cfg(tests_sim_superweapon)]
+#[test]
 fn chrono_warp_predicts_a_negative_coordinate_by_its_floor_cell() {
     // Target (0, 33): the Legionnaire one cell left of the source lands left
     // of x = 0, in cell -1 by floor but 0 by truncation. The playfield needs

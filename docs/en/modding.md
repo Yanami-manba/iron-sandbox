@@ -839,8 +839,7 @@ list still include presentation files). Also keep `mod.ini` loading declarations
 Stock single-player campaigns are still unfinished, so test general mods in Skirmish (custom
 campaign series can be validated with `campaign.ini` and `asset campaign-check`). If a mod that
 only changes data files looks or plays differently here than in `gamemd.exe`, that's a bug —
-tell us on [Discord](https://discord.gg/kmjRUn5m5F) or
-[open an issue](https://github.com/YuriPlanet/vera20k/issues).
+[open an issue on the IronSandbox fork repository](https://github.com/Yanami-manba/iron-sandbox/issues) (please do not report fork issues to upstream VERA20K).
 
 ---
 

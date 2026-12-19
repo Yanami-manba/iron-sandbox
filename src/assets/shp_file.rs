@@ -251,12 +251,18 @@ impl ShpFile {
         Ok(headers.frames.get(index).map_or([0; 3], frame_radar_color))
     }
 
+    /// Default cumulative decoded pixel budget for `ShpFile::from_bytes` (512M
+    /// palette indices = 512 MiB) so malformed SHP files with aliased frame
+    /// offsets cannot trigger multi-GiB OOM allocations while preserving full
+    /// compatibility with large 1,500+ frame HD/FX Mod SHP assets.
+    pub const DEFAULT_MAX_DECODED_PIXELS: usize = 512 * 1024 * 1024;
+
     /// Parse an SHP file from raw bytes.
     ///
     /// Reads the file header, all frame headers, then decodes each frame's
     /// pixel data (handling both raw and RLE-compressed formats).
     pub fn from_bytes(data: &[u8]) -> Result<Self, AssetError> {
-        Self::from_bytes_with_budget(data, None)
+        Self::from_bytes_with_budget(data, Some(Self::DEFAULT_MAX_DECODED_PIXELS))
     }
 
     /// Bound the total decompressed indices of a presentation asset.

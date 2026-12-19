@@ -2523,10 +2523,40 @@ pub fn restore_ext_modules(
     triggers: &mut TriggerRuntime,
     ext_modules: &mut crate::sim::ext_modules::ExtModules,
 ) -> Result<(), String> {
+    let mut prev_source: Option<ModuleSource> = None;
     for saved in ext_modules.take_pending_slots() {
+        if prev_source.is_some_and(|prev| saved.source <= prev) {
+            return Err(format!(
+                "{:?} module: saved slot order is duplicate or unsorted after {:?}",
+                saved.source, prev_source
+            ));
+        }
+        prev_source = Some(saved.source);
+        if saved.memory_seats > vera20k_wasm_ext::Limits::MAX_SEATS {
+            return Err(format!(
+                "{:?} module: saved memory_seats {} exceeds limit {}",
+                saved.source,
+                saved.memory_seats,
+                vera20k_wasm_ext::Limits::MAX_SEATS
+            ));
+        }
+        if !matches!(saved.source, ModuleSource::Mod) && saved.memory_seats > 0 {
+            return Err(format!(
+                "{:?} module: saved memory_seats {} must be 0",
+                saved.source, saved.memory_seats
+            ));
+        }
         let limits = saved.source.limits().with_seats(saved.memory_seats);
         let module = SimModule::restore(&saved.bytes, limits, &saved.state)
             .map_err(|e| format!("{:?} module: {e}", saved.source))?;
+        if matches!(saved.source, ModuleSource::Bot(_))
+            && (module.has_export(Export::Rules) || !module.vars().is_empty())
+        {
+            return Err(format!(
+                "{:?} module: Bot modules may not export on_rules or declare vera.vars",
+                saved.source
+            ));
+        }
         ext_slots_mut(ext_modules).push(Slot {
             source: saved.source,
             name: saved.name,

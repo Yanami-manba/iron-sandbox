@@ -70,6 +70,8 @@ pub const MAX_BATCH: usize = 16;
 const MAX_FUNCTIONS: u32 = 20_000;
 const MAX_BODY_BYTES: usize = 1 << 20;
 const MAX_MODULE_BYTES: usize = 8 << 20;
+pub(crate) const MAX_TABLES: usize = 1;
+pub(crate) const MAX_TABLE_ELEMENTS: u64 = 20_000;
 
 /// Why a call trapped, named the same on every runtime: the text becomes
 /// part of the module's stop reason, which every machine must agree on.
@@ -188,7 +190,7 @@ impl<R: Runtime> SimModuleOn<R> {
         )?;
         let rt = R::instantiate(
             &rewritten.bytes,
-            Ctx::new(Arc::clone(&sections)),
+            Ctx::new(Arc::clone(&sections), limits.memory_bytes),
             World::Sim,
         )
         .map_err(LoadError::Invalid)?;
@@ -247,6 +249,12 @@ impl<R: Runtime> SimModuleOn<R> {
         if module.rt.memory_len() > 0 || state.pages > 0 {
             let have = (module.rt.memory_len() / PAGE_BYTES) as u64;
             let want = u64::from(state.pages);
+            let max_pages = (limits.memory_bytes / PAGE_BYTES) as u64;
+            if want > max_pages {
+                return Err(invalid(format!(
+                    "{want} pages saved, limit {max_pages}"
+                )));
+            }
             if want < have {
                 return Err(invalid(format!(
                     "{want} pages saved, module starts with {have}"
@@ -260,11 +268,34 @@ impl<R: Runtime> SimModuleOn<R> {
             for page in 0..want as usize {
                 module.rt.write_memory(page * PAGE_BYTES, &zero);
             }
+            if state.nonzero_pages.len() > want as usize {
+                return Err(invalid(format!(
+                    "{} nonzero pages saved for {want} total pages",
+                    state.nonzero_pages.len()
+                )));
+            }
+            let mut prev_page: Option<u32> = None;
             for (page, bytes) in &state.nonzero_pages {
+                if u64::from(*page) >= want {
+                    return Err(invalid(format!("page {page} is outside {want} pages")));
+                }
+                if prev_page.is_some_and(|prev| *page <= prev) {
+                    return Err(invalid(format!(
+                        "page {page} is duplicate or out of order after {:?}",
+                        prev_page
+                    )));
+                }
+                prev_page = Some(*page);
                 if bytes.len() != PAGE_BYTES {
                     return Err(invalid(format!("page {page} holds {} bytes", bytes.len())));
                 }
-                if !module.rt.write_memory(*page as usize * PAGE_BYTES, bytes) {
+                let Some(offset) = usize::try_from(*page)
+                    .ok()
+                    .and_then(|p| p.checked_mul(PAGE_BYTES))
+                else {
+                    return Err(invalid(format!("page {page} offset overflow")));
+                };
+                if !module.rt.write_memory(offset, bytes) {
                     return Err(invalid(format!("page {page} is outside {want} pages")));
                 }
             }
@@ -663,6 +694,31 @@ pub(crate) fn check(bytes: &[u8], world: World) -> Result<(), LoadError> {
                     "has {} functions, limit {MAX_FUNCTIONS}",
                     functions.count()
                 )));
+            }
+            Payload::TableSection(tables) => {
+                if tables.count() as usize > MAX_TABLES {
+                    return Err(invalid(format!(
+                        "has {} tables, limit {MAX_TABLES}",
+                        tables.count()
+                    )));
+                }
+                for table in tables {
+                    let table = table.map_err(|e| invalid(e.to_string()))?;
+                    if table.ty.initial > MAX_TABLE_ELEMENTS {
+                        return Err(invalid(format!(
+                            "table starts at {} elements, limit {MAX_TABLE_ELEMENTS}",
+                            table.ty.initial
+                        )));
+                    }
+                    if let Some(max) = table.ty.maximum
+                        && max > MAX_TABLE_ELEMENTS
+                    {
+                        return Err(invalid(format!(
+                            "table maximum {} elements exceeds limit {MAX_TABLE_ELEMENTS}",
+                            max
+                        )));
+                    }
+                }
             }
             Payload::CodeSectionEntry(body) if body.range().len() > MAX_BODY_BYTES => {
                 return Err(invalid(format!(

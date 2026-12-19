@@ -4,8 +4,10 @@
 //! `src/Misc/SWTypes.cpp::IsLaunchSite`. Payload dispatch also follows
 //! ra2-mono TryQueueSupportWarheadSuperweapon's resolved-WH / damage / owner
 //! boundary; deferred support effects are intentionally not copied here.
-//! Reuse the combat receiver, animation and light owners; Ares-specific
-//! warhead extensions (EMP, attached effects, etc.) are not introduced here.
+//! Reuse the combat receiver (`apply_area_damage`, which also executes Ares
+//! warhead extensions such as `EMP.Duration`, `IronCurtain.Duration`,
+//! `AttachEffect.*`, and zero-damage `Sonar`/`DisableWeapons` timers even when
+//! `SW.Damage=0`), animation, and light owners.
 
 use crate::map::resolved_terrain::ResolvedTerrainGrid;
 use crate::rules::ruleset::RuleSet;
@@ -89,6 +91,7 @@ pub(super) fn aim<'r>(
     owner: InternedId,
     sw: &SuperWeaponType,
     cell: (u16, u16),
+    ignore_range: bool,
 ) -> Option<GenericWarheadBlast<'r>> {
     if !can_launch(map.resolved_terrain.as_ref(), rules, sw, cell) {
         return None;
@@ -115,13 +118,17 @@ pub(super) fn aim<'r>(
     )
     .into_iter()
     .find(|(_, site)| {
-        site.admits(
-            (i32::from(cell.0), i32::from(cell.1)),
-            rules
-                .super_weapon_target_policy(&sw.id)
-                .expect("extension policy")
-                .range(),
-        )
+        if ignore_range {
+            site.eligible
+        } else {
+            site.admits(
+                (i32::from(cell.0), i32::from(cell.1)),
+                rules
+                    .super_weapon_target_policy(&sw.id)
+                    .expect("extension policy")
+                    .range(),
+            )
+        }
     })
     .map(|(id, _)| id)
     .unwrap_or(RAD_NO_ATTACKER);

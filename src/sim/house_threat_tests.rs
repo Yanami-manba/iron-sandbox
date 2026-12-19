@@ -729,3 +729,101 @@ fn a_tank_whose_threat_cell_is_off_the_grid_plays_on() {
         );
     }
 }
+
+#[test]
+fn removing_or_refreshing_unpublished_entity_spatial_threat_does_not_panic() {
+    let (mut sim, rules, _) = fixture(7);
+    let russians = sim.interner.intern("Russians");
+    let id = sim
+        .construct_object_limbo_at_height(
+            "MTNK",
+            "Americans",
+            13,
+            15,
+            0,
+            0,
+            &rules,
+            &mut crate::sim::world::FrameEffects::default(),
+        )
+        .unwrap();
+    // Simulate an entity that exited limbo without Techno+508 ever being published
+    // (e.g. initially-dead Reveal or mapless/rules-free Reveal edge case).
+    sim.substrate
+        .entities
+        .get_mut(id)
+        .unwrap()
+        .lifecycle
+        .set_in_limbo_for_test(false);
+    assert_eq!(sim.substrate.entities.cached_spatial_threat(id), None);
+
+    let before_ru = sim.houses[&russians].spatial_threat_values().to_vec();
+    spatial_threat_before_owner_change(
+        &mut sim.substrate,
+        &sim.interner,
+        &sim.house_alliances,
+        &mut sim.houses,
+        sim.map.resolved_terrain.as_ref(),
+        id,
+        &rules,
+    );
+    assert_eq!(sim.substrate.entities.cached_spatial_threat(id), None);
+    assert_eq!(sim.houses[&russians].spatial_threat_values(), before_ru);
+
+    spatial_threat_before_limbo(
+        &mut sim.substrate,
+        &sim.interner,
+        &sim.house_alliances,
+        &mut sim.houses,
+        sim.map.resolved_terrain.as_ref(),
+        id,
+        &rules,
+        None,
+    );
+    assert_eq!(sim.substrate.entities.cached_spatial_threat(id), None);
+    assert_eq!(sim.houses[&russians].spatial_threat_values(), before_ru);
+
+    let cell = spatial_threat_current_cell(
+        &sim.substrate.entities,
+        sim.map.resolved_terrain.as_ref(),
+        id,
+        None,
+    )
+    .expect("live cell");
+    refresh_spatial_threat(
+        &mut sim.substrate,
+        &sim.interner,
+        &sim.house_alliances,
+        &mut sim.houses,
+        sim.map.resolved_terrain.as_ref(),
+        id,
+        &rules,
+        None,
+    );
+    let published = sim
+        .substrate
+        .entities
+        .cached_spatial_threat(id)
+        .expect("refresh establishes the first valid publication after skipping unpublished removal");
+    assert_eq!(published, 7);
+    let mut expected_ru = HouseSpatialThreat::default();
+    expected_ru.adjust(cell, published, rules.ares_form());
+    assert_eq!(
+        sim.houses[&russians].spatial_threat_values(),
+        expected_ru.values(),
+        "refresh must publish the live spatial threat contribution onto opposing houses"
+    );
+
+    // Removing the now-published entity must restore the opposing grid to baseline cleanly.
+    spatial_threat_before_limbo(
+        &mut sim.substrate,
+        &sim.interner,
+        &sim.house_alliances,
+        &mut sim.houses,
+        sim.map.resolved_terrain.as_ref(),
+        id,
+        &rules,
+        None,
+    );
+    assert_eq!(sim.substrate.entities.cached_spatial_threat(id), Some(0));
+    assert_eq!(sim.houses[&russians].spatial_threat_values(), before_ru);
+}

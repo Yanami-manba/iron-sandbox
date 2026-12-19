@@ -303,7 +303,12 @@ fn admit_declared_model(
             && !object.is_gattling
     });
     if let Some(object) = indexed {
-        let count = object.turret_count.clamp(0, 18) as u32;
+        let max_turrets = if crate::rules::ares_switch::ares_way() {
+            crate::rules::object_type::WEAPON_COUNT_LIMIT
+        } else {
+            crate::rules::object_type::WEAPON_SLOT_COUNT as i32
+        };
+        let count = object.turret_count.clamp(0, max_turrets) as u32;
         if let Some(missing) = (0..count).find(|&i| model.part(ModelPart::Turret(i)).is_none()) {
             log::warn!(
                 "[{section}] Model={} has no turret{missing} node for TurretCount={}; \
@@ -1558,5 +1563,43 @@ mod tests {
         std::fs::write(directory.path().join("BODY.VXL"), b"invalid VXL").unwrap();
         rules.bind_effect_assets(&load_assets(), "TEM", "TEMPERATE");
         assert!(!loaded(&rules, "TEST"), "malformed VXL is not loaded");
+    }
+
+    #[test]
+    fn ares_indexed_multi_gunner_voxel_plan_loads_56_turrets_including_20_and_36() {
+        use crate::rules::voxel_model_plan::{
+            GenericLoadInput, LibraryKind, LibraryRequest, ModelSlots, VoxelModelPlan,
+        };
+        let _ares = crate::rules::ares_switch::read_ares_way(true);
+        let mut plan = VoxelModelPlan::default();
+        let mut slots = ModelSlots::default();
+        plan.load_generic(
+            &mut slots,
+            &GenericLoadInput {
+                image: "MULTIAPC".to_string(),
+                unit: true,
+                apc: true,
+                turret: true,
+                turret_count: 56,
+                gattling: false,
+                no_spawn_alt: false,
+            },
+        );
+        assert_eq!(slots.indexed.len(), 56);
+        let resolved = plan.resolve(|req: &LibraryRequest, _| {
+            req.kind == LibraryKind::Vxl || req.kind == LibraryKind::Hva
+        });
+        assert_eq!(
+            resolved
+                .library(slots.indexed[20].turret.vxl)
+                .map(|r| r.image.as_str()),
+            Some("MULTIAPCTUR20")
+        );
+        assert_eq!(
+            resolved
+                .library(slots.indexed[36].turret.vxl)
+                .map(|r| r.image.as_str()),
+            Some("MULTIAPCTUR36")
+        );
     }
 }

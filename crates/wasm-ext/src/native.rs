@@ -110,6 +110,7 @@ impl Runtime for Embedded {
         let engine = engine();
         let module = Module::new(engine, bytes).map_err(|e| format!("{e:#}"))?;
         let mut store = Store::new(engine, ctx);
+        configure_store(&mut store);
         let instance = instantiate(&linker(engine, world), &mut store, &module)
             .map_err(|e| format!("{e:#}"))?;
         let memory = instance.get_memory(&mut store, "memory");

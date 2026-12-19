@@ -1,3 +1,4 @@
+// Modified for IronSandbox (2026-12-17) — GPLv3-only
 //! The world's side of GetFireError: [`FireFacts`] read from live objects and
 //! a [`FireQuery`] answered by each question's owner.
 //!
@@ -148,7 +149,20 @@ struct ResolvedTarget<'a> {
 impl<'a> FireSubject<'a> {
     /// GetFireError for this subject.
     pub fn fire_error(&self, check_range: bool) -> FireError {
-        self.fire_error_with(&self.firer_part(), check_range)
+        self.fire_error_for_trainer(None, check_range)
+    }
+
+    /// GetFireError for this subject with optional offline trainer [`DebugTools`]
+    /// (enables `Side4HeavyDefenseRefit` zero-blind-spot MinimumRange bypass).
+    pub(crate) fn fire_error_for_trainer(
+        &self,
+        debug_tools: Option<&crate::sim::world::gated::DebugTools>,
+        check_range: bool,
+    ) -> FireError {
+        let firer = self.firer_part();
+        let mut query = WorldQuery::new_with_hints_and_trainer(self, None, None, debug_tools);
+        let facts = self.facts(&firer, query.target);
+        super::fire_error::get_fire_error(&facts, &mut query, check_range)
     }
 
     /// GetFireError when the caller already holds the firer's [`EntitySlot`],
@@ -159,6 +173,24 @@ impl<'a> FireSubject<'a> {
         firer_slot: Option<crate::sim::entity_store::EntitySlot>,
         target_entity: Option<(&'a GameEntity, Option<&'a ObjectType>)>,
         preselected: Option<(i32, &'a WeaponType, Option<&'a WarheadType>)>,
+        check_range: bool,
+    ) -> FireError {
+        self.fire_error_with_resolved_hints_for_trainer(
+            firer_slot,
+            target_entity,
+            preselected,
+            None,
+            check_range,
+        )
+    }
+
+    /// [`Self::fire_error_with_resolved_hints`] with optional offline trainer [`DebugTools`].
+    pub(crate) fn fire_error_with_resolved_hints_for_trainer(
+        &self,
+        firer_slot: Option<crate::sim::entity_store::EntitySlot>,
+        target_entity: Option<(&'a GameEntity, Option<&'a ObjectType>)>,
+        preselected: Option<(i32, &'a WeaponType, Option<&'a WarheadType>)>,
+        debug_tools: Option<&crate::sim::world::gated::DebugTools>,
         check_range: bool,
     ) -> FireError {
         let resolved = target_entity.map(|(entity, obj)| {
@@ -174,7 +206,8 @@ impl<'a> FireSubject<'a> {
             }
         });
         let firer = self.firer_part_with_slot(firer_slot);
-        let mut query = WorldQuery::new_with_hints(self, resolved, preselected);
+        let mut query =
+            WorldQuery::new_with_hints_and_trainer(self, resolved, preselected, debug_tools);
         let facts = self.facts(&firer, query.target);
         super::fire_error::get_fire_error(&facts, &mut query, check_range)
     }
@@ -747,17 +780,28 @@ struct WorldQuery<'s, 'a> {
     /// [`FireQuery::target_cell`] and [`FireQuery::firer_cell`], when kept.
     target_cell: Option<Option<CellFacts>>,
     firer_cell: Option<FirerCell>,
+    /// Optional offline trainer state for `Side4HeavyDefenseRefit` zero-blind-spot checks.
+    debug_tools: Option<&'s crate::sim::world::gated::DebugTools>,
 }
 
 impl<'s, 'a> WorldQuery<'s, 'a> {
     fn new(subject: &'s FireSubject<'a>) -> Self {
-        Self::new_with_hints(subject, None, None)
+        Self::new_with_hints_and_trainer(subject, None, None, None)
     }
 
     fn new_with_hints(
         subject: &'s FireSubject<'a>,
         resolved_target: Option<ResolvedTarget<'a>>,
         preselected: Option<(i32, &'a WeaponType, Option<&'a WarheadType>)>,
+    ) -> Self {
+        Self::new_with_hints_and_trainer(subject, resolved_target, preselected, None)
+    }
+
+    fn new_with_hints_and_trainer(
+        subject: &'s FireSubject<'a>,
+        resolved_target: Option<ResolvedTarget<'a>>,
+        preselected: Option<(i32, &'a WeaponType, Option<&'a WarheadType>)>,
+        debug_tools: Option<&'s crate::sim::world::gated::DebugTools>,
     ) -> Self {
         let target = resolved_target.unwrap_or_else(|| subject.resolve_target());
         #[cfg(debug_assertions)]
@@ -780,6 +824,7 @@ impl<'s, 'a> WorldQuery<'s, 'a> {
             weapons: [None; 2],
             target_cell: None,
             firer_cell: None,
+            debug_tools,
         }
     }
 
@@ -945,6 +990,13 @@ impl FireQuery for WorldQuery<'_, '_> {
             return false;
         }
         let firer = subject.firer;
+        let ignore_minimum_range = in_range::trainer_ignores_minimum_range(
+            subject.session,
+            self.debug_tools,
+            subject.houses,
+            subject.interner,
+            firer,
+        );
         match subject.terrain() {
             // GetFireError6FCCEE calls InRange with its original target. A Cell
             // retains its Cell+48/+50 geometry through the existing range
@@ -953,7 +1005,7 @@ impl FireQuery for WorldQuery<'_, '_> {
                 let Some(cell) = subject.cell_target_identity() else {
                     return false;
                 };
-                in_range::cell_target_in_range(
+                in_range::cell_target_in_range_with_min_range(
                     firer,
                     cell,
                     weapon,
@@ -970,6 +1022,7 @@ impl FireQuery for WorldQuery<'_, '_> {
                         )),
                     },
                     Some(subject.entities),
+                    ignore_minimum_range,
                 )
                 .unwrap_or(false)
             }
@@ -994,7 +1047,7 @@ impl FireQuery for WorldQuery<'_, '_> {
                     range,
                 )
                 .is_some_and(|source| {
-                    in_range::compute_range_target(
+                    in_range::compute_range_target_with_min_range(
                         firer,
                         source,
                         target,
@@ -1013,6 +1066,7 @@ impl FireQuery for WorldQuery<'_, '_> {
                         },
                         Some(subject.entities),
                         range,
+                        ignore_minimum_range,
                     )
                 })
             }
@@ -1030,13 +1084,14 @@ impl FireQuery for WorldQuery<'_, '_> {
                         None => return false,
                     },
                 };
-                in_range::mapless_in_range(
+                in_range::mapless_in_range_with_min_range(
                     firer,
                     target,
                     weapon,
                     subject.rules,
                     subject.interner,
                     Some(subject.entities),
+                    ignore_minimum_range,
                 )
             }
         }

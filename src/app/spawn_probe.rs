@@ -1,3 +1,4 @@
+// Modified for IronSandbox (2026-12-17) — GPLv3-only
 //! Launch compatibility probe for external launchers (docs/en/spawn.md, "Probe").
 //!
 //! `vera20k --probe` (desktop) and the browser's `probe()` report what a
@@ -334,8 +335,9 @@ pub(crate) fn load_process_sources(
     Option<crate::rules::ruleset::RuleSet>,
     Option<crate::rules::ini_parser::IniFile>,
 )> {
-    let (resources, ares_setting, kratos_setting) = crate::app::mods::resources_for(
+    let (resources, ares_setting, kratos_setting) = crate::app::mods::resources_for_game_dir(
         active_mod.as_ref(),
+        Some(&config.paths.ra2_dir),
         &config.ini,
         media_archive_mode,
         ares_setting,
@@ -426,7 +428,11 @@ pub(crate) fn probe(
     assets.open_for_play();
     let modes = match crate::skirmish_modes::skirmish_modes_from_assets(assets) {
         Ok(modes) => modes,
-        Err(error) if assets.client_install().is_some() => {
+        Err(error)
+            if assets
+                .client_install()
+                .is_some_and(|client| client.skirmish_authoritative()) =>
+        {
             log::warn!("No Skirmish modes for this campaign probe: {error}");
             Vec::new()
         }
@@ -435,7 +441,12 @@ pub(crate) fn probe(
     let default_skirmish_mode = crate::skirmish_modes::default_skirmish_mode(&modes);
     let default_mode = match default_skirmish_mode {
         Some(mode) => mode.override_file.as_str(),
-        None if assets.client_install().is_some() => "",
+        None if assets
+            .client_install()
+            .is_some_and(|client| client.skirmish_authoritative()) =>
+        {
+            ""
+        }
         None => anyhow::bail!("the selected mode catalog has no Skirmish game mode"),
     };
     let (rules_digest, rules_parts, game_modes) =

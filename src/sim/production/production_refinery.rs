@@ -120,6 +120,16 @@ pub(crate) fn try_spawn_building_free_unit(
     let Some(free_unit_type) = rules.building_free_unit(sim.interner.resolve(building_type)) else {
         return false;
     };
+    if crate::sim::cheats::trainer_uses_campaign_quantitative_economy(
+        &sim.debug_tools,
+        &sim.session,
+        owner,
+    ) && rules
+        .object(free_unit_type)
+        .is_some_and(|obj| crate::sim::ai_unit_choice::is_mining_unit(rules, obj))
+    {
+        return false;
+    }
 
     let primary = primary_free_unit_cell(building_rx, building_ry, width, height);
     // Both nearby searches are seeded from the building's NORTH-WEST footprint cell —

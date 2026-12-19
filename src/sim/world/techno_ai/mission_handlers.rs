@@ -815,7 +815,8 @@ pub(crate) fn dispatch_foot_mission(
                         weapon.weapon.rad_type.as_deref(),
                         rules,
                     );
-                    level < weapon.weapon.rad_level / 3
+                    (rules.ares() && weapon.weapon.rad_level <= 0)
+                        || level < weapon.weapon.rad_level / 3
                 };
                 let mut fired = false;
                 if below {

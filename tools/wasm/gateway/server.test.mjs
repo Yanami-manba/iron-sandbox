@@ -71,7 +71,7 @@ async function fixture(t, { otherRelays = [], ...extra } = {}) {
 
 test('lobby HTTP remains byte-for-byte, bounded and restricted to its configured upstream', { timeout: 10000 }, async t => {
   const { base, options, requests } = await fixture(t);
-  assert.equal(gatewayOptionsFromEnv({}).lobby, 'https://lobby.vera20k.org');
+  assert.equal(gatewayOptionsFromEnv({}).lobby, '');
   assert.throws(() => createGateway({ ...options, lobby: 'http://remote.example', allowHttp: true }), /HTTPS/);
   assert.throws(() => createGateway({ ...options, lobby: 'https://user:password@lobby.example' }), /HTTPS/);
   const body = '{ "request_id": "7", "payload": {"text":"中文"} }';

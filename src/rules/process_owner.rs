@@ -1,3 +1,4 @@
+// Modified for IronSandbox (2026-12-17) — GPLv3-only
 //! Process-resident ownership for native Rules Type registries.
 //!
 //! Active YR selects RULESMD/LANGRULE/ARTMD once during `Load_Game_Rules @
@@ -1448,6 +1449,14 @@ impl NativeRulesProcessOwner {
             }
         };
         self.bind_type_audio_references(&mut rules, &processed);
+        // Capture pre-map root rules (`rules*.ini` / `rulesmd.ini`) tech snapshot before
+        // campaign `.map` overrides so offline Tech Loadout / Map Tech-Lock Bypass can
+        // cleanly restore locked units & superweapons without touching `.map` files.
+        rules.set_base_tech_manifest(
+            crate::rules::base_tech_manifest::BaseTechManifest::from_base_ini(
+                &self.sources.selected_rules_root,
+            ),
+        );
         debug_assert_eq!(rules.source_ini_hash(), processed.content_hash());
         // An owned copy, once per scenario load: the registry keeps
         // `processed` for the save and for map TerrainType allocation, and the

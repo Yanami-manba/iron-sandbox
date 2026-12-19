@@ -1,3 +1,4 @@
+// Modified for IronSandbox (2026-12-17) — GPLv3-only
 //! Aircraft Mission_Attack's strike states 4..9 (`0x00417FE0`), run by the
 //! receiver where VERA's FireAt lives, inside the aircraft's own AI visit:
 //! the host [`aircraft::attack_mission`]'s [`strike_visit`] asks for
@@ -599,12 +600,26 @@ impl StrikeHost for CombatStrike<'_, '_, '_> {
     /// shot re-reading SelectWeapon's Burst; then the Scatter.
     fn release(&mut self) {
         let id = self.id();
-        if let Some(ammo) = self
+        let skip_ammo = self
             .world
             .substrate
             .entities
-            .get_mut(id)
-            .and_then(|e| e.ammo_mut())
+            .get(id)
+            .is_some_and(|e| {
+                crate::sim::cheats::trainer_no_ammo_consume(
+                    &self.world.session,
+                    &self.world.debug_tools,
+                    &self.world.houses,
+                    e.owner(),
+                )
+            });
+        if !skip_ammo
+            && let Some(ammo) = self
+                .world
+                .substrate
+                .entities
+                .get_mut(id)
+                .and_then(|e| e.ammo_mut())
         {
             ammo.begin_release();
         }
@@ -633,6 +648,22 @@ impl StrikeHost for CombatStrike<'_, '_, '_> {
     /// one were pending.
     fn mark_release(&mut self) -> bool {
         let id = self.id();
+        let skip_ammo = self
+            .world
+            .substrate
+            .entities
+            .get(id)
+            .is_some_and(|e| {
+                crate::sim::cheats::trainer_no_ammo_consume(
+                    &self.world.session,
+                    &self.world.debug_tools,
+                    &self.world.houses,
+                    e.owner(),
+                )
+            });
+        if skip_ammo {
+            return false;
+        }
         self.world
             .substrate
             .entities

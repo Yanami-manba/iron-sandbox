@@ -1,5 +1,5 @@
 blank_issues_enabled: true
 contact_links:
-  - name: Ask on Discord
-    url: https://discord.gg/kmjRUn5m5F
-    about: Questions, setup help and general chat about VERA20k.
+  - name: IronSandbox Repository & Releases
+    url: https://github.com/Yanami-manba/iron-sandbox/releases
+    about: Unofficial single-player sandbox derivative of VERA20K (do not report fork issues to upstream VERA20K)

@@ -1,3 +1,4 @@
+// Modified for IronSandbox (2026-12-17) — GPLv3-only
 // Copyright (c) 2026 Halvor Nikolai Rusten and VERA20K contributors.
 // SPDX-License-Identifier: GPL-3.0-only
 // Additional GPLv3 Section 7 terms apply where applicable; see LEGAL.md.
@@ -146,9 +147,11 @@ pub(super) fn object_time_to_build_with_speed(
     if single_factory_speed {
         inputs.factory_count = 1;
     }
-    let factor = houses
-        .get(&owner)
-        .map_or(1 << 16, |house| house.module_build_time_factor());
+    let factor = houses.get(&owner).map_or(1 << 16, |house| {
+        house.module_build_time_factor_for(
+            obj.category == crate::rules::object_type::ObjectCategory::Building,
+        )
+    });
     compute_time_to_build(&inputs, rules.ares_form(), obj.ares_production(), factor)
 }
 

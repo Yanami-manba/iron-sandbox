@@ -207,6 +207,9 @@ fn connect(
     secure: bool,
     token: &str,
 ) -> Result<tungstenite::WebSocket<Box<dyn Transport>>, ()> {
+    if crate::app::lobby_http::is_blocked_upstream_host(url) {
+        return Err(());
+    }
     let mut request = url.into_client_request().map_err(drop)?;
     // Uri keeps an IPv6 literal's brackets.
     let host = request.uri().host().ok_or(())?;

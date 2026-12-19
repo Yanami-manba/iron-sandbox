@@ -1,3 +1,4 @@
+// Modified for IronSandbox (2026-12-17) — GPLv3-only
 //! Match owner (F12 `MatchState`): the aggregate for everything scoped to a
 //! single running match — the authoritative `SimRuntime`, the app-side input,
 //! presentation, audio, and diagnostics owners, plus the scenario identity and
@@ -352,7 +353,7 @@ impl MatchState {
         &mut super::sim_host::SimHost,
         &mut crate::app::match_diagnostics::MatchDiagnosticsState,
         &mut crate::app::input::state::MatchInputState,
-        &crate::map::houses::HouseColorMap,
+        &mut crate::map::houses::HouseColorMap,
         &mut crate::ui::sidebar::gadget_flash::SidebarGadgetState,
         &mut bool,
         &mut crate::app::cheat_panel::CheatPanelState,

@@ -1,3 +1,4 @@
+// Modified for IronSandbox (2026-12-17) — GPLv3-only
 //! Entry-layer simulation tick driver: advances fixed-step simulation,
 //! threaded worker frames, outcome/score routing, replay flushing, trigger
 //! effects, and presentation/audio synchronization.
@@ -1356,15 +1357,38 @@ fn advance_in_game_runtime_mode(
             state.match_state.sim_runtime.lend_cost(),
             pacer.expected_frame_cost(),
         );
-        let debug_frames =
-            if !frame_stepping && !replaying && debug_speed_allowed(
+        let trainer_extra_frames = if !frame_stepping
+            && !replaying
+            && state.match_state.live_network.is_none()
+        {
+            state
+                .match_state
+                .sim_runtime
+                .runtime()
+                .filter(|rt| rt.simulation.trainer_available())
+                .map_or(0, |rt| match rt.simulation.cheat_flags().game_speed_mode {
+                    2 => 1, // 2x speed (2 ticks per paced pass)
+                    3 => 3, // 4x speed (4 ticks per paced pass)
+                    _ => 0,
+                })
+        } else {
+            0
+        };
+        let debug_frames = if !frame_stepping
+            && !replaying
+            && debug_speed_allowed(
                 state.match_state.session_mode(),
                 state.match_state.live_network.is_some(),
             ) {
-                state.platform.frame_pacer.debug_speed().saturating_sub(1)
-            } else {
-                0
-            };
+            state
+                .platform
+                .frame_pacer
+                .debug_speed()
+                .saturating_sub(1)
+                .max(trainer_extra_frames)
+        } else {
+            trainer_extra_frames
+        };
         let mut frame_committed = advance_one_simulation_frame(
             state,
             tick_lane,

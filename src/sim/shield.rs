@@ -917,7 +917,7 @@ fn shield_stage(
                 )
             } else {
                 -crate::sim::combat::damage::kernel::apply_warhead_damage(
-                    -receiver_input,
+                    receiver_input.saturating_neg(),
                     warhead.cell_spread_f64,
                     warhead.percent_at_max_f64,
                     arms_multiplier,
@@ -1002,11 +1002,21 @@ fn shield_stage(
                     remaining = health_damage;
                 } else {
                     let verses = f64::from_bits(arms_multiplier.bits());
-                    let raw_residue =
-                        f64::from(original_shield_damage - state.hp) * armor_multiplier / verses;
-                    let actual_residue = raw_residue.max(0.0) as i32;
+                    let diff = i64::from(original_shield_damage) - i64::from(state.hp);
+                    let actual_residue = if diff <= 0 || !verses.is_finite() || verses <= 0.0 {
+                        0
+                    } else {
+                        let raw_residue = (diff as f64) * armor_multiplier / verses;
+                        if raw_residue.is_nan() || raw_residue <= 0.0 {
+                            0
+                        } else if raw_residue >= f64::from(i32::MAX) {
+                            i32::MAX
+                        } else {
+                            raw_residue as i32
+                        }
+                    };
                     break_shield_state(&mut state, ty, frame);
-                    remaining = actual_residue.wrapping_add(health_damage);
+                    remaining = actual_residue.saturating_add(health_damage);
                 }
             } else {
                 // `FlashbangWarheadAt(size, ...)` under `HitFlash` and

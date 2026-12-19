@@ -1,3 +1,4 @@
+// Modified for IronSandbox (2026-12-18) — GPLv3-only
 //! Per-player power state tracking and low-power effects.
 //!
 //! RA2's power system sums each building's `Power=` value per player:
@@ -70,6 +71,9 @@ pub struct PowerState {
     debug_full_power: bool,
     #[serde(skip)]
     debug_power_changed: bool,
+    /// Active offline general-AI doctrine extension pointer (`None` for stock/human/lockstep).
+    #[serde(skip)]
+    offline_preset_ext: Option<&'static crate::sim::ai_doctrine::AiPresetExt>,
     /// Signed retained generation at House+53A4. `Power_Output4F6A00`
     /// returns interface+5380, where that IHouse receiver is House+24.
     /// The query does not clamp; assessment and the later House clamp own it.
@@ -129,6 +133,7 @@ impl Default for PowerState {
         Self {
             debug_full_power: false,
             debug_power_changed: false,
+            offline_preset_ext: None,
             total_output: 0,
             total_drain: 0,
             has_drained_power_source: false,
@@ -451,6 +456,31 @@ impl PowerState {
         std::mem::take(&mut self.debug_power_changed)
     }
 
+    /// Bind or clear the active offline general-AI preset extension for defense power scaling.
+    /// Marks `power_dirty = true` whenever the preset pointer or `defense_power_drain_pct` changes.
+    pub(crate) fn set_offline_preset_ext(
+        &mut self,
+        ext: Option<&'static crate::sim::ai_doctrine::AiPresetExt>,
+    ) {
+        let changed = match (self.offline_preset_ext, ext) {
+            (None, None) => false,
+            (Some(a), Some(b)) => {
+                !std::ptr::eq(a, b) || a.defense_power_drain_pct != b.defense_power_drain_pct
+            }
+            _ => true,
+        };
+        if changed {
+            self.offline_preset_ext = ext;
+            self.power_dirty = true;
+        }
+    }
+
+    pub(crate) fn offline_preset_ext(
+        &self,
+    ) -> Option<&'static crate::sim::ai_doctrine::AiPresetExt> {
+        self.offline_preset_ext
+    }
+
     /// House4F87FF..4F8825 clamps signed totals after its early power/radar
     /// receivers, before team creation and EVA. Factory's rate rewrite has
     /// already consumed the assessment's un-clamped totals at this point.
@@ -551,6 +581,29 @@ pub(crate) fn building_power_drain(
         }
     }
     drain
+}
+
+/// Scale positive building power drain for an offline AI preset's `defense_power_drain_pct`
+/// (`100` = stock; `20` = `-80%` defense power drain). Bit-identical to `raw_drain` when
+/// `offline_preset_ext` is `None`, `defense_power_drain_pct == 100`, `raw_drain <= 0`, or the
+/// building is not a defense (`is_base_defense`, `BuildCategory::Combat`, or `is_in_defense_queue`).
+#[inline]
+pub(crate) fn scale_building_drain_for_preset_ext(
+    raw_drain: i32,
+    obj: &crate::rules::object_type::ObjectType,
+    offline_preset_ext: Option<&'static crate::sim::ai_doctrine::AiPresetExt>,
+) -> i32 {
+    if raw_drain > 0
+        && let Some(ext) = offline_preset_ext
+        && ext.defense_power_drain_pct != 100
+        && (obj.is_base_defense
+            || obj.build_cat == Some(crate::rules::object_type::BuildCategory::Combat)
+            || ext.is_in_defense_queue(&obj.id))
+    {
+        ((i64::from(raw_drain) * i64::from(ext.defense_power_drain_pct)) / 100) as i32
+    } else {
+        raw_drain
+    }
 }
 
 /// The fields `BuildingClass::Is_Operational_For_Output` (vt+0x350,
@@ -1129,7 +1182,9 @@ fn recalculate_power_for_owner(
 
         // Drain branch: always full rated value regardless of health.
         // Parser46108A NEG and House508D16 ADD both consume dwords.
-        drained = drained.wrapping_add(building_power_drain(entity, rules, interner));
+        let raw_drain = building_power_drain(entity, rules, interner);
+        let eff_drain = scale_building_drain_for_preset_ext(raw_drain, obj, state.offline_preset_ext);
+        drained = drained.wrapping_add(eff_drain);
     }
 
     //508D4A stores the assessment byte;508D79 forces output to zero for
@@ -2394,5 +2449,82 @@ Powered=no
         let mut damaged = plant();
         damaged.health.set_for_test(50);
         assert_eq!(output_for(&no_loss, vec![damaged, enhancer()]), 250);
+    }
+
+    #[test]
+    fn offline_preset_ext_scales_defense_power_drain_by_pct_and_keeps_factories_intact() {
+        use crate::sim::ai_doctrine::{AiPresetExt, AiRatioItem};
+
+        static QUEUED_DEF_ITEMS: [AiRatioItem; 1] = [AiRatioItem {
+            type_id: "CUSTOM_SHIELD_NODE",
+            weight: 2,
+        }];
+        static EXT_MINUS_80: AiPresetExt = AiPresetExt {
+            defense_power_drain_pct: 20,
+            defense_queue: &QUEUED_DEF_ITEMS,
+            ..AiPresetExt::EMPTY
+        };
+        static EXT_STOCK_100: AiPresetExt = AiPresetExt {
+            defense_power_drain_pct: 100,
+            defense_queue: &QUEUED_DEF_ITEMS,
+            ..AiPresetExt::EMPTY
+        };
+
+        let rules = rules_from_ini(
+            "[BuildingTypes]\n0=PLANT\n1=WEAP\n2=BASE_DEF\n3=COMBAT_CAT_DEF\n4=CUSTOM_SHIELD_NODE\n\
+             [PLANT]\nPower=300\nStrength=100\n\
+             [WEAP]\nPower=-100\nBuildCat=Tech\nStrength=100\n\
+             [BASE_DEF]\nPower=-100\nIsBaseDefense=yes\nPowered=yes\nStrength=100\n\
+             [COMBAT_CAT_DEF]\nPower=-75\nBuildCat=Combat\nPowered=yes\nStrength=100\n\
+             [CUSTOM_SHIELD_NODE]\nPower=-150\nBuildCat=Power\nPowered=yes\nStrength=100\n",
+        );
+        let mut store = EntityStore::new();
+        store.insert(building_at(1, "PLANT", "AI_A", 10, 10, 100));
+        store.insert(building_at(2, "WEAP", "AI_A", 12, 10, 100));
+        store.insert(building_at(3, "BASE_DEF", "AI_A", 14, 10, 100));
+        store.insert(building_at(4, "COMBAT_CAT_DEF", "AI_A", 16, 10, 100));
+        store.insert(building_at(5, "CUSTOM_SHIELD_NODE", "AI_A", 18, 10, 100));
+        let interner = test_interner();
+        let order = [1, 2, 3, 4, 5];
+
+        // 1. Default (`offline_preset_ext == None`): 100 + 100 + 75 + 150 = 425 > 300 (low power).
+        let mut state = PowerState::default();
+        assert!(assess_house_power(
+            &mut state, &store, &order, &rules, &interner, 0, false, (0, 0)
+        ));
+        assert_eq!((state.total_output(), state.total_drain()), (300, 425));
+        assert!(state.low_power());
+
+        // 2. Binding `EXT_MINUS_80` (`pct = 20` -> -80% drain on all 3 defense categories) marks
+        // `power_dirty = true`; repeating the same pointer leaves `power_dirty` clean.
+        assert!(!state.power_recheck_for_test());
+        state.set_offline_preset_ext(Some(&EXT_MINUS_80));
+        assert_eq!(state.offline_preset_ext(), Some(&EXT_MINUS_80));
+        assert!(state.power_recheck_for_test());
+
+        // WEAP stays 100; defenses scale to (100*20)/100=20, (75*20)/100=15, (150*20)/100=30 -> 165.
+        assert!(assess_house_power(
+            &mut state, &store, &order, &rules, &interner, 0, false, (0, 0)
+        ));
+        assert_eq!((state.total_output(), state.total_drain()), (300, 165));
+        assert!(!state.low_power());
+        assert!(!state.power_recheck_for_test());
+        state.set_offline_preset_ext(Some(&EXT_MINUS_80));
+        assert!(!state.power_recheck_for_test(), "same preset ptr must not dirty power");
+
+        // 3. Switching to `pct = 100` or clearing to `None` restores exact stock drain (425).
+        state.set_offline_preset_ext(Some(&EXT_STOCK_100));
+        assert!(state.power_recheck_for_test());
+        assert!(assess_house_power(
+            &mut state, &store, &order, &rules, &interner, 0, false, (0, 0)
+        ));
+        assert_eq!(state.total_drain(), 425);
+
+        state.set_offline_preset_ext(None);
+        assert!(state.power_recheck_for_test());
+        assert!(assess_house_power(
+            &mut state, &store, &order, &rules, &interner, 0, false, (0, 0)
+        ));
+        assert_eq!(state.total_drain(), 425);
     }
 }

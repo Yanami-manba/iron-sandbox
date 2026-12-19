@@ -1,3 +1,4 @@
+// Modified for IronSandbox (2026-12-17) — GPLv3-only
 //! Resolve map names and paths through loose files and the retained asset VFS.
 //!
 //! Owns source selection and the identity of the exact bytes consumed by the
@@ -26,12 +27,11 @@ pub use cache::OfficialRulesetCache;
 mod saved_path;
 pub use cache::CacheLease;
 
-/// The built-in Ice Lake scenario is the last fallback after files and archives.
+/// Bundled maps are omitted in IronSandbox so the shipped binary embeds zero `.map` assets.
 pub(super) const ICE_LAKE: &str = "vera-ice-lake.map";
 
-pub fn bundled_map_bytes(name: &str) -> Option<&'static [u8]> {
-    name.eq_ignore_ascii_case(ICE_LAKE)
-        .then_some(include_bytes!("bundled/vera-ice-lake.map").as_slice())
+pub fn bundled_map_bytes(_name: &str) -> Option<&'static [u8]> {
+    None
 }
 
 /// Exact source whose bytes were parsed into the active map.
@@ -123,13 +123,17 @@ impl LoadedMapSource {
         let Some(assets) = assets else {
             return Some(original);
         };
-        let Some(row) = assets
-            .client_install()
-            .and_then(|c| c.loose_campaign(scenario))
-        else {
+        let Some(client) = assets.client_install() else {
             return Some(original);
         };
-        let Some(target) = assets.mod_dir().and_then(|root| row.loose_path(root).ok()) else {
+        let Some(row) = client.loose_campaign(scenario) else {
+            return Some(original);
+        };
+        let Some(target) = assets
+            .mod_dir()
+            .or_else(|| client.campaign_root())
+            .and_then(|root| row.loose_path(root).ok())
+        else {
             return Some(original);
         };
         if *path != target {
@@ -311,8 +315,13 @@ pub struct LoadedMap {
     pub source: LoadedMapSource,
 }
 
+/// Ceiling for local loose map files (64 MiB), preventing unbounded OOM reads
+/// when a corrupt multi-gigabyte file sits in `Maps/`.
+const MAX_LOOSE_MAP_BYTES: usize = 64 * 1024 * 1024;
+
 pub fn read_map_ini_for_metadata(path: &Path) -> Option<IniFile> {
-    map_file::ini_from_file_bytes(crate::util::file_system::read(path).ok()?.into()).ok()
+    let bytes = read_loose_map_bytes_bounded(path, Some(MAX_LOOSE_MAP_BYTES)).ok()?;
+    map_file::ini_from_file_bytes(bytes.into()).ok()
 }
 
 /// The selected loose map's INI with gameplay's directive resolution. Terrain
@@ -549,10 +558,10 @@ fn local_map_path_in(
 }
 
 fn read_loose_map_input(path: &Path) -> Result<MapInput<'static>> {
-    read_loose_map_input_bounded(path, None)
+    read_loose_map_input_bounded(path, Some(MAX_LOOSE_MAP_BYTES))
 }
 
-fn read_loose_map_input_bounded(path: &Path, limit: Option<usize>) -> Result<MapInput<'static>> {
+fn read_loose_map_bytes_bounded(path: &Path, limit: Option<usize>) -> Result<Vec<u8>> {
     #[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
     let bytes = {
         use std::io::Read;
@@ -574,6 +583,11 @@ fn read_loose_map_input_bounded(path: &Path, limit: Option<usize>) -> Result<Map
         limit.is_none_or(|limit| bytes.len() <= limit),
         "map exceeds transfer size limit"
     );
+    Ok(bytes)
+}
+
+fn read_loose_map_input_bounded(path: &Path, limit: Option<usize>) -> Result<MapInput<'static>> {
+    let bytes = read_loose_map_bytes_bounded(path, limit)?;
     Ok(MapInput::loose(path, Cow::Owned(bytes)))
 }
 
@@ -728,8 +742,8 @@ fn load_map_input_with_assets<T>(
     limit: Option<usize>,
     decode: impl Fn(MapInput<'_>) -> Result<T>,
 ) -> Result<T> {
-    if let Some(root) = assets.mod_dir()
-        && let Some(client) = assets.client_install()
+    if let Some(client) = assets.client_install()
+        && let Some(root) = assets.mod_dir().or_else(|| client.campaign_root())
     {
         // A launcher-admitted loose mission remains that file, even when a
         // lower-priority archive contains a valid scenario of the same name.

@@ -23,7 +23,8 @@ impl ReplayPage {
         &self.recent
     }
     pub fn open(&mut self) {
-        self.recent = list(Path::new(REPLAYS_DIR));
+        let dir = active_replays_dir();
+        self.recent = list(&dir);
     }
     pub fn close(&mut self) {
         self.recent.clear();
@@ -46,6 +47,21 @@ impl ReplayPage {
 }
 
 pub const REPLAYS_DIR: &str = "replays";
+
+/// Resolve the active replay output directory while strictly enforcing
+/// physical read-only isolation for retail game and Mod folders: if the
+/// process working directory sits inside a game or Mod tree, route replays
+/// into `active_settings_dir_for_runtime()/replays`.
+pub fn active_replays_dir() -> PathBuf {
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    {
+        return crate::util::config::active_settings_dir_for_runtime().join(REPLAYS_DIR);
+    }
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    {
+        PathBuf::from(REPLAYS_DIR)
+    }
+}
 
 pub struct RecentReplay {
     pub path: PathBuf,

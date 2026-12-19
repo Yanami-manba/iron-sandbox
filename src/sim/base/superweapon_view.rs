@@ -1,3 +1,4 @@
+// Modified for IronSandbox (2026-12-17) — GPLv3-only
 // Copyright (c) 2026 Halvor Nikolai Rusten and VERA20K contributors.
 // SPDX-License-Identifier: GPL-3.0-only
 // Additional GPLv3 Section 7 terms apply where applicable; see LEGAL.md.
@@ -86,6 +87,9 @@ pub struct SuperWeaponView {
     /// The shots charged and waiting (`SuperWeaponInstance::ready_shots` in `vera20k-sim`):
     /// more than one only with Superweapon Limit, when the cameo counts them.
     pub ready_shots: usize,
+    /// Banked shots stored in the trainer's Superweapon Charge Stockpile
+    /// (`超武蓄能库`, `SuperWeaponInstance::stored_charges`). Zero when disabled.
+    pub stored_charges: u16,
     /// Independent per-building charge shots sorted stably by `building_id`.
     /// Empty unless the superweapon tracks per-building charges (`charge_owner`
     /// or `building_charges` present).
@@ -132,6 +136,7 @@ mod tests {
             constraints_blocked,
             ares_refusal: None,
             ready_shots: usize::from(can_fire),
+            stored_charges: 0,
             building_shots: Vec::new(),
             ares_show_cameo: true,
         }

@@ -1,3 +1,4 @@
+// Modified for IronSandbox (2026-12-17) — GPLv3-only
 //! Match presentation owner (F12 `MatchPresentationState`): the per-match GPU
 //! atlas set, the software cursor, and the map-view data the render paths read
 //! each frame (terrain/overlay/waypoint/tag projections, house colors, and the
@@ -343,10 +344,10 @@ impl MatchPresentationState {
     pub fn house_colors_and_gadgets_mut(
         &mut self,
     ) -> (
-        &HouseColorMap,
+        &mut HouseColorMap,
         &mut crate::ui::sidebar::gadget_flash::SidebarGadgetState,
     ) {
-        (self.colors.house_color_map(), self.sidebar.gadgets_mut())
+        (self.colors.house_color_map_mut(), self.sidebar.gadgets_mut())
     }
 
     pub fn in_game_options(

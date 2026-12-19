@@ -1224,6 +1224,40 @@ impl Simulation {
     }
 }
 
+/// Pre-indexed airborne Jumpjet destinations: maps each promised cell to
+/// `(first_stable_id, count)` so group landing spread checks in O(log J_air)
+/// instead of rescanning all `airborne_ids()` per candidate cell.
+pub(crate) fn airborne_jumpjet_destinations(
+    entity_store: &EntityStore,
+) -> std::collections::BTreeMap<(i16, i16), (u64, u32)> {
+    let mut dests = std::collections::BTreeMap::new();
+    for id in entity_store.airborne_ids() {
+        let Some(entity) = entity_store.get(id) else {
+            continue;
+        };
+        let Some(runtime) = entity
+            .locomotor
+            .as_ref()
+            .and_then(|locomotor| locomotor.jumpjet_runtime())
+        else {
+            continue;
+        };
+        if runtime.phase() == jumpjet_flight::STATE_GROUND {
+            continue;
+        }
+        let destination = runtime.destination();
+        let cell = (
+            lepton_to_cell_packed(destination.x),
+            lepton_to_cell_packed(destination.y),
+        );
+        dests
+            .entry(cell)
+            .and_modify(|(_, count): &mut (u64, u32)| *count = count.saturating_add(1))
+            .or_insert((entity.stable_id(), 1));
+    }
+    dests
+}
+
 /// VERA `[JumpjetControls] LandNearby=`: the lowest id among the airborne
 /// Jumpjets other than `except` whose destination is `cell`. The landing
 /// search, the approach check and the group spread ask it.

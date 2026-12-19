@@ -733,9 +733,9 @@ impl ObjectSubstrate {
 
     pub(crate) fn fold_base_reservations(&self, hasher: &mut impl std::hash::Hasher) {
         b"building-base-reservation-v1".hash(hasher);
-        let entry_count = self.base_reservations.entries().len();
+        let entry_count = self.base_reservations.entries_full().len();
         entry_count.hash(hasher);
-        for (rx, ry, mask) in self.base_reservations.entries() {
+        for (rx, ry, mask, mask_hi) in self.base_reservations.entries_full() {
             rx.hash(hasher);
             ry.hash(hasher);
             (mask as u32).hash(hasher);
@@ -745,12 +745,21 @@ impl ObjectSubstrate {
                 u16::MAX.hash(hasher);
                 (mask >> u32::BITS).hash(hasher);
             }
+            if mask_hi != 0 {
+                u16::MAX.hash(hasher);
+                mask_hi.hash(hasher);
+            }
         }
         let dummy = self.base_reservations.dummy_mask();
+        let dummy_hi = self.base_reservations.dummy_mask_high();
         (dummy as u32).hash(hasher);
         if dummy > u128::from(u32::MAX) {
             b"extended-reservation-dummy".hash(hasher);
             (dummy >> u32::BITS).hash(hasher);
+        }
+        if dummy_hi != 0 {
+            b"extended-reservation-dummy-hi".hash(hasher);
+            dummy_hi.hash(hasher);
         }
     }
 }

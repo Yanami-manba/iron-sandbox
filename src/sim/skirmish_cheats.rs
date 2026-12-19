@@ -1,3 +1,4 @@
+// Modified for IronSandbox (2026-12-17) — GPLv3-only
 //! VERA's one-shot commands for the local player in an offline skirmish.
 
 use crate::map::cell_index::square_ring_cells;
@@ -52,10 +53,12 @@ pub fn skirmish_spawn_type<'a>(
         return Err("VERA:CheatUsage");
     }
     // A vehicle keeps its ID even if a mod also registers infantry under
-    // that name. Existing commands and replays resolved vehicles first.
+    // that name. Existing commands and replays resolved vehicles first,
+    // followed by task-force members (infantry/aircraft), then buildings.
     rules
         .object_in_category(ObjectCategory::Vehicle, type_id)
         .or_else(|| rules.task_force_member_object(type_id))
+        .or_else(|| rules.object_in_category(ObjectCategory::Building, type_id))
         .ok_or("VERA:CheatUnit")
 }
 
@@ -210,6 +213,23 @@ impl Simulation {
         } else {
             i32::from(RADIUS_HARD_CAP)
         };
+        let is_building = object.category == ObjectCategory::Building;
+        let inherit_rank = self.cheat_flags().spawn_inherit_rank
+            && crate::sim::cheats::trainer_owner(&self.debug_tools) == Some(owner);
+        let building_offsets: Vec<(i32, i32)> = if is_building {
+            let offs: Vec<(i32, i32)> = object
+                .foundation
+                .cell_offsets()
+                .map(|(dx, dy)| (i32::from(dx), i32::from(dy)))
+                .collect();
+            if offs.is_empty() {
+                vec![(0, 0)]
+            } else {
+                offs
+            }
+        } else {
+            Vec::new()
+        };
         let rings = (1..=max_radius).flat_map(|r| square_ring_cells(center, r));
         for (x, y) in std::iter::once(center).chain(rings) {
             let (Ok(rx), Ok(ry)) = (u16::try_from(x), u16::try_from(y)) else {
@@ -223,7 +243,63 @@ impl Simulation {
             else {
                 continue;
             };
-            if !in_playfield(cell)
+            let anchor_level = cell.level;
+            if is_building {
+                let mut footprint_ok = true;
+                for &(dx, dy) in &building_offsets {
+                    let (Ok(fx), Ok(fy)) = (u16::try_from(x + dx), u16::try_from(y + dy)) else {
+                        footprint_ok = false;
+                        break;
+                    };
+                    let Some(fcell) = self
+                        .map
+                        .resolved_terrain
+                        .as_ref()
+                        .and_then(|t| t.cell(fx, fy))
+                    else {
+                        footprint_ok = false;
+                        break;
+                    };
+                    let water_ok = object.water_bound;
+                    let land_water = crate::rules::terrain_rules::LandType::Water as u8;
+                    let land_rock = crate::rules::terrain_rules::LandType::Rock as u8;
+                    let land_wall = crate::rules::terrain_rules::LandType::Wall as u8;
+                    let land_beach = crate::rules::terrain_rules::LandType::Beach as u8;
+                    let is_water = fcell.land_type == land_water;
+                    if !in_playfield(fcell)
+                        || fcell.level != anchor_level
+                        || fcell.slope_type != 0
+                        || fcell.bridge_facts.has_structural_bridge()
+                        || (water_ok && !is_water)
+                        || (!water_ok
+                            && (fcell.land_type == land_water
+                                || fcell.land_type == land_rock
+                                || fcell.land_type == land_wall
+                                || fcell.land_type == land_beach))
+                        || !self
+                            .occupancy()
+                            .is_empty_on_layer(fx, fy, MovementLayer::Ground)
+                        || self.terrain_objects.cell_index().contains_key(&(fx, fy))
+                        || self
+                            .map
+                            .overlay_grid
+                            .as_ref()
+                            .and_then(|grid| grid.cell(fx, fy).overlay_id)
+                            .is_some_and(|id| {
+                                rules
+                                    .overlay_registry()
+                                    .flags(id)
+                                    .is_none_or(|flags| !flags.tiberium)
+                            })
+                    {
+                        footprint_ok = false;
+                        break;
+                    }
+                }
+                if !footprint_ok {
+                    continue;
+                }
+            } else if !in_playfield(cell)
                 || cell.bridge_facts.has_structural_bridge()
                 || !self
                     .occupancy()
@@ -255,26 +331,33 @@ impl Simulation {
                 continue;
             }
             let type_id = self.interner.intern(&object.id);
-            if self
-                .spawn_resolved_object_at_height(
-                    object,
-                    type_id,
-                    owner,
-                    rx,
-                    ry,
-                    0,
-                    cell.level,
-                    rules,
-                    Some(rules.overlay_registry()),
-                )
-                .and_then(|id| self.entities().get(id))
+            if let Some(spawned_id) = self.spawn_resolved_object_at_height(
+                object,
+                type_id,
+                owner,
+                rx,
+                ry,
+                0,
+                anchor_level,
+                rules,
+                Some(rules.overlay_registry()),
+            ) && self
+                .entities()
+                .get(spawned_id)
                 .is_some_and(|e| e.is_live_on_map())
             {
+                if inherit_rank && !is_building {
+                    self.trainer_apply_initial_vet_level(spawned_id);
+                }
                 placed += 1;
                 if placed == count {
                     break;
                 }
             }
+        }
+        if is_building && placed > 0 {
+            self.houses.request_house_tech_tree_recheck(owner);
+            Self::invalidate_house_power(&self.houses, &mut self.power_states, owner, true);
         }
         // Even a refused Unlimbo can have consumed a constructor RNG draw and an ID.
         // Keep the attempt in the replay when the command placed fewer than requested.

@@ -880,3 +880,142 @@ fn a_per_building_launch_keeps_two_peers_in_step() {
     }
     assert_eq!(sender.state_hash(), receiver.state_hash());
 }
+
+#[test]
+fn phase3_r16_banked_charge_rejects_stale_provider_and_empty_transition_clears_ready() {
+    let rules = rules();
+    let (mut sim, s1, s2) = two_charged_silos(&rules);
+    let owner = sim.interner.get(OWNER).unwrap();
+    let nuke_id = sim.interner.get("NukeSpecial").unwrap();
+
+    // 1) Even with stored_charges > 0, a stale/destroyed building ID must be
+    //    rejected by both is_building_ready and focus_ready_building_for_fire,
+    //    while a live tracked provider passes.
+    {
+        let inst = sim.super_weapons.instance_mut(&owner, &nuke_id).unwrap();
+        inst.stored_charges = 1;
+        assert!(inst.is_building_ready(s1));
+        assert!(inst.is_building_ready(s2));
+        assert!(!inst.is_building_ready(999_999));
+        assert!(!inst.focus_ready_building_for_fire(999_999, 10));
+        assert!(inst.focus_ready_building_for_fire(s2, 10));
+    }
+
+    // 2) Transitioning through an empty provider list clears the lost provider's
+    //    ready shot so a later replacement building does not inherit it.
+    {
+        let inst = sim.super_weapons.instance_mut(&owner, &nuke_id).unwrap();
+        inst.stored_charges = 0;
+        inst.set_providers_for_test(&[s1], 100, 10);
+        inst.is_ready = true;
+        inst.set_providers_for_test(&[], 100, 11);
+        assert!(
+            !inst.is_ready,
+            "losing the last tracked provider must clear is_ready immediately"
+        );
+        inst.set_providers_for_test(&[888_888], 100, 12);
+        assert!(
+            !inst.is_ready && !inst.is_building_ready(888_888),
+            "replacement provider built after empty set must not inherit dead provider's ready shot"
+        );
+    }
+}
+
+#[test]
+fn phase4_lookback_unpreferred_ready_secondary_silo_focuses_without_duplicate_and_alerts() {
+    let rules = rules();
+    let (mut sim, s1, s2) = two_charged_silos(&rules);
+    let owner = sim.interner.get(OWNER).unwrap();
+    let nuke_id = sim.interner.get("NukeSpecial").unwrap();
+    let recharge = rules
+        .super_weapon("NukeSpecial")
+        .unwrap()
+        .recharge_time_frames;
+
+    // 1) SW-1: s1 (charge_owner) is still recharging while s2 (building_charges) is ready.
+    //    Firing with `preferred_building == None` must focus and fire s2, leaving s1 untouched
+    //    and refusing a second immediate shot (no free duplicate!).
+    {
+        let inst = super_of_mut(&mut sim, "NukeSpecial");
+        assert_eq!(inst.charge_owner(), Some(s1));
+        inst.is_ready = false;
+        inst.store_charge_frames(200, 0);
+        assert_eq!(inst.building_charges[0].building, s2);
+        inst.building_charges[0].left = 0;
+    }
+    assert!(sim.place_super_weapon(
+        &rules,
+        owner,
+        nuke_id,
+        None,
+        (24, 24),
+        None,
+        &mut Default::default(),
+    ));
+    assert_eq!(
+        sim.entities().get(s2).unwrap().mission.current().known(),
+        Some(crate::sim::mission::MissionType::Missile),
+        "ready secondary silo s2 must fire"
+    );
+    assert_ne!(
+        sim.entities().get(s1).unwrap().mission.current().known(),
+        Some(crate::sim::mission::MissionType::Missile),
+        "recharging primary silo s1 must not fire"
+    );
+    assert!(
+        !sim.place_super_weapon(
+            &rules,
+            owner,
+            nuke_id,
+            None,
+            (24, 24),
+            None,
+            &mut Default::default(),
+        ),
+        "second immediate shot must be refused once the sole ready silo s2 fired"
+    );
+
+    // 2) SW-2: With both silos ready, firing the first shot clears `is_ready` immediately
+    //    (so Ares SWDefendAgainst does not treat it as aborted), while a same-frame second
+    //    formation salvo shot still fires s2 via `has_promoted_ready_building_charge`.
+    let (mut sim2, a1, a2) = two_charged_silos(&rules);
+    let owner2 = sim2.interner.get(OWNER).unwrap();
+    let nuke_id2 = sim2.interner.get("NukeSpecial").unwrap();
+    assert!(sim2.place_super_weapon(
+        &rules,
+        owner2,
+        nuke_id2,
+        None,
+        (20, 20),
+        None,
+        &mut Default::default(),
+    ));
+    assert!(
+        !super_of(&sim2, "NukeSpecial").is_ready,
+        "is_ready must be false right after first multi-silo launch so Ares defense alerts run"
+    );
+    assert!(
+        sim2.place_super_weapon(
+            &rules,
+            owner2,
+            nuke_id2,
+            None,
+            (24, 24),
+            None,
+            &mut Default::default(),
+        ),
+        "same-frame second salvo shot from promoted ready silo must still succeed"
+    );
+    assert_eq!(
+        sim2.entities().get(a1).unwrap().mission.current().known(),
+        Some(crate::sim::mission::MissionType::Missile)
+    );
+    assert_eq!(
+        sim2.entities().get(a2).unwrap().mission.current().known(),
+        Some(crate::sim::mission::MissionType::Missile)
+    );
+    assert_eq!(
+        super_of(&sim2, "NukeSpecial").charge_remaining(0),
+        recharge
+    );
+}

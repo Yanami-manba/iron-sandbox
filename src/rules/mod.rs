@@ -1,3 +1,4 @@
+// Modified for IronSandbox (2026-12-17) — GPLv3-only
 //! Game data parsed from the retail YR INI files, and the reference for how gamemd reads them.
 //!
 //! ## Retail INI data
@@ -312,6 +313,7 @@ pub mod rule_policy;
 pub mod rules_type_references;
 pub mod ruleset;
 pub mod shp_vehicle_sequence;
+pub mod base_tech_manifest;
 pub mod skirmish_colors;
 pub mod smudge_type;
 pub mod sound_ini;

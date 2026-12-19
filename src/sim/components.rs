@@ -1,3 +1,4 @@
+// Modified for IronSandbox (2026-12-17) — GPLv3-only
 //! Shared data structs used as fields of GameEntity and components.rs.
 //!
 //! These are plain data types with no behavior. Game logic lives in systems
@@ -727,10 +728,24 @@ impl FootSpeedState {
     }
 
     /// VERA's Upgrade Crate Limit: one more Speed crate multiplies the crate
-    /// multiplier by `ratio` (`crates::effects::speed_level_ratio`).
+    /// multiplier by `ratio` (`crates::effects::speed_level_ratio`), clamped to
+    /// the 3.0x speed stack ceiling (`crates::speed::SPEED_STACK_CAP`).
     pub fn stack_speed_crate(&mut self, ratio: f64) {
-        let value = f64::from_bits(self.crate_multiplier.bits()) * ratio;
+        const SPEED_STACK_CAP: f64 = 3.0;
+        let cur = f64::from_bits(self.crate_multiplier.bits());
+        let cap = cur.max(SPEED_STACK_CAP);
+        let value = (cur * ratio).clamp(0.1, cap);
         self.crate_multiplier = crate::util::native_x87::NativeF64Bits::from_bits(value.to_bits());
+    }
+
+    /// Offline trainer fixed-tier Speed crate buff: raises `crate_multiplier` to at least `target` (non-stacking).
+    pub fn apply_trainer_speed_floor(&mut self, target: f64) -> bool {
+        let cur = f64::from_bits(self.crate_multiplier.bits());
+        if cur >= target {
+            return false;
+        }
+        self.crate_multiplier = crate::util::native_x87::NativeF64Bits::from_bits(target.to_bits());
+        true
     }
 }
 

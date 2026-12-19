@@ -56,6 +56,23 @@ pub(super) enum StageKind {
 }
 
 impl StageKind {
+    const COUNT: usize = 10;
+
+    const fn index(self) -> usize {
+        match self {
+            Self::Ordinary => 0,
+            Self::OpaqueBody => 1,
+            Self::Packed => 2,
+            Self::PackedAlone => 3,
+            Self::TranslucentShp => 4,
+            Self::EditReadOnly => 5,
+            Self::EditReadWrite => 6,
+            Self::DepthTested => 7,
+            Self::Light => 8,
+            Self::Lines => 9,
+        }
+    }
+
     /// Whether `next` may share a stage with an earlier draw it overlaps.
     fn composes_in_order(self, next: Self) -> bool {
         matches!(
@@ -77,6 +94,22 @@ impl StageKind {
         (self == next && self != Self::PackedAlone) || self.composes_in_order(next)
     }
 
+    /// Bitmask of existing stage kinds that `self` (as `next`) can join.
+    const fn joinable_existing_mask(self) -> u16 {
+        match self {
+            Self::Ordinary => (1 << 0) | (1 << 1),
+            Self::OpaqueBody => (1 << 0) | (1 << 1) | (1 << 7),
+            Self::Packed => 1 << 2,
+            Self::PackedAlone => 0,
+            Self::TranslucentShp => 1 << 4,
+            Self::EditReadOnly => 1 << 5,
+            Self::EditReadWrite => 1 << 6,
+            Self::DepthTested => (1 << 1) | (1 << 7),
+            Self::Light => 1 << 8,
+            Self::Lines => 1 << 9,
+        }
+    }
+
     /// The kind of a stage of this kind once a `next` draw has joined it: an
     /// opaque body takes on what it shares a stage with.
     fn joined(self, next: Self) -> Self {
@@ -93,29 +126,80 @@ pub(super) struct ObjectStages<T> {
     grid: Vec<u32>,
     touched: Vec<usize>,
     stages: Vec<(StageKind, Vec<T>)>,
+    /// Highest stage index currently holding each `StageKind` (`usize::MAX` if none),
+    /// enabling O(1) rejection when no joinable stage exists at or after `first`.
+    max_stage_by_kind: [usize; StageKind::COUNT],
+    /// When enabled (`MassBattleFastRender`), skip 8x8 tile-grid tracking while
+    /// all planned items are `StageKind::Ordinary`, falling back seamlessly if
+    /// a non-ordinary stage (e.g. a warping unit) arrives mid-layer.
+    fast_ordinary_only: bool,
+    /// Whether stage 0 currently holds untracked `StageKind::Ordinary` items.
+    untracked_ordinary_stage: bool,
 }
 
 impl<T> ObjectStages<T> {
+    #[cfg(test)]
     pub(super) fn new(size: [u32; 2]) -> Self {
+        Self::with_grid(size, Vec::new())
+    }
+
+    /// Reuse a caller-owned zeroed tile-grid buffer (sizing on mismatch) so
+    /// Display passes avoid allocating and zeroing ~130 KiB per layer.
+    pub(super) fn with_grid(size: [u32; 2], mut grid: Vec<u32>) -> Self {
         let columns = size[0].div_ceil(TILE).max(1);
         let rows = size[1].div_ceil(TILE).max(1);
+        let needed = (columns * rows) as usize;
+        if grid.len() != needed {
+            grid.clear();
+            grid.resize(needed, 0);
+        }
         Self {
             columns,
             rows,
-            grid: vec![0; (columns * rows) as usize],
+            grid,
             touched: Vec::new(),
             stages: Vec::new(),
+            max_stage_by_kind: [usize::MAX; StageKind::COUNT],
+            fast_ordinary_only: false,
+            untracked_ordinary_stage: false,
         }
+    }
+
+    /// Enable the O(1) untracked-ordinary fast path for `MassBattleFastRender`.
+    pub(super) fn set_fast_ordinary_only(&mut self, enabled: bool) {
+        self.fast_ordinary_only = enabled;
+    }
+
+    /// Clear any touched tiles and hand the zeroed grid buffer back to the caller.
+    pub(super) fn into_grid(mut self) -> Vec<u32> {
+        for cell in self.touched.drain(..) {
+            self.grid[cell] = 0;
+        }
+        self.grid
     }
 
     /// Place one draw whose colour/Z reads and writes stay inside `rect`
     /// (`[x, y, width, height]` in attachment pixels, non-empty).
     pub(super) fn push(&mut self, kind: StageKind, rect: [u32; 4], item: T) {
+        if self.fast_ordinary_only
+            && kind == StageKind::Ordinary
+            && (self.stages.is_empty()
+                || (self.stages.len() == 1 && self.untracked_ordinary_stage))
+        {
+            if self.stages.is_empty() {
+                self.stages.push((StageKind::Ordinary, Vec::new()));
+                self.max_stage_by_kind[StageKind::Ordinary.index()] = 0;
+            }
+            self.untracked_ordinary_stage = true;
+            self.stages[0].1.push(item);
+            return;
+        }
         let [x0, y0, x1, y1] = self.tiles(rect);
         let mut first = 0;
         for ty in y0..=y1 {
+            let row_base = (ty * self.columns) as usize;
             for tx in x0..=x1 {
-                let above = self.grid[(ty * self.columns + tx) as usize] as usize;
+                let above = self.grid[row_base + tx as usize] as usize;
                 if above != 0 {
                     let stage = above - 1;
                     let after = if self.stages[stage].0.composes_in_order(kind) {
@@ -123,27 +207,59 @@ impl<T> ObjectStages<T> {
                     } else {
                         stage + 1
                     };
-                    first = first.max(after);
+                    if after > first {
+                        first = after;
+                    }
                 }
             }
         }
-        let stage = match (first..self.stages.len()).find(|&s| self.stages[s].0.joins(kind)) {
-            Some(stage) => stage,
-            None => {
-                self.stages.push((kind, Vec::new()));
-                self.stages.len() - 1
+        if self.untracked_ordinary_stage && kind != StageKind::Ordinary && first == 0 {
+            first = 1;
+        }
+        // O(1) check: if no joinable stage kind has any stage >= `first`, skip
+        // scanning `self.stages[first..]`.
+        let mut can_join_existing = false;
+        let mut mask = kind.joinable_existing_mask();
+        while mask != 0 {
+            let k = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            let max_s = self.max_stage_by_kind[k];
+            if max_s != usize::MAX && max_s >= first {
+                can_join_existing = true;
+                break;
             }
+        }
+        let stage = if can_join_existing {
+            match (first..self.stages.len()).find(|&s| self.stages[s].0.joins(kind)) {
+                Some(stage) => stage,
+                None => {
+                    self.stages.push((kind, Vec::new()));
+                    self.stages.len() - 1
+                }
+            }
+        } else {
+            self.stages.push((kind, Vec::new()));
+            self.stages.len() - 1
         };
-        self.stages[stage].0 = self.stages[stage].0.joined(kind);
+        let new_kind = self.stages[stage].0.joined(kind);
+        self.stages[stage].0 = new_kind;
+        let k_idx = new_kind.index();
+        if self.max_stage_by_kind[k_idx] == usize::MAX || stage > self.max_stage_by_kind[k_idx] {
+            self.max_stage_by_kind[k_idx] = stage;
+        }
         self.stages[stage].1.push(item);
         let mark = stage as u32 + 1;
         for ty in y0..=y1 {
+            let row_base = (ty * self.columns) as usize;
             for tx in x0..=x1 {
-                let cell = (ty * self.columns + tx) as usize;
-                if self.grid[cell] == 0 {
+                let cell = row_base + tx as usize;
+                let prev = self.grid[cell];
+                if prev == 0 {
                     self.touched.push(cell);
                 }
-                self.grid[cell] = self.grid[cell].max(mark);
+                if mark > prev {
+                    self.grid[cell] = mark;
+                }
             }
         }
     }
@@ -153,6 +269,8 @@ impl<T> ObjectStages<T> {
         for cell in self.touched.drain(..) {
             self.grid[cell] = 0;
         }
+        self.max_stage_by_kind = [usize::MAX; StageKind::COUNT];
+        self.untracked_ordinary_stage = false;
         std::mem::take(&mut self.stages)
     }
 
@@ -323,6 +441,151 @@ mod tests {
                 (StageKind::Packed, vec![5]),
                 (smoke, vec![6]),
             ]
+        );
+    }
+
+    #[test]
+    fn fast_ordinary_only_skips_tile_grid_until_non_ordinary_arrives() {
+        let mut plan = ObjectStages::new([64, 64]);
+        plan.set_fast_ordinary_only(true);
+        plan.push(StageKind::Ordinary, [0, 0, 16, 16], 0);
+        plan.push(StageKind::Ordinary, [4, 4, 16, 16], 1);
+        assert!(
+            plan.touched.is_empty(),
+            "pure ordinary fast path must not touch the 8x8 tile grid"
+        );
+        // A rare warp arrives: must land after stage 0, and any subsequent
+        // ordinary item overlapping it must land after the warp while a
+        // disjoint ordinary item still joins stage 0.
+        plan.push(StageKind::PackedAlone, [8, 8, 16, 16], 2);
+        plan.push(StageKind::Ordinary, [10, 10, 8, 8], 3);
+        plan.push(StageKind::Ordinary, [48, 48, 8, 8], 4);
+        assert_eq!(
+            stage_items(&mut plan),
+            [
+                (StageKind::Ordinary, vec![0, 1, 4]),
+                (StageKind::PackedAlone, vec![2]),
+                (StageKind::Ordinary, vec![3]),
+            ]
+        );
+    }
+
+    /// Synthetic 3,500-entity massive battle benchmark measuring `ObjectStages`
+    /// stage splits, estimated render passes, and CPU planning time.
+    #[test]
+    fn mass_battle_3500_entity_object_stages_benchmark() {
+        use std::time::Instant;
+
+        let size = [1600u32, 900u32];
+        let mut seed = 0xDEAD_BEEFu32;
+        let mut next = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            seed
+        };
+
+        // Generate 3,500 Y-sorted overlapping battle entities across 6 dense fronts:
+        // ~35% Ordinary (voxel tanks / status), ~25% OpaqueBody (SHP infantry/buildings),
+        // ~18% DepthTested (Z-tested shadows/terrain), ~17% TranslucentShp (smoke/explosions),
+        // ~3% Packed (no-Z anim shadows / cloaked units), ~2% Light (combat lights).
+        let mut draws: Vec<(u32, StageKind, [u32; 4])> = Vec::with_capacity(3500);
+        for _ in 0..3500 {
+            let front = next() % 6;
+            let cx = 240 + (front % 3) * 520;
+            let cy = 220 + (front / 3) * 420;
+            let x = (cx + (next() % 340)).saturating_sub(170).min(size[0] - 64);
+            let y = (cy + (next() % 260)).saturating_sub(130).min(size[1] - 64);
+            let r = next() % 100;
+            let (kind, w, h) = if r < 35 {
+                (StageKind::Ordinary, 40 + next() % 24, 36 + next() % 24)
+            } else if r < 60 {
+                (StageKind::OpaqueBody, 28 + next() % 36, 32 + next() % 36)
+            } else if r < 78 {
+                (StageKind::DepthTested, 36 + next() % 28, 24 + next() % 20)
+            } else if r < 95 {
+                (StageKind::TranslucentShp, 32 + next() % 48, 32 + next() % 48)
+            } else if r < 98 {
+                (StageKind::Packed, 36 + next() % 28, 36 + next() % 28)
+            } else {
+                (StageKind::Light, 96, 64)
+            };
+            draws.push((y, kind, [x, y, w, h]));
+        }
+        // Native Ground Layer 2 is sorted back-to-front by Y.
+        draws.sort_by_key(|d| d.0);
+
+        let iters = 10;
+        let t0 = Instant::now();
+        let mut last_stages = Vec::new();
+        let mut grid = Vec::new();
+        for _ in 0..iters {
+            let mut plan = ObjectStages::with_grid(size, grid);
+            for (idx, &(_, kind, rect)) in draws.iter().enumerate() {
+                plan.push(kind, rect, idx as u32);
+            }
+            last_stages = plan.take();
+            grid = plan.into_grid();
+        }
+        let cpu_ms = t0.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+
+        let mut ordinary = 0usize;
+        let mut depth_tested = 0usize;
+        let mut translucent = 0usize;
+        let mut packed = 0usize;
+        let mut light = 0usize;
+        let mut est_passes = 0usize;
+        let mut tail_pending = false;
+        for (kind, items) in &last_stages {
+            let folds = matches!(kind, StageKind::Ordinary | StageKind::OpaqueBody);
+            if !folds && tail_pending {
+                est_passes += 1;
+            }
+            match kind {
+                StageKind::Ordinary | StageKind::OpaqueBody => {
+                    ordinary += 1;
+                    est_passes += 1;
+                    tail_pending = false;
+                }
+                StageKind::DepthTested => {
+                    depth_tested += 1;
+                    // 1 depth pass + 1 shadow words snapshot + 1 tail resolve
+                    est_passes += 2;
+                    tail_pending = true;
+                }
+                StageKind::TranslucentShp => {
+                    translucent += 1;
+                    // Minimum 1 wave (snapshot + tail); real multi-atlas/zoomed splits multiply this
+                    est_passes += 1;
+                    tail_pending = true;
+                }
+                StageKind::Packed | StageKind::PackedAlone => {
+                    packed += 1;
+                    let waves = items.len().clamp(1, 4);
+                    est_passes += waves * 2 - 1;
+                    tail_pending = true;
+                }
+                StageKind::Light => {
+                    light += 1;
+                    est_passes += 1;
+                    tail_pending = false;
+                }
+                _ => {
+                    est_passes += 2;
+                    tail_pending = false;
+                }
+            }
+        }
+        if tail_pending {
+            est_passes += 1;
+        }
+        eprintln!(
+            "[OBJECT-STAGES-BENCH 3500 entities] stages={} (ord={}, depth={}, trans={}, packed={}, light={}) | min_est_passes={} | cpu_plan={cpu_ms:.3}ms",
+            last_stages.len(),
+            ordinary,
+            depth_tested,
+            translucent,
+            packed,
+            light,
+            est_passes
         );
     }
 }

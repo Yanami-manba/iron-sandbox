@@ -732,7 +732,7 @@ impl SkirmishAiRowType {
             Self::Easy => ("GUI:AIEasy", "Easy"),
             Self::Normal => ("GUI:AINormal", "Normal"),
             Self::Hard => ("GUI:AIHard", "Hard"),
-            Self::Vera => ("VERA:DifficultyVera", "VERA AI"),
+            Self::Vera => ("VERA:DifficultyVera", "IronSandbox AI"),
             Self::Bot(_) => ("VERA:Bot", "Bot"),
         }
     }

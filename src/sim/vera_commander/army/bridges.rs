@@ -870,7 +870,7 @@ pub(super) fn engineer_goes(
         return true;
     };
     let Some(own) = profiles.get(engineer.type_id) else {
-        return true;
+        return false;
     };
     let fire = dangers.fire_at(profiles, own);
     let reach = reach_of(sim, profiles, engineer);

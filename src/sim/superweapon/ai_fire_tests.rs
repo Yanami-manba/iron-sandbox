@@ -805,6 +805,7 @@ fn best_rally_pick(ra2: bool, objects: &[(&str, (u16, u16))]) -> (i16, i16) {
         &sim.interner,
         &sim.production,
         &mut sim.scenario_rng,
+        &sim.house_alliances,
         &sim.houses,
         sim.map.resolved_terrain.as_ref(),
         &rules,

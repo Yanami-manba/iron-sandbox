@@ -1508,6 +1508,9 @@ pub(crate) fn spawn_anim_at_world_with_constructor(
         }
     };
     let presentation = matches!(constructor, AnimConstructorInput::Presentation);
+    if presentation && substrate.anims.should_throttle_presentation_anim() {
+        return Err(AnimSpawnError::Throttled);
+    }
     let local = presentation || matches!(constructor, AnimConstructorInput::Local);
     // The MoveFlash alone runs in the clicking game only; a presentation
     // anim runs in every game alike, so it may name what it plays.

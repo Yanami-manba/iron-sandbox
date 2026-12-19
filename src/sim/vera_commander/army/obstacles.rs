@@ -120,6 +120,15 @@ impl<'a> StructureAvoidance<'a> {
         }
     }
 
+    /// True when `unit_id` currently has neither a navigation destination (`NavCom`)
+    /// nor an active combat target (`TarCom`), indicating a lingering `MissionType::Move`
+    /// is stranded and eligible for a rate-limited commander retry.
+    pub(crate) fn unit_move_is_stranded(&self, unit_id: u64) -> bool {
+        self.entities.get(unit_id).is_some_and(|u| {
+            u.navigation.nav_com().is_none() && u.attack_target.target().is_none()
+        })
+    }
+
     fn is_live_passive_structure(&self, entity_id: u64) -> bool {
         let Some(target) = self.entities.get(entity_id) else {
             return false;
@@ -130,10 +139,13 @@ impl<'a> StructureAvoidance<'a> {
                 .interner
                 .object_type(target.type_ref(), self.rules)
                 .is_some_and(|bt| bt.invisible_in_game)
-            && self
-                .houses
-                .get(&target.owner())
-                .is_some_and(|house| house.multiplay_passive())
+            && self.houses.get(&target.owner()).is_some_and(|house| {
+                super::super::view::Relations::house_is_effective_passive(
+                    house,
+                    self.interner,
+                    self.rules,
+                )
+            })
     }
 
     /// Classify whether `(x, y)` holds a known blocking ground structure for
@@ -161,10 +173,13 @@ impl<'a> StructureAvoidance<'a> {
             }) {
                 continue;
             }
-            let passive = self
-                .houses
-                .get(&building.owner())
-                .is_some_and(|house| house.multiplay_passive());
+            let passive = self.houses.get(&building.owner()).is_some_and(|house| {
+                super::super::view::Relations::house_is_effective_passive(
+                    house,
+                    self.interner,
+                    self.rules,
+                )
+            });
             let allied = !passive
                 && (building.owner() == owner
                     || self

@@ -1,0 +1,52 @@
+====================================================================
+  IronSandbox（钢铁沙盒）v1.1.0 使用说明
+====================================================================
+
+【非官方声明与反馈说明 / Unofficial Fork Notice】
+- [中文] 本项目是基于 VERA20K 的非官方纯单机分支，并非原版 gamemd.exe / Syringe，与 VERA20K 官方团队、Electronic Arts Inc. (EA) 及 Speeder & Mentalmeisters（《心灵终结 Mental Omega》，https://mentalomega.com）等模组制作组均无隶属或背书关系。如使用本程序打开《心灵终结》(Mental Omega)，启动器会弹出中英文双语《用户须知》提示；游玩中遇到的任何 Bug 请勿提交给 MO 制作组或 VERA20K 上游，请直接在本仓库反馈：https://github.com/Yanami-manba/iron-sandbox/issues
+- [EN] IronSandbox is an unofficial single-player fork of VERA20K (not gamemd.exe / Syringe) and is not affiliated with or endorsed by VERA20K official, Electronic Arts (EA), or Speeder & Mentalmeisters (Mental Omega, https://mentalomega.com). Opening Mental Omega displays a friendly bilingual User Notice. Please do not report bugs encountered via IronSandbox to the MO team or VERA20K upstream—report issues at: https://github.com/Yanami-manba/iron-sandbox/issues
+
+【零、快速上手】
+1. 本压缩包不包含任何商业游戏或第三方模组素材（无 .mix、贴图、图标、音频、地图或第三方规则文件），仅只读加载你本机已有的原版《红色警戒 2：尤里的复仇》或遵循 Ares / Phobos 规范的本地三/四阵营目录。
+2. 请解压到独立文件夹（支持中文路径和空格路径，请勿解压到游戏原目录内）。所有配置（VERA.INI）、日志（logs/）、存档（saves/）与自定义配装（commander_armory.json）均写入钢铁沙盒自身目录，不修改游戏原目录。
+3. 双击运行 `双击启动_钢铁沙盒.bat`（仅支持 Windows 10 / 11 64 位）：
+   - 首次运行会自动弹出目录选择框，选中本机游戏根目录（含 ra2.mix + ra2md.mix 或 gamemd.exe）即可启动；
+   - 核显或老设备如帧率偏低，可运行 `切换画质与核显兼容模式.bat` 选 `[4]`；
+   - 如需切换游玩其他本地游戏或模组目录，运行 `重新选择游戏目录.bat`。
+4. 因扩展了 240 阵营位图与超武蓄能存档，本分支生成的 `.sav` 存档与回放与上游 VERA20K 官方版本不互通。
+5. 本项目由维护者免费开源发布（GPLv3），不建议任何付费搬运或捆绑售卖行为（本声明不限制 GPLv3 授予的任何权利）。个人开源构建未购买商业签名，若出现 Windows SmartScreen 提示，建议先核对官方仓库 SHA-256 后再点“更多信息 -> 仍要运行”。
+
+【一、单机沙盒控制台（Ctrl + Alt + C）】
+- 默认已开启控制台快捷键（SkirmishCheats=yes）：进入单人战役或单人遭遇战后，直接按 `Ctrl + Alt + C`（或点击右上角按钮）即可打开中文控制台。
+- 所有影响原版平衡的作弊项（无限金钱/电力、秒造、无敌、不可训练单位升星、军械库改装等）开局默认关闭，不会自动加载 `commander_armory.json`，需玩家在面板中手动勾选启用。
+- 单机默认启用的基础优化：
+  * AI 自动识别 `ParentCountry=` 派生中立平民阵营、排除可占领科技建筑误判主基地、盟友基地集结点避让、海军 25 格战列线散开、先建宿主再挂 `PowersUpBuilding=` 插件并遵守 `RequiredHouses`/`BuildLimit`；
+  * 战役 `TAction 42` 防 EMP 软锁、最高 240 阵营错峰调度、多核弹井独立冷却、滚轮 `0.2x` 远距视野缩放与超武蓄能存档。
+
+【二、外置 AI 战术表（profiles/*.toml）】
+- 钢铁沙盒目录下的 `profiles/` 文件夹支持加载明文 TOML 战术权重表；发行包仅随附原版示例 `profiles/yr_example.toml`（40 套通用示例，不含第三方模组单位 ID）。
+- 表头支持通过 `require_all_types = [...]` 按当前加载规则自动匹配（不匹配时静默跳过），激活后可在 `Ctrl+Alt+C` -> `辅助AI` 的 2x5 战术矩阵中选用。可直接用记事本编辑或放入自定义 `.toml` 文件，重启游戏生效。
+
+【三、控制台五大分区速览】
+1. 【综合修改】资金、无限电力、地图全开、随处建造、无视建造上限、无限矿脉、经济倍率、游戏变速、建造速度、超时空出厂、产线循环、废墟可建、空军免返航、射速/火力/回血倍率、超限晋升（Lv.0–Lv.5）、选中单位快捷操作与编队自动补兵。
+2. 【科技军械】反射当前规则解锁跨阵营科技、战役临时解锁科技、指挥官军械库蓝图改装。
+3. 【词条突变】护盾/防心控/亡语铁幕、11 项敌方高难突变因子、战场补给与潮汐事件、战役关键目标免伤保护、录制选中部队为 AI 自定义编队、战役一键通关；单人遭遇战玩家阵营下拉框底部可选【观察者】（局内按 `Alt+A` 切换外交关系色）。
+4. 【辅助AI】友方辅助 / 敌方增援 / 独立混战三种归属、40 套战术预设与引擎自动科技/兵种推导、点图投放 `[F7]`（按住 `Shift` 批量投放）、4 档节奏、最多 8 个战术信标与战机对空拦截。
+5. 【刷兵超武】读取 `.csf` 中文名搜索刷兵、三阵营独立超武冷却倍率、超武蓄能库（3/5/10/99 发可存档）与 `Shift+拖动` 阵型轰炸。
+
+【四、常用快捷键（控制台顶部“全局热键”默认已开启；设为关可恢复原版/VERA 默认键位）】
+- Ctrl+Alt+C     : 打开/关闭单机沙盒控制台
+- Ctrl+Alt+F / G : 引擎内置性能统计面板 / 线程与 Tick 耗时明细
+- F6 / F7        : 基地旁 / 点图投放动态 AI（F7 按住 Shift 可连续或拖拽批量投放）
+- F8 / F9        : 切换辅助 AI 姿态 / 给辅助 AI 拨款
+- F10 / F11      : 废墟可建开关 / 切换己方建造速度档位
+- Ctrl+Alt+1/2/3 : 对地进攻信标 / 固守集结信标 / 清空全部信标
+- Ctrl+Alt+S / R : 辅助 AI 超武齐射 / 征调辅助 AI 前线部队
+- Ctrl+Alt+Q / E : 全选空闲战力 / 全选采矿车
+- Ctrl+Alt+H/V/I : 选中满血 / 选中晋升一级 / 选中套铁幕
+- Ctrl+Alt+M/T/B : 己方资金 +50,000 / 点图瞬移选中 / 超时空召回基地
+
+【五、开源协议与反馈】
+- 遵循 GNU GPLv3，详见同目录 `开源协议与致谢.txt`、`LEGAL.md`、`LICENSE-GPL`、`LICENSES/Ares.txt` 与 `LICENSES/KratosPP.txt`。
+- 源码仓库：https://github.com/Yanami-manba/iron-sandbox （Tag `v1.1.0`）
+- 问题反馈：https://github.com/Yanami-manba/iron-sandbox/issues

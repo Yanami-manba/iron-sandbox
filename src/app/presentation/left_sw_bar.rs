@@ -1,3 +1,4 @@
+// Modified for IronSandbox (2026-12-17) — GPLv3-only
 //! Presentation & projection owner for the experimental C&C 3-style Left
 //! Support Powers & Superweapons Sidebar (`[VERA] LeftSupportPowerBar=yes`).
 //!
@@ -247,8 +248,8 @@ pub(crate) fn expand_views_one_building_per_slot(
                 let mut slot_view = view.clone();
                 slot_view.progress = shot.progress;
                 slot_view.display = shot.display;
-                slot_view.is_ready = shot.is_ready;
-                slot_view.can_fire = shot.is_ready && view.can_fire;
+                slot_view.is_ready = shot.is_ready || view.stored_charges > 0;
+                slot_view.can_fire = (shot.is_ready || view.stored_charges > 0) && view.can_fire;
                 inputs.push(LeftSwSlotInput {
                     type_id: section.to_owned(),
                     display_name: display_name.clone(),
@@ -302,18 +303,8 @@ fn zone_header_title(category: LeftSwCategory, count: usize) -> String {
     }
 }
 
-fn collapsed_pill_title(total_count: usize, ready_count: usize) -> String {
-    if ready_count > 0 {
-        format!(
-            "{} {} · {} {} >>",
-            crate::i18n::tr("VERA:LeftSwPill"),
-            total_count,
-            crate::i18n::tr("VERA:LeftSwReadyShort"),
-            ready_count
-        )
-    } else {
-        format!("{} {} >>", crate::i18n::tr("VERA:LeftSwPill"), total_count)
-    }
+fn collapsed_pill_title(total_count: usize, _ready_count: usize) -> String {
+    format!("SW {total_count} >>")
 }
 
 /// Plan the Left Support Powers bar for the current sidebar refresh, returning
@@ -380,9 +371,9 @@ pub(crate) fn plan(
     let ready_count = slot_inputs.iter().filter(|s| s.is_ready).count();
     let min_pill_w = params
         .font
-        .text_width(&collapsed_pill_title(slot_inputs.len(), ready_count.max(1)))
+        .text_width(&collapsed_pill_title(slot_inputs.len(), ready_count))
         as f32
-        + (16.0 * ui_scale).round();
+        + (10.0 * ui_scale).round();
 
     let layout = compute_layout(&LeftSwBarInputs {
         enabled: true,
@@ -437,7 +428,9 @@ pub(crate) fn refresh_draw_state(
     let mut ready_support = 0usize;
     let mut ready_super = 0usize;
     if bar.entries.is_empty() {
-        // Collapsed pill: recompute live ready count directly from active views.
+        // Collapsed pill: recompute live ready shot count directly from active views
+        // (using `ready_shots` so banked `stored_charges` are counted consistently
+        // with the expanded bar and never drop to 0 when all silos are recharging).
         for view in &views {
             if !view.ares_show_cameo {
                 continue;
@@ -446,17 +439,14 @@ pub(crate) fn refresh_draw_state(
             if rules.super_weapon(section).is_none() {
                 continue;
             }
-            if view.building_shots.len() >= 2 {
-                if view.can_fire {
-                    ready_total += view.building_shots.iter().filter(|s| s.is_ready).count();
-                }
-            } else if view.can_fire {
-                ready_total += 1;
+            if view.can_fire {
+                ready_total += view.ready_shots.max(1);
             }
         }
         bar.layout.ready_count = ready_total;
         return;
     }
+    let mut counted_types: HashSet<InternedId> = HashSet::new();
     for entry in &mut bar.entries {
         let Some(live) = views.iter().find(|view| {
             sim.interner()
@@ -472,17 +462,18 @@ pub(crate) fn refresh_draw_state(
             let mut slot_view = live.clone();
             slot_view.progress = shot.progress;
             slot_view.display = shot.display;
-            slot_view.is_ready = shot.is_ready;
-            slot_view.can_fire = shot.is_ready && live.can_fire;
+            slot_view.is_ready = shot.is_ready || live.stored_charges > 0;
+            slot_view.can_fire = (shot.is_ready || live.stored_charges > 0) && live.can_fire;
             entry.view = slot_view;
         } else {
             entry.view = live.clone();
         }
-        if entry.view.can_fire {
-            ready_total += 1;
+        if live.can_fire && counted_types.insert(live.type_id) {
+            let shots = live.ready_shots.max(1);
+            ready_total += shots;
             match entry.category {
-                LeftSwCategory::TacticalSupport => ready_support += 1,
-                LeftSwCategory::LargeSuperweapon => ready_super += 1,
+                LeftSwCategory::TacticalSupport => ready_support += shots,
+                LeftSwCategory::LargeSuperweapon => ready_super += shots,
             }
         }
     }
@@ -919,8 +910,9 @@ pub(crate) fn build_instances(
                 }
 
                 // Multi-silo `#1..#N` badge in bottom-right corner (opt-in, default off).
-                if bar.show_silo_numbers
-                    && let Some(silo_idx) = entry.silo_index
+                let has_silo_badge = bar.show_silo_numbers && entry.silo_index.is_some();
+                if let Some(silo_idx) = entry.silo_index
+                    && bar.show_silo_numbers
                 {
                     let tag = format!("#{silo_idx}");
                     let badge_h = (font.cell_height() + 2.0).min(slot.h * 0.45);
@@ -950,6 +942,52 @@ pub(crate) fn build_instances(
                         } else {
                             pal.text_main
                         },
+                        DEPTH_BADGE_TEXT,
+                    );
+                }
+
+                // Stockpile `×N` badge (`超武蓄能库`) when `stored_charges > 0`.
+                // Placed in bottom-right (or bottom-left if `#1` silo badge occupies bottom-right).
+                if entry.view.stored_charges > 0
+                    && (entry.silo_index.is_none() || entry.silo_index == Some(1))
+                {
+                    let tag = format!("×{}", entry.view.stored_charges);
+                    let badge_h = (font.cell_height() + 2.0).min(slot.h * 0.45);
+                    let badge_w = ((font.text_width(&tag) as f32) + 6.0).clamp(18.0, slot.w * 0.72);
+                    let badge_x = if has_silo_badge {
+                        slot.x + 1.0
+                    } else {
+                        slot.x + slot.w - badge_w - 1.0
+                    };
+                    let badge_rect = Rect {
+                        x: badge_x,
+                        y: slot.y + slot.h - badge_h - 1.0,
+                        w: badge_w,
+                        h: badge_h,
+                    };
+                    draw_box(
+                        &mut huds.badges,
+                        badge_rect,
+                        camera,
+                        pal.badge_bg,
+                        0.92,
+                        DEPTH_BADGE,
+                    );
+                    draw_border(
+                        &mut huds.badges,
+                        badge_rect,
+                        camera,
+                        pal.ready_glow,
+                        1.0,
+                        DEPTH_BADGE,
+                    );
+                    draw_centered_text(
+                        &mut huds.badges,
+                        font,
+                        badge_rect,
+                        camera,
+                        &tag,
+                        [1.0, 0.92, 0.32],
                         DEPTH_BADGE_TEXT,
                     );
                 }
@@ -1024,6 +1062,7 @@ mod tests {
                 constraints_blocked: false,
                 ares_refusal: None,
                 ready_shots: 1,
+                stored_charges: 0,
                 building_shots: Vec::new(),
                 ares_show_cameo: true,
             },
@@ -1045,6 +1084,7 @@ mod tests {
                 constraints_blocked: false,
                 ares_refusal: None,
                 ready_shots: 2,
+                stored_charges: 0,
                 building_shots: vec![
                     SuperWeaponBuildingShot {
                         building_id: 101,
@@ -1177,6 +1217,7 @@ mod tests {
             constraints_blocked: false,
             ares_refusal: None,
             ready_shots: 2,
+            stored_charges: 0,
             building_shots: vec![
                 SuperWeaponBuildingShot {
                     building_id: 201,
@@ -1235,6 +1276,7 @@ mod tests {
             constraints_blocked: false,
             ares_refusal: None,
             ready_shots: 1,
+            stored_charges: 0,
             building_shots: Vec::new(),
             ares_show_cameo,
         };
@@ -1245,5 +1287,99 @@ mod tests {
         let (slots, _) = expand_views_one_building_per_slot(&rules, &interner, None, &views);
         assert_eq!(slots.len(), 1);
         assert_eq!(slots[0].type_id, "VisibleShowCameoNo");
+    }
+
+    #[test]
+    fn stockpile_badge_renders_when_stored_charges_nonzero() {
+        let font = crate::render::bit_font::tests::make_test_font(
+            &[(u16::from('×' as u16), 6), (u16::from(b'6'), 6)],
+            8,
+        );
+        let mut interner = StringInterner::new();
+        let nuke_id = interner.intern("NukeSpecial");
+        let slot = Rect {
+            x: 8.0,
+            y: 120.0,
+            w: 60.0,
+            h: 48.0,
+        };
+        let mut bar = LeftSwBarState::default();
+        let mut layout = LeftSwBarLayout::default();
+        layout.visible = true;
+        layout.expanded = true;
+        layout.panel_rect = Rect {
+            x: 4.0,
+            y: 100.0,
+            w: 72.0,
+            h: 80.0,
+        };
+        layout.toggle_rect = Rect {
+            x: 76.0,
+            y: 100.0,
+            w: 16.0,
+            h: 24.0,
+        };
+        let entry = LeftSwRuntimeEntry {
+            type_id: "NukeSpecial".to_owned(),
+            display_name: "Nuclear Missile".to_owned(),
+            category: LeftSwCategory::LargeSuperweapon,
+            building_id: None,
+            silo_index: None,
+            rect: slot,
+            view: SuperWeaponView {
+                type_id: nuke_id,
+                use_ai_targeting: false,
+                display_name: "NukeSpecial".to_owned(),
+                progress: 0.5,
+                display: SuperWeaponDisplay {
+                    stage: 27,
+                    draw_progress: true,
+                    status: Some(SuperWeaponStatus::Ready),
+                },
+                is_ready: false,
+                is_online: true,
+                should_flash_tab: false,
+                can_fire: true,
+                can_afford: true,
+                constraints_blocked: false,
+                ares_refusal: None,
+                ready_shots: 6,
+                stored_charges: 6,
+                building_shots: Vec::new(),
+                ares_show_cameo: true,
+            },
+        };
+        bar.set_plan(layout, vec![entry], HashSet::new(), false);
+
+        let instances = build_instances(
+            &mut bar,
+            LeftSwBuildParams {
+                active: true,
+                theme: SidebarTheme::Soviet,
+                custom_side_tint: None,
+                cursor: (0.0, 0.0),
+                camera: [0.0, 0.0],
+                font: &font,
+                cameo_atlas: None,
+                gclock_frames: &[],
+                labels: CameoStatusLabels {
+                    ready: "READY",
+                    hold: "HOLD",
+                    charging: "CHARGING",
+                    active: "ACTIVE",
+                    ares: None,
+                },
+                ready_tint: [1.0, 1.0, 0.0],
+                has_darken: false,
+            },
+        );
+        assert!(
+            !instances.badge_text.is_empty(),
+            "×6 stockpile badge must emit text glyphs when stored_charges > 0"
+        );
+        assert!(
+            !instances.badge_fill.is_empty(),
+            "×6 stockpile badge must emit background pill when stored_charges > 0"
+        );
     }
 }

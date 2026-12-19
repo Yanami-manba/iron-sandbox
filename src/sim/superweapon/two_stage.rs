@@ -1,3 +1,4 @@
+// Modified for IronSandbox (2026-12-17) — GPLv3-only
 //! Saved, owner-scoped one-use selections for money-bearing two-click powers.
 //! Free retail SPECIAL_PLACE retains its native, unticketed path. Ares's
 //! ChronoSphere NoMoney/source-settings substitution defines settlement; the
@@ -23,6 +24,11 @@ impl super::SuperWeaponInstance {
             b"paid-super-selection-v1".hash(hasher);
             self.paid_sequence.hash(hasher);
             self.paid_selection.hash(hasher);
+            // Only a stockpile-admitted pending selection folds the extra
+            // bit, so ordinary paid selections keep their existing hashes.
+            if self.paid_selection.is_some() && self.paid_selection_spent_ready == Some(false) {
+                b"paid-super-selection-stockpile-v1".hash(hasher);
+            }
         }
     }
 }
@@ -173,7 +179,11 @@ impl Simulation {
             return false;
         }
         instance.paid_selection = None;
-        if instance.is_active && !instance.is_suspended {
+        // Restore only readiness the selection itself took. A selection
+        // admitted on a banked stockpile charge (readiness already clear)
+        // must not manufacture a ready shot the stockpile could then bank.
+        let spent_ready = instance.paid_selection_spent_ready.take();
+        if spent_ready != Some(false) && instance.is_active && !instance.is_suspended {
             instance.is_ready = true;
         }
         Self::release_super_anim(substrate, super_weapons, owner, selection.source);

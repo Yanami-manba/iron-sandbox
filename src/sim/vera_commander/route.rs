@@ -446,14 +446,23 @@ pub(crate) fn find(
     let goal = dangers.tile_of(to)?;
     let tiles = (width * height) as usize;
     let hp = hp.max(1);
-    // Per mille of the unit's health lost crossing a tile straight.
-    let lost_on = |tile: usize| -> i64 {
+    // Per mille of the unit's health lost crossing a tile straight, lazily memoized
+    // per tile so A* neighbor expansion (up to 8x/tile) and LOS smoothing sum each
+    // tile's covering threats at most once.
+    let mut lost_cache = vec![i64::MIN; tiles];
+    let mut lost_on = |tile: usize| -> i64 {
+        let cached = lost_cache[tile];
+        if cached != i64::MIN {
+            return cached;
+        }
         let fire: i64 = dangers
             .covering(tile)
             .iter()
             .map(|&threat| fire.get(usize::from(threat)).copied().unwrap_or(0))
             .sum();
-        fire * TILE_FRAMES / hp
+        let val = fire * TILE_FRAMES / hp;
+        lost_cache[tile] = val;
+        val
     };
     let xy = |tile: usize| ((tile as i32) % width, (tile as i32) / width);
     let (gx, gy) = xy(goal);

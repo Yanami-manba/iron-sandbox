@@ -492,9 +492,10 @@ fn find_cursor_feedback_kind(
     let ares = |kind: CursorFeedbackKind, overrides: &super::ares_cursor::CursorOverrides| {
         super::ares_cursor::tactical(kind, overrides, selected.len(), query.rules)
     };
-    // Over a shrouded or fogged Cell no object is offered, and the Cell's
-    // What_Action answers, drawn through the shrouded switch over shroud.
-    if !query.cell_visible(cell) {
+    // Over a shrouded or fogged Cell no object is offered unless the anchor
+    // picker legitimately admitted an airborne/elevated object whose own cell
+    // is visible while its lifted sprite projects over a shrouded background cell.
+    if !query.cell_visible(cell) && targets.hover.is_none() {
         let shrouded = query.cell_shrouded(cell);
         let (kind, overrides) = query.selection_action(cell, None);
         return kind.map(|kind| {

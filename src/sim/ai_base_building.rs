@@ -1,3 +1,4 @@
+// Modified for IronSandbox (2026-12-17) — GPLv3-only
 //! The computer's production choices, its building choice, the BasePlan
 //! node it builds from and the Construction Yard's placement of the finished
 //! building.
@@ -62,6 +63,7 @@
 //!   later, or unset `[General]` plants) stops the game (`0x1001DEF6`, "did
 //!   not find any powerplants it could construct"); VERA splices nothing.
 
+use crate::sim::ai_base_defense::is_disallowed_one_shot_defense;
 use std::hash::{Hash, Hasher};
 
 use crate::map::entities::EntityCategory;
@@ -70,10 +72,14 @@ use crate::rules::object_type::{FactoryType, ObjectCategory, ObjectType};
 use crate::rules::overlay_types::OverlayTypeRegistry;
 use crate::rules::rule_policy::AiBasePolicy;
 use crate::rules::ruleset::RuleSet;
+use crate::sim::ai_base_defense::{
+    base_plan_tech_allowed, dynamic_ai_preset_for_rules, dynamic_power_surplus,
+    emp_power_plants_suppress_splice,
+};
 use crate::sim::ai_base_site::{SiteKey, find_base_building_site, reserved_near};
 use crate::sim::ai_unit_choice::{self, UnitChoiceKind};
 use crate::sim::base_plan::{BasePlanNode, pack_base_plan_cell, unpack_base_plan_cell};
-use crate::sim::build_site::{Flush, can_place_building_at, flush_for_placement};
+use crate::sim::build_site::{Flush, RuinPlacementGuard, can_place_building_at, flush_for_placement_with_ruins};
 use crate::sim::cell_rect::CellReservationGrid;
 use crate::sim::cell_rect::PlayfieldBounds;
 use crate::sim::entity_store::EntityStore;
@@ -535,11 +541,48 @@ pub(crate) fn update_production_choices(
     let Some(house) = houses.get(&owner) else {
         return;
     };
-    if house.is_controlled_by_human(policy) || house.multiplay_passive() {
+    if house.is_controlled_by_human(policy)
+        || crate::sim::cheats::house_is_effective_passive(houses, interner, rules, owner)
+    {
         return;
     }
-    if !rules.ra2() && (session.binary_frame() as i32) % 8 != 0 {
-        return;
+    let is_dynamic_ai = crate::sim::cheats::trainer_is_dynamic_ai_house(debug_tools, owner);
+    let prod_speed = debug_tools.ai_doctrine().prod_speed;
+    let bug_rush = debug_tools.ai_doctrine().build_mode.allows_dense_multi_factory();
+    let fast_cadence =
+        is_dynamic_ai && (bug_rush || prod_speed != crate::sim::ai_doctrine::AiProdSpeed::Normal1x);
+    if !rules.ra2() {
+        let house_count = houses.order().len();
+        if fast_cadence {
+            // Tier-staggered cadence: crisp enough to feed accelerated Construction Yards
+            // without burning redundant per-frame base-plan scans when 3+ AIs run.
+            let base_stagger = match prod_speed {
+                crate::sim::ai_doctrine::AiProdSpeed::Burst1000 => 4,
+                crate::sim::ai_doctrine::AiProdSpeed::Ultra4x => 4,
+                crate::sim::ai_doctrine::AiProdSpeed::Fast2x => 6,
+                crate::sim::ai_doctrine::AiProdSpeed::Normal1x => 4,
+            };
+            let stagger = if house_count > 16 {
+                base_stagger + 2
+            } else {
+                base_stagger
+            };
+            let slot = houses.index_of(owner).unwrap_or(0) as i32;
+            if ((session.binary_frame() as i32).wrapping_add(slot)) % stagger != 0 {
+                return;
+            }
+        } else if (is_dynamic_ai && house_count >= 5) || house_count > 16 {
+            // Massive-AI / dynamic-AI staggering: spread production decisions
+            // evenly across frames instead of slamming all 8 AllyAIs on frame % 8 == 0,
+            // while preserving native YR `binary_frame % 8 == 0` parity for regular AIs.
+            let stagger = (house_count / 12).clamp(8, 16) as i32;
+            let slot = houses.index_of(owner).unwrap_or(0) as i32;
+            if ((session.binary_frame() as i32).wrapping_add(slot)) % stagger != 0 {
+                return;
+            }
+        } else if !session.binary_frame().is_multiple_of(8) {
+            return;
+        }
     }
     // VERA: a Wasm module that claimed `Production` chooses instead
     // (RFC 0001 6i, `sim::ext_modules::claims`).
@@ -551,6 +594,7 @@ pub(crate) fn update_production_choices(
     ) {
         return;
     }
+    let type_tech_levels = debug_tools.dynamic_ai_type_tech_levels(type_tech_levels, owner);
     let choose_units = |entities: &EntityStore,
                         interner: &StringInterner,
                         type_tech_levels: &TypeTechLevels,
@@ -581,9 +625,12 @@ pub(crate) fn update_production_choices(
                 kind,
             );
             // NPSE 2.0 House::Update's C33AB0 wrapper (4F90F2/4F9252)
-            // always asks land, then naval. Mode-2 admission below still
-            // reads the original three choices only.
-            if rules.npatch() && kind == UnitChoiceKind::Unit {
+            // always asks land, then naval. Dynamic sandbox AIs also run the
+            // independent naval channel under Ares/YR rules so shipyards never
+            // starve behind war factories.
+            if ai_unit_choice::split_naval_unit_choice(rules, debug_tools, owner)
+                && kind == UnitChoiceKind::Unit
+            {
                 ai_unit_choice::choose(
                     entities,
                     interner,
@@ -608,7 +655,9 @@ pub(crate) fn update_production_choices(
         UnitChoiceKind::Infantry,
         UnitChoiceKind::Aircraft,
     ];
-    if house.commander_last_stand() {
+    if house.commander_last_stand()
+        || !house_has_live_building_yard(&substrate.entities, interner, &*houses, rules, owner)
+    {
         if let Some(house) = houses.get_mut(&owner) {
             house.ai_production_mut().clear_building_choice();
         }
@@ -629,10 +678,12 @@ pub(crate) fn update_production_choices(
         return;
     }
     // A campaign runs mode 0's choices (`0x004F9099..0x004F90A1`).
-    let mode = if session.rule_policy().uses_managed_ai_base() {
-        house.ai_production().mode
-    } else {
+    // Dynamic Helper/Warlord AI ALWAYS runs mode 0 (simultaneous relentless base expansion
+    // + nonstop unit production) and never stalls construction in mode 1 or mode 2!
+    let mode = if is_dynamic_ai || !session.rule_policy().uses_managed_ai_base() {
         0
+    } else {
+        house.ai_production().mode
     };
     match mode {
         0 => {
@@ -855,13 +906,188 @@ fn unit_choice_is_harvester(
 /// only its type joins the AI tail, which
 /// [`HouseAiProduction::advance_building_choice`] promotes after the current
 /// building leaves the yard.
+/// Whether `ty` is a true terminal strategic/tactical superweapon building
+/// rather than a tech lab, airfield, factory, or `PowersUpBuilding=` plug that
+/// merely attaches a minor Ares support power (`DisableableFromShell=no`).
+pub(crate) fn is_superweapon_building(
+    rules: &RuleSet,
+    type_tech_levels: &TypeTechLevels,
+    ty: &ObjectType,
+) -> bool {
+    crate::sim::ai_buildable::is_terminal_superweapon_building(rules, ty, type_tech_levels.get(ty))
+}
+
+/// Whether `owner` currently owns at least one living, non-limbo, non-dying
+/// Construction Yard or `Factory=BuildingType` structure capable of producing
+/// buildings.
+pub(crate) fn house_has_live_building_yard(
+    entities: &EntityStore,
+    interner: &StringInterner,
+    houses: &Houses,
+    rules: &RuleSet,
+    owner: InternedId,
+) -> bool {
+    let Some(house) = houses.get(&owner) else {
+        return false;
+    };
+    let const_order = house.build_const_order();
+    entities
+        .owned_ids(owner, EntityCategory::Structure)
+        .iter()
+        .copied()
+        .any(|id| {
+            let Some(entity) = entities.get(id) else {
+                return false;
+            };
+            if !entity.lifecycle.object_alive()
+                || entity.lifecycle.in_limbo()
+                || entity.death.is_dying()
+                || entity.health.current() <= 0
+            {
+                return false;
+            }
+            if const_order.contains(&id) || entity.seldom.type_facts.build_const_eligible() {
+                return true;
+            }
+            interner.object_type(entity.type_ref(), rules).is_some_and(|ty| {
+                ty.construction_yard
+                    || ty.build_const_eligible()
+                    || ty.factory_type() == Some(FactoryType::BuildingType)
+            })
+        })
+}
+
+/// Ranked superweapon buildings for side `side` that `country` may own,
+/// discovered purely by `(TechLevel, Cost, RechargeTime)` descending rank.
+fn faction_ranked_superweapons<'r>(
+    rules: &'r RuleSet,
+    type_tech_levels: &TypeTechLevels,
+    house_tech_level: i32,
+    country: &str,
+    side: i32,
+) -> impl Iterator<Item = &'r ObjectType> {
+    let country_masks = crate::sim::ai_buildable::CountryBuildMasks::for_country(rules, country);
+    let ranked = crate::sim::ai_buildable::rank_faction_superweapon_buildings(
+        rules,
+        |ty| type_tech_levels.get(ty),
+        house_tech_level,
+        country_masks,
+        side,
+        true,
+    );
+    ranked
+        .into_iter()
+        .filter_map(move |idx| rules.building_type_at(idx))
+}
+
+/// Single-player Enemy Superweapon Mutation (`enemy_sw_mutation`): a mutated
+/// enemy AI house that has reached T3 but whose (often fixed campaign)
+/// `BasePlan` lacks its faction's primary superweapon gets one planned, at the
+/// first node not standing. `None` when the mutation is off, the house's
+/// superweapons are disabled (`sw_enemy_rate == 0`), it lacks T3, already owns
+/// or plans one, or its faction has none.
+fn enemy_sw_mutation_injection(
+    substrate: &ObjectSubstrate,
+    interner: &StringInterner,
+    type_tech_levels: &TypeTechLevels,
+    session: &ScenarioSession,
+    debug_tools: &DebugTools,
+    houses: &Houses,
+    overlays: Option<&OverlayGrid>,
+    rules: &RuleSet,
+    owner: InternedId,
+    registry: Option<&OverlayTypeRegistry>,
+) -> Option<(usize, i32)> {
+    if !session.game_options().super_weapons
+        || !crate::sim::cheats::trainer_enemy_sw_mutation_for(
+            session,
+            debug_tools,
+            houses,
+            interner,
+            rules,
+            owner,
+        )
+        || crate::sim::cheats::trainer_ai_sw_disabled(session, debug_tools, houses, owner)
+    {
+        return None;
+    }
+    let house = houses.get(&owner)?;
+    if !crate::sim::armory::house_owns_t3_tech(&substrate.entities, interner, rules, house) {
+        return None;
+    }
+    let country = interner.resolve(house.house_type_id());
+    let sw = faction_ranked_superweapons(
+        rules,
+        type_tech_levels,
+        house.tech_level(),
+        country,
+        house.side_index(),
+    )
+    .find(|sw| {
+        sw.building_upgrade().host().is_none()
+            && crate::sim::production::owns_prerequisites(
+                &substrate.entities,
+                interner,
+                rules,
+                house,
+                sw,
+            )
+            && (!rules.ares_form()
+                || !sw
+                    .techno_combat()
+                    .prerequisites()
+                    .negatives()
+                    .iter()
+                    .any(|&entry| {
+                        house_owns_prereq_entry_for_building(interner, rules, house, entry)
+                    }))
+    })?;
+    let index = sw.base_plan_type_index;
+    let nodes = house.base_plan().nodes();
+    if nodes.iter().any(|node| node.type_or_control == index) {
+        return None;
+    }
+    let already_owned = substrate
+        .entities
+        .owned_ids(owner, EntityCategory::Structure)
+        .iter()
+        .filter_map(|&id| substrate.entities.get(id))
+        .any(|b| {
+            b.is_alive()
+                && interner
+                    .resolve(b.type_ref())
+                    .eq_ignore_ascii_case(&sw.id)
+        });
+    if already_owned {
+        return None;
+    }
+    let stands =
+        |node: &BasePlanNode| node_satisfied(substrate, overlays, rules, owner, node, registry);
+    let at = nodes
+        .iter()
+        .position(|node| !stands(node))
+        .unwrap_or(nodes.len())
+        .max(1)
+        .min(nodes.len());
+    Some((at, index))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn queue_next_planned_building(
     substrate: &ObjectSubstrate,
+    interner: &StringInterner,
+    type_tech_levels: &TypeTechLevels,
+    production: &ProductionState,
+    debug_tools: &DebugTools,
     houses: &mut Houses,
     overlays: Option<&OverlayGrid>,
     rules: &RuleSet,
     owner: InternedId,
     registry: Option<&OverlayTypeRegistry>,
+    sw_disabled: bool,
+    dyn_preset: Option<&crate::sim::ai_doctrine::AiDoctrinePreset>,
+    tech_allowed: impl Fn(&ObjectType) -> bool,
+    disallowed_for_dynamic_ai: impl Fn(&ObjectType) -> bool,
 ) {
     if let Some(house) = houses.get_mut(&owner) {
         house.prune_ai_building_queue();
@@ -884,7 +1110,23 @@ fn queue_next_planned_building(
                 && !node_satisfied(substrate, overlays, rules, owner, node, registry)
                 && rules
                     .building_type_at(node.type_or_control)
-                    .is_some_and(|ty| naval_allowed || !ty.naval)
+                    .is_some_and(|ty| {
+                        (naval_allowed || !ty.naval)
+                            && tech_allowed(ty)
+                            && !disallowed_for_dynamic_ai(ty)
+                            && !crate::sim::ai_base_defense::dynamic_ai_bypass_anchor_building_cap(
+                                debug_tools,
+                                dyn_preset,
+                                ty,
+                            )
+                            .is_some_and(|cap| {
+                                crate::sim::ai_base_defense::dynamic_ai_live_and_queued_count(
+                                    interner, production, houses, rules, owner, dyn_preset, ty,
+                                ) >= cap as i32
+                            })
+                            && !(sw_disabled
+                                && is_superweapon_building(rules, type_tech_levels, ty))
+                    })
         })
         .map(|node| node.type_or_control);
     let Some(type_index) = candidate else {
@@ -892,6 +1134,238 @@ fn queue_next_planned_building(
     };
     if let Some(house) = houses.get_mut(&owner) {
         house.ai_production_mut().push_queued_building(type_index);
+    }
+}
+
+/// Promote or insert 1–3 early base defenses (right after War Factory + Refinery,
+/// Radar, and Tech Lab) so commander and dynamic AIs establish early perimeter and
+/// anti-air protection instead of starving `-1` defense nodes until the end of the plan.
+#[allow(clippy::too_many_arguments)]
+fn interleave_early_base_defense(
+    substrate: &ObjectSubstrate,
+    interner: &StringInterner,
+    type_tech_levels: &TypeTechLevels,
+    production: &ProductionState,
+    session: &ScenarioSession,
+    debug_tools: &DebugTools,
+    houses: &mut Houses,
+    overlays: Option<&OverlayGrid>,
+    power_states: &PowerStates,
+    triggers: &TriggerRuntime,
+    ext_modules: &ExtModules,
+    rules: &RuleSet,
+    owner: InternedId,
+    registry: Option<&OverlayTypeRegistry>,
+) {
+    let is_dynamic_ai = crate::sim::cheats::trainer_is_dynamic_ai_house(debug_tools, owner);
+    let Some(house) = houses.get(&owner) else {
+        return;
+    };
+    if !is_dynamic_ai && !house.plays_commander() {
+        return;
+    }
+    let dyn_preset = crate::sim::ai_base_defense::dynamic_ai_preset_for_rules(
+        debug_tools, &*houses, rules, owner,
+    );
+    if dyn_preset.is_some_and(|p| p.ext.defense_after_production) {
+        return;
+    }
+    let has_defense_types = !rules.base_defense_types(house.side_index()).is_empty()
+        || dyn_preset.is_some_and(|p| !p.ext.defense_queue.is_empty());
+    if !has_defense_types
+        || house.economy().available_money() < 600
+        || power_states
+            .get(&owner)
+            .is_some_and(crate::sim::power_system::PowerState::has_low_power)
+        || defer_new_defenses(substrate, house, rules, owner, session.binary_frame())
+    {
+        return;
+    }
+
+    let mut has_barracks = dyn_preset.is_some_and(|p| p.ext.factory_caps.barracks == Some(0));
+    let mut has_war_factory = false;
+    let mut has_refinery = false;
+    let mut has_radar = false;
+    let mut has_tech = false;
+    let mut live_defenses = 0usize;
+    for &bid in substrate.entities.owned_ids(owner, EntityCategory::Structure) {
+        let Some(e) = substrate.entities.get(bid) else {
+            continue;
+        };
+        if !e.lifecycle.object_alive() || e.lifecycle.in_limbo() || e.death.is_dying() {
+            continue;
+        }
+        let Some(ty) = interner.object_type(e.type_ref(), rules) else {
+            continue;
+        };
+        if ty.factory_type() == Some(FactoryType::InfantryType) && !ty.is_base_defense {
+            has_barracks = true;
+        }
+        if ty.factory_type() == Some(FactoryType::UnitType) && !ty.naval {
+            has_war_factory = true;
+        }
+        if crate::sim::commander_bridge::is_refinery(rules, ty) {
+            has_refinery = true;
+        }
+        if rules
+            .build_radar_types
+            .iter()
+            .any(|id| id.eq_ignore_ascii_case(&ty.id))
+        {
+            has_radar = true;
+        }
+        if rules
+            .build_tech_types
+            .iter()
+            .any(|id| id.eq_ignore_ascii_case(&ty.id))
+        {
+            has_tech = true;
+        }
+        if ty.is_base_defense && crate::sim::ai_base_defense::is_offensive_defense(ty, rules) {
+            live_defenses += 1;
+        }
+    }
+    if !has_war_factory || !has_refinery || !has_barracks {
+        return;
+    }
+    let player_rules = house.commander_uses_player_rules(session.rule_policy());
+    let defense_is_buildable = |ty: &ObjectType| -> bool {
+        if (is_dynamic_ai && is_disallowed_one_shot_defense(dyn_preset, ty))
+            || dyn_preset.is_some_and(|p| p.ext.forbids_building(&ty.id))
+        {
+            return false;
+        }
+        if (player_rules || is_dynamic_ai)
+            && !base_plan_tech_allowed(type_tech_levels, dyn_preset, rules, ty)
+        {
+            return false;
+        }
+        crate::sim::production::can_build(
+            &substrate.entities,
+            interner,
+            type_tech_levels,
+            production,
+            session,
+            debug_tools,
+            &*houses,
+            triggers,
+            ext_modules,
+            rules,
+            owner,
+            ty,
+            false,
+            false,
+        ) == crate::sim::production::CanBuild::Yes
+            && crate::sim::production::owns_prerequisites(
+                &substrate.entities,
+                interner,
+                rules,
+                house,
+                ty,
+            )
+    };
+    let any_buildable_defense = rules
+        .base_defense_types(house.side_index())
+        .iter()
+        .filter_map(|id| rules.object_in_category(ObjectCategory::Building, id))
+        .any(&defense_is_buildable)
+        || dyn_preset.is_some_and(|p| {
+            p.ext
+                .defense_queue
+                .iter()
+                .filter(|item| item.weight > 0)
+                .filter_map(|item| rules.object_in_category(ObjectCategory::Building, item.type_id))
+                .any(&defense_is_buildable)
+        });
+    if !any_buildable_defense {
+        return;
+    }
+    if !has_radar {
+        has_radar = crate::sim::armory::house_owns_t2_tech(&substrate.entities, interner, rules, house);
+    }
+    if !has_tech {
+        has_tech = crate::sim::armory::house_owns_t3_tech(&substrate.entities, interner, rules, house);
+    }
+    let milestone = 1usize + usize::from(has_radar) + usize::from(has_tech);
+    if live_defenses >= milestone {
+        return;
+    }
+
+    let nodes = house.base_plan().nodes();
+    let nodes_len = nodes.len();
+    let stands =
+        |node: &BasePlanNode| node_satisfied(substrate, overlays, rules, owner, node, registry);
+    let Some(first_unsat) = nodes.iter().position(|n| !stands(n)) else {
+        if is_dynamic_ai
+            && nodes_len < 64
+            && let Some(house) = houses.get_mut(&owner)
+        {
+            house.base_plan_mut().insert(
+                nodes_len,
+                BasePlanNode {
+                    type_or_control: -1,
+                    packed_cell: 0,
+                    filled: false,
+                    retry_count: 0,
+                },
+            );
+        }
+        return;
+    };
+
+    // Never preempt an unsatisfied core opening building (ConYard, Power, Refinery,
+    // first Barracks, first War Factory, or building upgrade plug).
+    let is_opening_core = |node: &BasePlanNode| -> bool {
+        let Some(ty) = rules.building_type_at(node.type_or_control) else {
+            return false;
+        };
+        ty.construction_yard
+            || ty.power > 0
+            || ty.building_upgrade().host().is_some()
+            || crate::sim::commander_bridge::is_refinery(rules, ty)
+            || (!has_barracks && ty.factory_type() == Some(FactoryType::InfantryType))
+            || (!has_war_factory
+                && ty.factory_type() == Some(FactoryType::UnitType)
+                && !ty.naval)
+    };
+    if is_opening_core(&nodes[first_unsat]) {
+        return;
+    }
+    // Check if an unsatisfied defense node is already at `first_unsat`.
+    let is_defense_node = |node: &BasePlanNode| -> bool {
+        node.type_or_control == -1
+            || rules
+                .building_type_at(node.type_or_control)
+                .is_some_and(|t| t.is_base_defense)
+    };
+    if is_defense_node(&nodes[first_unsat]) {
+        return;
+    }
+
+    let later_def_pos = nodes
+        .iter()
+        .enumerate()
+        .skip(first_unsat + 1)
+        .find(|(_, n)| !stands(n) && n.type_or_control == -1)
+        .map(|(i, _)| i);
+    let insert_at = first_unsat.max(1);
+    if let Some(pos) = later_def_pos {
+        if let Some(house) = houses.get_mut(&owner) {
+            house.base_plan_mut().move_ahead(pos, insert_at);
+        }
+    } else if is_dynamic_ai
+        && nodes_len < 64
+        && let Some(house) = houses.get_mut(&owner)
+    {
+        house.base_plan_mut().insert(
+            insert_at,
+            BasePlanNode {
+                type_or_control: -1,
+                packed_cell: 0,
+                filled: false,
+                retry_count: 0,
+            },
+        );
     }
 }
 
@@ -920,10 +1394,50 @@ pub(crate) fn choose_building(
     owner: InternedId,
     registry: Option<&OverlayTypeRegistry>,
 ) {
+    let type_tech_levels = debug_tools.dynamic_ai_type_tech_levels(type_tech_levels, owner);
+    crate::sim::ai_base_defense::rebind_converted_dynamic_ai_nodes(substrate, houses, debug_tools, owner);
+    if !house_has_live_building_yard(&substrate.entities, interner, &*houses, rules, owner) {
+        if let Some(house) = houses.get_mut(&owner) {
+            house.ai_production_mut().clear_building_choice();
+        }
+        return;
+    }
     let Some(house) = houses.get(&owner) else {
         return;
     };
     let player_rules = house.commander_uses_player_rules(session.rule_policy());
+    let is_dynamic_ai = crate::sim::cheats::trainer_is_dynamic_ai_house(debug_tools, owner);
+    let dyn_preset = dynamic_ai_preset_for_rules(debug_tools, houses, rules, owner);
+    let tech_allowed = |ty: &ObjectType| {
+        !(player_rules || is_dynamic_ai)
+            || base_plan_tech_allowed(type_tech_levels, dyn_preset, rules, ty)
+    };
+    let sw_disabled =
+        crate::sim::cheats::trainer_ai_sw_disabled(session, debug_tools, &*houses, owner);
+    let campaign_quant_econ = crate::sim::cheats::trainer_uses_campaign_quantitative_economy(
+        debug_tools,
+        session,
+        owner,
+    );
+    let has_live_or_building_refinery = campaign_quant_econ
+        && house_has_live_or_building_refinery(
+            &substrate.entities,
+            interner,
+            production,
+            &*houses,
+            rules,
+            owner,
+        );
+    let disallowed_for_dynamic_ai = |ty: &ObjectType| {
+        is_dynamic_ai
+            && crate::sim::ai_base_defense::is_dynamic_ai_disallowed_plan_building(
+                rules,
+                dyn_preset,
+                ty,
+                campaign_quant_econ,
+                has_live_or_building_refinery,
+            )
+    };
     // `0x004FE3E9..0x004FE416`: a choice already waits, the house has no
     // Construction Yard (`+0x60`, the ConYards count), or no node is open.
     if house.ai_production().building_choice != -1 {
@@ -931,14 +1445,74 @@ pub(crate) fn choose_building(
         // running behind the current choice. Stock still waits for the
         // yard's factory before choosing another node.
         if rules.general.building_production_queue && !player_rules {
-            queue_next_planned_building(substrate, houses, overlays, rules, owner, registry);
+            queue_next_planned_building(
+                substrate,
+                interner,
+                type_tech_levels,
+                production,
+                debug_tools,
+                houses,
+                overlays,
+                rules,
+                owner,
+                registry,
+                sw_disabled,
+                dyn_preset,
+                tech_allowed,
+                disallowed_for_dynamic_ai,
+            );
         }
         return;
     }
-    if house.build_const_order().is_empty() {
+    if house.build_const_order().is_empty()
+        && !house_has_live_building_yard(&substrate.entities, interner, &*houses, rules, owner)
+    {
         return;
     }
     let naval_allowed = house.ai_production().naval_allowed;
+    let preset_tech_chain = crate::sim::ai_base_defense::sync_dynamic_ai_preset_base_plan(
+        substrate,
+        interner,
+        type_tech_levels,
+        debug_tools,
+        houses,
+        terrain,
+        overlays,
+        rules,
+        owner,
+        registry,
+        sw_disabled,
+        campaign_quant_econ,
+        has_live_or_building_refinery,
+    );
+    let defers_defense = crate::sim::ai_base_defense::dynamic_ai_defers_defense_until_production_ready(
+        &substrate.entities,
+        interner,
+        debug_tools,
+        &*houses,
+        terrain,
+        rules,
+        owner,
+        preset_tech_chain.as_deref(),
+    );
+    if !defers_defense {
+        interleave_early_base_defense(
+            substrate,
+            interner,
+            type_tech_levels,
+            production,
+            session,
+            debug_tools,
+            houses,
+            overlays,
+            power_states,
+            triggers,
+            ext_modules,
+            rules,
+            owner,
+            registry,
+        );
+    }
     // VERA improvement: a VERA AI house with money to spare plans another war
     // factory as its next building ([`vera_extra_factory`]).
     if let Some((at, factory)) = vera_extra_factory(
@@ -955,7 +1529,8 @@ pub(crate) fn choose_building(
         rules,
         owner,
         registry,
-    ) {
+    ) && rules.building_type_at(factory).is_some_and(tech_allowed)
+    {
         if let Some(house) = houses.get_mut(&owner) {
             house.base_plan_mut().insert(
                 at,
@@ -969,6 +1544,80 @@ pub(crate) fn choose_building(
         }
         return;
     }
+    // Dynamic Helper/Warlord AI: hyper-expansion engine (up to 16-20x War Factories,
+    // 10x Barracks, 8x Airfields, 12x Primary Superweapons + 4x Secondary SW).
+    // Falls straight through to `find_node` on the SAME frame so zero ticks are wasted!
+    if let Some((at, factory)) = dynamic_ai_crazy_expansion(
+        substrate, interner, type_tech_levels, production, session, debug_tools, &*houses,
+        terrain, overlays, triggers, ext_modules, rules, owner, registry, defers_defense,
+    ) {
+        crate::sim::ai_base_defense::insert_or_promote_dynamic_ai_plan_node(
+            substrate, interner, type_tech_levels, houses, overlays, rules, owner, registry, at,
+            factory,
+        );
+    }
+    // Enemy Superweapon Mutation: a T3 mutated enemy whose plan lacks its
+    // faction superweapon gets one planned (still gated by can_build).
+    if let Some((at, sw_index)) = enemy_sw_mutation_injection(
+        substrate,
+        interner,
+        type_tech_levels,
+        session,
+        debug_tools,
+        &*houses,
+        overlays,
+        rules,
+        owner,
+        registry,
+    ) && rules.building_type_at(sw_index).is_some_and(|sw| {
+        tech_allowed(sw) && [false, true].into_iter().all(|skip_tech| {
+            crate::sim::production::can_build(
+                &substrate.entities,
+                interner,
+                type_tech_levels,
+                production,
+                session,
+                debug_tools,
+                &*houses,
+                triggers,
+                ext_modules,
+                rules,
+                owner,
+                sw,
+                skip_tech,
+                false,
+            ) == crate::sim::production::CanBuild::Yes
+        })
+    }) && let Some(house) = houses.get_mut(&owner)
+    {
+        house.base_plan_mut().insert(
+            at,
+            BasePlanNode {
+                type_or_control: sw_index,
+                packed_cell: 0,
+                filled: false,
+                retry_count: 0,
+            },
+        );
+    }
+    crate::sim::ai_base_defense::splice_ready_building_upgrade(
+        substrate,
+        interner,
+        type_tech_levels,
+        production,
+        session,
+        debug_tools,
+        houses,
+        overlays,
+        triggers,
+        ext_modules,
+        rules,
+        owner,
+        registry,
+        player_rules,
+        dyn_preset,
+        preset_tech_chain.as_deref(),
+    );
     let Some(mut index) = find_node(
         substrate,
         session,
@@ -982,9 +1631,21 @@ pub(crate) fn choose_building(
         return;
     };
     // `0x004FE41C..0x004FE4A4`: a naval node while naval building is off is
-    // removed, and the lookup runs once more.
-    let node_type = plan_node(&*houses, owner, index).type_or_control;
-    if !naval_allowed && rules.building_type_at(node_type).is_some_and(|ty| ty.naval) {
+    // removed, and the lookup runs once more. For player rules and dynamic AI, strip
+    // dead `TechLevel < 0` AI-only clones that `player_factory_for_new_order`
+    // can never build so they never clog `open`.
+    let node_is_dead = |houses: &Houses, idx: usize| -> bool {
+        let node_type = plan_node(houses, owner, idx).type_or_control;
+        rules.building_type_at(node_type).is_some_and(|ty| {
+            (!naval_allowed && ty.naval)
+                || disallowed_for_dynamic_ai(ty)
+                || !tech_allowed(ty)
+        })
+    };
+    for _ in 0..8 {
+        if !node_is_dead(&*houses, index) {
+            break;
+        }
         remove_node(&mut *houses, owner, index);
         let Some(next) = find_node(
             substrate,
@@ -1000,6 +1661,66 @@ pub(crate) fn choose_building(
         };
         index = next;
     }
+    // If all 8 removals were consumed and the next node is STILL dead/forbidden
+    // (e.g. a 9th consecutive naval node on a dry map), stop cleanly this tick
+    // rather than letting an ineligible node fall through into `building_choice`.
+    if node_is_dead(&*houses, index) {
+        return;
+    }
+    let is_deferred_def = |n: &BasePlanNode| -> bool {
+        n.type_or_control == -1
+            || rules.building_type_at(n.type_or_control).is_some_and(|t| {
+                t.building_upgrade().host().is_none()
+                    && (t.is_base_defense
+                        || dyn_preset.is_some_and(|p| {
+                            p.ext
+                                .defense_queue
+                                .iter()
+                                .any(|i| i.type_id.eq_ignore_ascii_case(&t.id))
+                        }))
+            })
+    };
+    if defers_defense {
+        if is_deferred_def(&plan_node(&*houses, owner, index)) {
+            let alt_non_def = houses.get(&owner).and_then(|house| {
+                house
+                    .base_plan()
+                    .nodes()
+                    .iter()
+                    .enumerate()
+                    .find(|(_, n)| {
+                        let forbid_yard_node = rules.phobos()
+                            && rules.general.ai_forbid_con_yard
+                            && n.filled
+                            && rules
+                                .building_type_at(n.type_or_control)
+                                .is_some_and(|t| t.construction_yard);
+                        n.type_or_control >= 0
+                            && !forbid_yard_node
+                            && !is_deferred_def(n)
+                            && (naval_allowed
+                                || !rules
+                                    .building_type_at(n.type_or_control)
+                                    .is_some_and(|t| t.naval))
+                            && !node_satisfied_with_interner(
+                                substrate,
+                                overlays,
+                                rules,
+                                owner,
+                                n,
+                                registry,
+                                Some(interner),
+                            )
+                    })
+                    .map(|(i, _)| i)
+            });
+            if let Some(alt_idx) = alt_non_def {
+                index = alt_idx;
+            } else {
+                return;
+            }
+        }
+    }
     let mut node = plan_node(&*houses, owner, index);
     // Original ChooseBuilding4FE4B0..4FE518 removes the control, calls
     // ScanBasePerimeter5082C0 and returns. New nodes wait for a later choice.
@@ -1011,11 +1732,13 @@ pub(crate) fn choose_building(
             interner,
             terrain_objects,
             session,
+            debug_tools,
             &mut *houses,
             terrain,
             overlays,
             rules,
             owner,
+            tech_allowed,
         );
         return;
     }
@@ -1033,13 +1756,17 @@ pub(crate) fn choose_building(
         // go in, the node (found again by value) goes.
         let draw = rng.next_range_i32_inclusive(0, 99);
         let percent = houses.get(&owner).map_or(0, |house| {
-            if house.commander_skips_walls(rules) {
+            if house.commander_skips_walls(rules)
+                || crate::sim::cheats::trainer_is_hyper_ai_house(debug_tools, owner)
+            {
                 0
             } else {
                 house.difficulty_value(&rules.general.ai_pick_wall_defense_percent)
             }
         });
-        if draw < percent && build_walls(interner, substrate, &mut *houses, rules, owner, index) {
+        if draw < percent
+            && build_walls(interner, substrate, houses, rules, owner, index, tech_allowed)
+        {
             if let Some(house) = houses.get_mut(&owner) {
                 house.base_plan_mut().remove_equal(node);
             }
@@ -1072,9 +1799,39 @@ pub(crate) fn choose_building(
             // the node at its index.
             if wall_tower.is_some() {
                 remove_node(&mut *houses, owner, index);
+                remove_node(&mut *houses, owner, index);
+                return;
             }
             remove_node(&mut *houses, owner, index);
-            return;
+            if !player_rules && !is_dynamic_ai {
+                return;
+            }
+            // Fall through to the next eligible non-defense node via `find_node`
+            // (preserving `find_node`'s `!filled` / `node_may_replan` / ConYard guards)
+            // so an unbuildable `-1` defense slot never freezes tech climbing.
+            let Some(next_idx) = find_node(
+                substrate,
+                session,
+                &mut *houses,
+                overlays,
+                rules,
+                owner,
+                -1,
+                registry,
+            ) else {
+                return;
+            };
+            let next_node = plan_node(&*houses, owner, next_idx);
+            if next_node.type_or_control < 0
+                || (defers_defense && is_deferred_def(&next_node))
+                || (!naval_allowed
+                    && rules
+                        .building_type_at(next_node.type_or_control)
+                        .is_some_and(|t| t.naval))
+            {
+                return;
+            }
+            index = next_idx;
         }
         // `0x004FE6E1`: the node now holds the defense (or the WallTower its
         // cell) and takes the ordinary path.
@@ -1083,51 +1840,168 @@ pub(crate) fn choose_building(
     if node.type_or_control == -2 {
         return;
     }
-    let Some(ty) = rules.building_type_at(node.type_or_control) else {
-        return;
-    };
-    if let Some(plant) = power_plant_to_splice(
-        &substrate.entities,
-        interner,
-        type_tech_levels,
-        production,
-        session,
-        debug_tools,
-        &mut *rng,
-        &*houses,
-        power_states,
-        triggers,
-        ext_modules,
-        rules,
-        owner,
-        ty,
-    ) {
-        // `0x004FE893..0x004FE943`: the plant takes the node's index, the
-        // node and the rest shift up.
-        if let Some(house) = houses.get_mut(&owner) {
-            // A vetoed or capped plant stays in the plan for a later try.
-            // Leave the drain building behind it so other work can proceed.
-            if player_rules
-                && house.base_plan().nodes().iter().any(|existing| {
+    let mut splice_pass = 0u8;
+    let (ty, is_periodic_sw_anchor) = loop {
+        let Some(ty) = rules.building_type_at(node.type_or_control) else {
+            return;
+        };
+        if !tech_allowed(ty) || disallowed_for_dynamic_ai(ty) {
+            remove_node(&mut *houses, owner, index);
+            return;
+        }
+        let is_periodic_sw_anchor = dyn_preset.is_some_and(|p| {
+            p.ext.bypasses_build_limit(&ty.id)
+                || p.ext.is_in_defense_queue(&ty.id)
+                || p.ext
+                    .building_periodic_spawns
+                    .iter()
+                    .any(|s| s.anchor_buildings.iter().any(|a| a.eq_ignore_ascii_case(&ty.id)))
+                || p.ext
+                    .airdrop_reinforcements
+                    .iter()
+                    .any(|a| a.anchor_buildings.iter().any(|b| b.eq_ignore_ascii_case(&ty.id)))
+                || p.ext
+                    .multi_gunship_spawns
+                    .iter()
+                    .any(|m| m.anchor_buildings.iter().any(|b| b.eq_ignore_ascii_case(&ty.id)))
+                || p.ext
+                    .unmanned_hijack_events
+                    .iter()
+                    .any(|u| u.anchor_buildings.iter().any(|b| b.eq_ignore_ascii_case(&ty.id)))
+        });
+        // `友方AI超武: 禁用` / `敌方AI超武: 禁用` (`sw_ally_rate` / `sw_enemy_rate == 0`):
+        // the house never starts a superweapon building. The node waits at the end
+        // of the plan so re-enabling resumes it and the rest of the base proceeds.
+        if sw_disabled
+            && !is_periodic_sw_anchor
+            && !preset_tech_chain
+                .as_deref()
+                .is_some_and(|c| c.contains(&ty.base_plan_type_index))
+            && is_superweapon_building(rules, type_tech_levels, ty)
+        {
+            if let Some(house) = houses.get_mut(&owner) {
+                house.base_plan_mut().move_to_end(index);
+            }
+            return;
+        }
+        // Defer a `PowersUpBuilding=` upgrade until an owned host has a free slot.
+        if ty.building_upgrade().host().is_some()
+            && find_upgrade_host_cell(substrate, interner, &*houses, rules, owner, ty).is_none()
+        {
+            if let Some(house) = houses.get_mut(&owner) {
+                house.base_plan_mut().move_to_end(index);
+            }
+            return;
+        }
+        // Dynamic AI: cap non-damaging support aura buildings (`Damage=0` / `NeverUse=yes`)
+        // at 2 living + in-production per house unless explicitly whitelisted/bypassed.
+        let exempt_aura_cap = dyn_preset.is_some_and(|p| {
+            p.ext.bypasses_build_limit(&ty.id)
+                || p.ext
+                    .defense_queue
+                    .iter()
+                    .any(|item| item.weight > 0 && item.type_id.eq_ignore_ascii_case(&ty.id))
+        });
+        if is_dynamic_ai
+            && !exempt_aura_cap
+            && crate::sim::ai_base_defense::is_support_aura_building(ty, rules)
+            && houses.get(&owner).is_some_and(|house| {
+                interner.get(&ty.id).is_some_and(|tid| {
+                    house
+                        .tracking()
+                        .owned_count(EntityCategory::Structure, tid)
+                        >= crate::sim::ai_base_defense::SUPPORT_AURA_BUILDING_CAP
+                })
+            })
+        {
+            if let Some(house) = houses.get_mut(&owner) {
+                house.base_plan_mut().move_to_end(index);
+            }
+            return;
+        }
+        if splice_pass == 0
+            && let Some(plant) = power_plant_to_splice(
+                &substrate.entities,
+                interner,
+                type_tech_levels,
+                production,
+                session,
+                debug_tools,
+                &mut *rng,
+                &*houses,
+                power_states,
+                triggers,
+                ext_modules,
+                rules,
+                owner,
+                ty,
+            )
+            && rules.building_type_at(plant).is_some_and(tech_allowed)
+        {
+            // `0x004FE893..0x004FE943`: the plant takes the node's index, the
+            // node and the rest shift up.
+            if let Some(house) = houses.get_mut(&owner) {
+                // A vetoed or capped plant stays in the plan for a later try.
+                // Leave the drain building behind it so other work can proceed.
+                let existing_plant_pos = house.base_plan().nodes().iter().position(|existing| {
                     existing.type_or_control == plant
                         && !node_satisfied(substrate, overlays, rules, owner, existing, registry)
-                })
-            {
-                house.base_plan_mut().move_to_end(index);
+                });
+                if is_dynamic_ai && let Some(pos) = existing_plant_pos {
+                    if pos > index {
+                        house.base_plan_mut().move_ahead(pos, index);
+                    } else {
+                        house.base_plan_mut().move_to_end(index);
+                        return;
+                    }
+                } else {
+                    if player_rules && existing_plant_pos.is_some() {
+                        house.base_plan_mut().move_to_end(index);
+                        return;
+                    }
+                    // Prevent unbounded duplicate power-plant splicing for legacy AI houses when
+                    // repeated placement failures leave multiple unsatisfied plant nodes in the plan.
+                    if !is_dynamic_ai && !player_rules {
+                        let unsatisfied_plants = house
+                            .base_plan()
+                            .nodes()
+                            .iter()
+                            .filter(|existing| {
+                                existing.type_or_control == plant
+                                    && !node_satisfied(
+                                        substrate, overlays, rules, owner, existing, registry,
+                                    )
+                            })
+                            .count();
+                        if unsatisfied_plants >= 2 {
+                            house.base_plan_mut().move_to_end(index);
+                            return;
+                        }
+                    }
+                    house.base_plan_mut().insert(
+                        index,
+                        BasePlanNode {
+                            type_or_control: plant,
+                            packed_cell: 0,
+                            filled: false,
+                            retry_count: 0,
+                        },
+                    );
+                    if !is_dynamic_ai {
+                        return;
+                    }
+                }
+            } else {
                 return;
             }
-            house.base_plan_mut().insert(
-                index,
-                BasePlanNode {
-                    type_or_control: plant,
-                    packed_cell: 0,
-                    filled: false,
-                    retry_count: 0,
-                },
-            );
+            // Dynamic AI re-runs every guard above on the spliced `plant` immediately so it
+            // commits on the same tick without bypassing `forbids_building`/`sw_disabled`/host.
+            node = plan_node(&*houses, owner, index);
+            splice_pass = 1;
+            continue;
         }
-        return;
-    }
+        break (ty, is_periodic_sw_anchor);
+    };
     // `0x004FEA3C..0x004FEA42`.
     if player_rules
         && crate::sim::production::player_factory_for_new_order(
@@ -1154,6 +2028,119 @@ pub(crate) fn choose_building(
             .base_plan_mut()
             .move_to_end(index);
         return;
+    }
+    // Dynamic AI rule-integrity guard: even when `!player_rules` (e.g. campaign),
+    // never allow cross-subfaction, `AILock`, or `TechLevel=-1` (non-ConYard) buildings;
+    // in Conservative mode (`!is_bug_rush`), also enforce prerequisites and `BuildLimit`.
+    if !player_rules && crate::sim::cheats::trainer_is_dynamic_ai_house(debug_tools, owner) {
+        let is_bug_rush = debug_tools
+            .ai_doctrine()
+            .build_mode
+            .allows_dense_multi_factory();
+        let blocked = houses.get(&owner).is_some_and(|house| {
+            let country = interner.resolve(house.house_type_id());
+            let country_masks =
+                crate::sim::ai_buildable::CountryBuildMasks::for_country(rules, country);
+            let has_ai_lock = rules
+                .base_tech_manifest()
+                .get(&ty.id)
+                .is_some_and(|e| e.has_ai_lock);
+            let cap_bypass = crate::sim::ai_base_defense::dynamic_ai_whitelisted_cap_bypass(
+                dyn_preset, rules, ty,
+            );
+            let cross = dyn_preset.is_some_and(|p| p.ext.cross_subfaction);
+            let tl = if cap_bypass {
+                rules
+                    .base_tech_manifest()
+                    .get(&ty.id)
+                    .map_or(ty.tech_level, |e| e.tech_level)
+                    .clamp(1, 12)
+            } else {
+                type_tech_levels.get(ty)
+            };
+            let allowed = if cap_bypass {
+                true
+            } else if cross {
+                !crate::sim::ai_buildable::building_requires_foreign_con_yard(
+                    rules,
+                    ty,
+                    country,
+                    country_masks,
+                    house.side_index(),
+                    true,
+                ) && crate::sim::ai_buildable::candidate_allowed_cross_subfaction(
+                    ty,
+                    country,
+                    house.side_index(),
+                    !sw_disabled || is_periodic_sw_anchor,
+                    rules,
+                )
+            } else {
+                crate::sim::ai_buildable::candidate_allowed(
+                    ty,
+                    country_masks,
+                    house.side_index(),
+                    !sw_disabled || is_periodic_sw_anchor,
+                    rules,
+                )
+            };
+            let forbidden_type = has_ai_lock
+                || dyn_preset.is_some_and(|p| p.ext.forbids_building(&ty.id))
+                || (tl < 0 && !ty.construction_yard && !ty.is_base_defense)
+                || !allowed;
+            if forbidden_type {
+                return true;
+            }
+            let is_terminal_sw = is_superweapon_building(rules, type_tech_levels, ty);
+            let sw_multi_bypass = crate::sim::ai_base_defense::dynamic_ai_allows_multi_superweapon_bypass(
+                interner, session, debug_tools, houses, rules, type_tech_levels, owner, ty,
+            );
+            let enforce_limit = !is_bug_rush
+                || sw_multi_bypass
+                || crate::sim::ai_base_defense::dynamic_ai_bypass_anchor_building_cap(
+                    debug_tools,
+                    dyn_preset,
+                    ty,
+                )
+                .is_some()
+                || (dyn_preset.is_some_and(|p| !p.ext.is_empty())
+                    && !dyn_preset.is_some_and(|p| p.ext.bypasses_build_limit(&ty.id)));
+            if !is_bug_rush || enforce_limit || is_terminal_sw {
+                let prereqs_ok = (is_bug_rush && !is_terminal_sw)
+                    || crate::sim::production::owns_prerequisites(
+                        &substrate.entities,
+                        interner,
+                        rules,
+                        house,
+                        ty,
+                    );
+                let limit_ok = !enforce_limit
+                    || crate::sim::production::can_build(
+                        &substrate.entities,
+                        interner,
+                        type_tech_levels,
+                        production,
+                        session,
+                        debug_tools,
+                        &*houses,
+                        triggers,
+                        ext_modules,
+                        rules,
+                        owner,
+                        ty,
+                        true,
+                        false,
+                    ) == crate::sim::production::CanBuild::Yes;
+                return !prereqs_ok || !limit_ok;
+            }
+            false
+        });
+        if blocked {
+            if let Some(house) = houses.get_mut(&owner) {
+                house.base_plan_mut().move_to_end(index);
+            }
+            return;
+        }
     }
     if let Some(house) = houses.get_mut(&owner) {
         house.ai_production_mut().building_choice = node.type_or_control;
@@ -1194,22 +2181,47 @@ fn vera_extra_factory(
         CanBuild, can_build, npatch_ai_limit_reached, owns_prerequisites,
     };
     let house = houses.get(&owner)?;
+    if crate::sim::ai_base_defense::dynamic_ai_preset_for_rules(debug_tools, houses, rules, owner)
+        .is_some_and(|p| p.ext.factory_caps != crate::sim::ai_doctrine::AiFactoryCaps::EMPTY)
+    {
+        return None;
+    }
     let ai_rules = house.ai_rules(rules);
     let credits = house.difficulty_value(ai_rules.vera_extra_factory_credits()?);
     let most = house.difficulty_value(ai_rules.vera_war_factory_counts()?);
     if house.economy().available_money() < credits {
         return None;
     }
+    let sw_allowed = session.game_options().super_weapons
+        && !crate::sim::cheats::trainer_ai_sw_disabled(session, debug_tools, houses, owner);
     let factory = crate::sim::ai_buildable::first_buildable_from_array(
         rules,
         &rules.build_weapons_types,
         interner.resolve(house.house_type_id()),
         house.side_index(),
-        session.game_options().super_weapons,
+        sw_allowed,
     )?;
     let nodes = house.base_plan().nodes();
     let stands =
         |node: &BasePlanNode| node_satisfied(substrate, overlays, rules, owner, node, registry);
+    // For dynamically spawned AI houses, let the house finish its first Radar (T2) and
+    // Battle Lab / Tech Center (T3) before splicing extra War Factories #2+ in front of them.
+    if crate::sim::cheats::trainer_is_dynamic_ai_house(debug_tools, owner) {
+        let pending_tech = nodes.iter().any(|node| {
+            node.retry_count < 3
+                && !stands(node)
+                && rules.building_type_at(node.type_or_control).is_some_and(|ty| {
+                    rules
+                        .build_radar_types
+                        .iter()
+                        .chain(rules.build_tech_types.iter())
+                        .any(|id| id.eq_ignore_ascii_case(&ty.id))
+                })
+        });
+        if pending_tech {
+            return None;
+        }
+    }
     let planned = || {
         nodes
             .iter()
@@ -1258,6 +2270,612 @@ fn vera_extra_factory(
         .max(1)
         .max(after_factories);
     Some((at, factory.base_plan_type_index))
+}
+
+/// Tier-aware industrial & superweapon expansion for dynamically spawned AIs:
+/// - `Normal1x` ("标准困难电脑") + `Conservative`: disabled (standard Hard AI).
+/// - `Fast2x` ("2倍生产速度"): after Radar + Tech Lab, expands up to 2 WF / 2 Rax / 2 Air / 1 SW.
+/// - `Ultra4x` ("4倍生产速度"): after Radar + Tech Lab, expands up to 4 WF / 3 Rax / 2 Air / 2 SW.
+/// - `Burst1000` ("Bug级建造") or `BugRush`: rapid rule-breaking expansion up to 6 WF / 4 Rax /
+///   3 Air / 4 SW / 2 SecSW, strictly bounded at `<= 72` base-plan nodes to prevent lag.
+#[allow(clippy::too_many_arguments)]
+fn dynamic_ai_crazy_expansion(
+    substrate: &ObjectSubstrate,
+    interner: &StringInterner,
+    type_tech_levels: &TypeTechLevels,
+    production: &ProductionState,
+    session: &ScenarioSession,
+    debug_tools: &DebugTools,
+    houses: &Houses,
+    terrain: Option<&ResolvedTerrainGrid>,
+    overlays: Option<&OverlayGrid>,
+    triggers: &TriggerRuntime,
+    ext_modules: &ExtModules,
+    rules: &RuleSet,
+    owner: InternedId,
+    registry: Option<&OverlayTypeRegistry>,
+    defers_defense: bool,
+) -> Option<(usize, i32)> {
+    use crate::sim::production::{CanBuild, can_build, owns_prerequisites};
+
+    if !crate::sim::cheats::trainer_is_dynamic_ai_house(debug_tools, owner) {
+        return None;
+    }
+    let doctrine = debug_tools.ai_doctrine();
+    let preset =
+        crate::sim::ai_base_defense::dynamic_ai_preset_for_rules(debug_tools, houses, rules, owner);
+    let has_ext_expansion = preset.is_some_and(|p| {
+        p.ext.factory_caps != crate::sim::ai_doctrine::AiFactoryCaps::EMPTY
+            || p.ext.defense_after_production
+            || !p.ext.defense_queue.is_empty()
+            || p.ext.defense_crawl
+            || !p.ext.bypass_build_limit_types.is_empty()
+            || !p.ext.multi_gunship_spawns.is_empty()
+            || p.ext.max_primary_sw.is_some()
+            || p.ext.max_secondary_sw.is_some()
+    });
+    let style = preset
+        .map(|p| p.style)
+        .unwrap_or(crate::sim::ai_doctrine::AiTacticalStyle::InfantryArmorCombined);
+    let bug_rush = doctrine.build_mode.allows_dense_multi_factory();
+    // Base tier caps; styles with explicit structural demands or configured `preset.ext`
+    // expand across ALL 4 `AiProdSpeed` tiers (`1x`, `2x`, `4x`, `11x`)!
+    let (base_wf, base_rax, base_air, mut max_nodes) =
+        match doctrine.prod_speed.extra_factory_caps(bug_rush) {
+            Some((wf, rax, air, _, _, nodes)) => (wf, rax, air, nodes),
+            None => match style {
+                crate::sim::ai_doctrine::AiTacticalStyle::BunkerCrawlArmorPush => (1, 1, 1, 52),
+                crate::sim::ai_doctrine::AiTacticalStyle::MassAirAndFlyingArmor => (2, 1, 3, 52),
+                crate::sim::ai_doctrine::AiTacticalStyle::NavalAirAmphibious => (1, 1, 3, 54),
+                crate::sim::ai_doctrine::AiTacticalStyle::ArmorPlusFlyingInfantry
+                | crate::sim::ai_doctrine::AiTacticalStyle::InfantryArmorCombined => {
+                    if has_ext_expansion {
+                        (1, 1, 1, 72)
+                    } else {
+                        (0, 0, 0, 56)
+                    }
+                }
+            },
+        };
+    let (sw_c, sec_sw_cap) = crate::sim::ai_base_defense::dynamic_ai_superweapon_target_caps(
+        debug_tools,
+        houses,
+        rules,
+        owner,
+    );
+    if has_ext_expansion {
+        max_nodes = max_nodes.max(96);
+    }
+    let house = houses.get(&owner)?;
+    if house.economy().available_money() < 500 {
+        return None;
+    }
+    let country = interner.resolve(house.house_type_id());
+    let side = house.side_index();
+    let nodes = house.base_plan().nodes();
+    let sw_disabled =
+        crate::sim::cheats::trainer_ai_sw_disabled(session, debug_tools, houses, owner);
+    let at_node_cap = nodes.len() >= max_nodes;
+    // Anti-lag hard cap on total base-plan growth (exempts missing first superweapons below).
+    if at_node_cap && (sw_disabled || (sw_c == 0 && sec_sw_cap == 0)) {
+        return None;
+    }
+    let stands =
+        |node: &BasePlanNode| node_satisfied(substrate, overlays, rules, owner, node, registry);
+
+    // Finish Radar (T2) and Battle Lab / Tech Center (T3) (plus any inferred `PowersUpBuilding=`
+    // tech plug) before splicing extra factories, except `MassAirAndFlyingArmor` early airfields.
+    let pending_core_tech = nodes.iter().any(|node| {
+        node.retry_count < 3
+            && !stands(node)
+            && rules.building_type_at(node.type_or_control).is_some_and(|ty| {
+                ty.building_upgrade().host().is_some()
+                    || ty.building_upgrade().slots() > 0
+                    || rules
+                        .build_radar_types
+                        .iter()
+                        .chain(rules.build_tech_types.iter())
+                        .any(|id| id.eq_ignore_ascii_case(&ty.id))
+            })
+    });
+
+    let cross_subfaction = preset.is_some_and(|p| p.ext.cross_subfaction);
+    let has_ext = preset.is_some_and(|p| !p.ext.is_empty());
+    let country_masks = crate::sim::ai_buildable::CountryBuildMasks::for_country(rules, country);
+    let is_legal_expansion_type = |ty: &ObjectType| -> bool {
+        if preset.is_some_and(|p| p.ext.forbids_building(&ty.id)) {
+            return false;
+        }
+        let cap_bypass =
+            crate::sim::ai_base_defense::dynamic_ai_whitelisted_cap_bypass(preset, rules, ty);
+        let tl = if cap_bypass {
+            rules
+                .base_tech_manifest()
+                .get(&ty.id)
+                .map_or(ty.tech_level, |e| e.tech_level)
+                .clamp(1, 12)
+        } else {
+            type_tech_levels.get(ty)
+        };
+        let eff_house_tl = if cap_bypass {
+            house.tech_level().max(12)
+        } else {
+            house.tech_level()
+        };
+        let has_ai_lock = rules
+            .base_tech_manifest()
+            .get(&ty.id)
+            .is_some_and(|e| e.has_ai_lock);
+        let allowed = if cap_bypass {
+            true
+        } else if cross_subfaction {
+            !crate::sim::ai_buildable::building_requires_foreign_con_yard(
+                rules,
+                ty,
+                country,
+                country_masks,
+                side,
+                true,
+            ) && crate::sim::ai_buildable::candidate_allowed_cross_subfaction(
+                ty,
+                country,
+                side,
+                !sw_disabled,
+                rules,
+            )
+        } else {
+            crate::sim::ai_buildable::candidate_allowed(
+                ty,
+                country_masks,
+                side,
+                !sw_disabled,
+                rules,
+            )
+        };
+        tl >= 0
+            && tl <= eff_house_tl
+            && !has_ai_lock
+            && ty.building_upgrade().host().is_none()
+            && allowed
+    };
+    let can_add_type = |ty: &ObjectType| -> bool {
+        let has_anchor_cap = crate::sim::ai_base_defense::dynamic_ai_bypass_anchor_building_cap(
+            debug_tools,
+            preset,
+            ty,
+        )
+        .is_some();
+        let bypass_bl = (preset.is_some_and(|p| p.ext.bypasses_build_limit(&ty.id))
+            && !has_anchor_cap)
+            || (!has_ext && bug_rush);
+        is_legal_expansion_type(ty)
+            && can_build(
+                &substrate.entities,
+                interner,
+                type_tech_levels,
+                production,
+                session,
+                debug_tools,
+                houses,
+                triggers,
+                ext_modules,
+                rules,
+                owner,
+                ty,
+                false,
+                false,
+            ) == CanBuild::Yes
+            && (bypass_bl
+                || can_build(
+                    &substrate.entities,
+                    interner,
+                    type_tech_levels,
+                    production,
+                    session,
+                    debug_tools,
+                    houses,
+                    triggers,
+                    ext_modules,
+                    rules,
+                    owner,
+                    ty,
+                    true,
+                    false,
+                ) == CanBuild::Yes)
+            && owns_prerequisites(&substrate.entities, interner, rules, house, ty)
+    };
+
+    // Resolve faction's key industrial & superweapon building indices.
+    let war_factory = crate::sim::ai_buildable::first_buildable_from_array_for_side(
+        rules,
+        &rules.build_weapons_types,
+        country,
+        side,
+        !sw_disabled,
+        cross_subfaction,
+    )
+    .filter(|ty| !preset.is_some_and(|p| p.ext.forbids_building(&ty.id)));
+    let barracks = crate::sim::ai_buildable::first_buildable_from_array_for_side(
+        rules,
+        &rules.build_barracks_types,
+        country,
+        side,
+        !sw_disabled,
+        cross_subfaction,
+    )
+    .filter(|ty| !preset.is_some_and(|p| p.ext.forbids_building(&ty.id)));
+    let bldg_count = rules
+        .type_array_ids(crate::rules::object_type::ObjectCategory::Building)
+        .len();
+    let airfield = (0..bldg_count)
+        .filter_map(|i| rules.building_type_at(i as i32))
+        .find(|ty| {
+            ty.factory_type() == Some(crate::rules::object_type::FactoryType::AircraftType)
+                && !ty.naval
+                && !ty.is_base_defense
+                && !preset.is_some_and(|p| p.ext.is_runway_type(&ty.id))
+                && is_legal_expansion_type(ty)
+                && can_add_type(ty)
+        });
+    let runway_building = preset.and_then(|p| {
+        p.ext
+            .factory_caps
+            .runway_types
+            .iter()
+            .filter_map(|id| rules.object_in_category(ObjectCategory::Building, id))
+            .find(|ty| is_legal_expansion_type(ty) && can_add_type(ty))
+    });
+    let naval_yard = (house.ai_production().naval_allowed
+        && (!has_ext || crate::sim::ai_base_defense::map_has_water_cells(terrain)))
+        .then(|| {
+            crate::sim::ai_buildable::first_buildable_from_array_for_side(
+                rules,
+                &rules.shipyard_types,
+                country,
+                side,
+                !sw_disabled,
+                cross_subfaction,
+            )
+            .filter(|ty| is_legal_expansion_type(ty) && can_add_type(ty))
+            .or_else(|| {
+                (0..bldg_count)
+                    .filter_map(|i| rules.building_type_at(i as i32))
+                    .find(|ty| {
+                        ty.naval
+                            && !ty.is_base_defense
+                            && ty.factory_type()
+                                == Some(crate::rules::object_type::FactoryType::UnitType)
+                            && is_legal_expansion_type(ty)
+                            && can_add_type(ty)
+                    })
+            })
+        })
+        .flatten();
+    let ranked_sw = crate::sim::ai_buildable::rank_faction_superweapon_buildings_for_side(
+        rules,
+        |ty| type_tech_levels.get(ty),
+        house.tech_level(),
+        country,
+        country_masks,
+        side,
+        !sw_disabled,
+        cross_subfaction,
+    );
+    let mut eligible_ranked_sw = ranked_sw
+        .iter()
+        .copied()
+        .filter_map(|idx| rules.building_type_at(idx))
+        .filter(|ty| is_legal_expansion_type(ty));
+    let superweapon = eligible_ranked_sw.next();
+    let secondary_sw = eligible_ranked_sw.next();
+
+    let defense_interleave_state = if defers_defense {
+        None
+    } else {
+        let is_bunker = style == crate::sim::ai_doctrine::AiTacticalStyle::BunkerCrawlArmorPush
+            || preset.is_some_and(|p| p.ext.defense_crawl || !p.ext.defense_queue.is_empty());
+        let def_cap = if preset.is_some_and(|p| p.ext.defense_crawl || !p.ext.defense_queue.is_empty()) {
+            36
+        } else if is_bunker {
+            match doctrine.prod_speed {
+                crate::sim::ai_doctrine::AiProdSpeed::Normal1x => 8,
+                crate::sim::ai_doctrine::AiProdSpeed::Fast2x => 14,
+                crate::sim::ai_doctrine::AiProdSpeed::Ultra4x => 20,
+                crate::sim::ai_doctrine::AiProdSpeed::Burst1000 => 26,
+            }
+        } else {
+            match doctrine.prod_speed {
+                crate::sim::ai_doctrine::AiProdSpeed::Normal1x => 6,
+                crate::sim::ai_doctrine::AiProdSpeed::Fast2x => 10,
+                crate::sim::ai_doctrine::AiProdSpeed::Ultra4x => 14,
+                crate::sim::ai_doctrine::AiProdSpeed::Burst1000 => 18,
+            }
+        };
+        let has_defs = !rules.base_defense_types(side).is_empty()
+            || preset.is_some_and(|p| !p.ext.defense_queue.is_empty());
+        if !has_defs {
+            None
+        } else {
+            let mut def_standing = 0usize;
+            let mut def_pending = 0usize;
+            for n in nodes.iter() {
+                if n.type_or_control == -1 {
+                    def_pending += 1;
+                } else if rules.building_type_at(n.type_or_control).is_some_and(|t| {
+                    (t.is_base_defense && crate::sim::ai_base_defense::is_offensive_defense(t, rules))
+                        || preset.is_some_and(|p| {
+                            p.ext
+                                .defense_queue
+                                .iter()
+                                .any(|i| i.type_id.eq_ignore_ascii_case(&t.id))
+                        })
+                }) {
+                    if stands(n) {
+                        def_standing += 1;
+                    } else {
+                        def_pending += 1;
+                    }
+                }
+            }
+            Some((def_standing, def_pending, def_cap, if is_bunker { 3 } else { 2 }))
+        }
+    };
+
+    let (mut wf_cap, wf_div, mut rax_cap, rax_div, mut air_cap, air_div, mut naval_cap, naval_div) =
+        match style {
+            crate::sim::ai_doctrine::AiTacticalStyle::ArmorPlusFlyingInfantry => {
+                let wf_c = if base_wf > 0 && airfield.is_none() {
+                    base_wf.saturating_add(1).min(7)
+                } else {
+                    base_wf
+                };
+                (wf_c, 2, base_rax.min(1), 1, base_air.min(1), 1, 0, 1)
+            }
+            crate::sim::ai_doctrine::AiTacticalStyle::InfantryArmorCombined => {
+                let wf_c = if base_wf > 0 && airfield.is_none() {
+                    base_wf.saturating_add(1).min(7)
+                } else {
+                    base_wf
+                };
+                (wf_c, 2, base_rax, 2, base_air.min(2), 1, 0, 1)
+            }
+            crate::sim::ai_doctrine::AiTacticalStyle::BunkerCrawlArmorPush => {
+                let wf_c = if base_wf > 0 && airfield.is_none() {
+                    base_wf.saturating_add(1).min(7)
+                } else {
+                    base_wf
+                };
+                (wf_c, 2, base_rax.min(2), 1, base_air.min(2), 1, 0, 1)
+            }
+            crate::sim::ai_doctrine::AiTacticalStyle::MassAirAndFlyingArmor => {
+                let air_c = match doctrine.prod_speed {
+                    crate::sim::ai_doctrine::AiProdSpeed::Normal1x => 3,
+                    crate::sim::ai_doctrine::AiProdSpeed::Fast2x => 4,
+                    crate::sim::ai_doctrine::AiProdSpeed::Ultra4x => 6,
+                    crate::sim::ai_doctrine::AiProdSpeed::Burst1000 => 8,
+                };
+                let wf_c = if airfield.is_none() {
+                    base_wf.saturating_add(2).min(8)
+                } else {
+                    base_wf.max(2)
+                };
+                (wf_c, 2, base_rax.min(2), 1, air_c, 3, 0, 1)
+            }
+            crate::sim::ai_doctrine::AiTacticalStyle::NavalAirAmphibious => {
+                let naval_c = match doctrine.prod_speed {
+                    crate::sim::ai_doctrine::AiProdSpeed::Normal1x => 2,
+                    crate::sim::ai_doctrine::AiProdSpeed::Fast2x => 3,
+                    crate::sim::ai_doctrine::AiProdSpeed::Ultra4x => 3,
+                    crate::sim::ai_doctrine::AiProdSpeed::Burst1000 => 4,
+                };
+                let air_c = match doctrine.prod_speed {
+                    crate::sim::ai_doctrine::AiProdSpeed::Normal1x => 3,
+                    crate::sim::ai_doctrine::AiProdSpeed::Fast2x => 4,
+                    crate::sim::ai_doctrine::AiProdSpeed::Ultra4x => 5,
+                    crate::sim::ai_doctrine::AiProdSpeed::Burst1000 => 6,
+                };
+                let mut wf_c = if airfield.is_none() {
+                    base_wf.saturating_add(1).min(7)
+                } else {
+                    base_wf.max(2)
+                };
+                if naval_yard.is_none() {
+                    wf_c = wf_c.saturating_add(1).min(8);
+                }
+                (wf_c, 2, base_rax.min(2), 1, air_c, 3, naval_c, 3)
+            }
+        };
+    let mut runway_cap = 0usize;
+    if let Some(p) = preset {
+        if let Some(c) = p.ext.factory_caps.barracks {
+            rax_cap = usize::from(c);
+        }
+        if let Some(c) = p.ext.factory_caps.war_factory {
+            wf_cap = usize::from(c);
+        }
+        if let Some(c) = p.ext.factory_caps.airfield {
+            air_cap = usize::from(c);
+        }
+        if let Some(c) = p.ext.factory_caps.runway {
+            runway_cap = usize::from(c);
+        }
+        if let Some(c) = p.ext.factory_caps.shipyard {
+            naval_cap = usize::from(c);
+        }
+    }
+    if style == crate::sim::ai_doctrine::AiTacticalStyle::MassAirAndFlyingArmor
+        && !at_node_cap
+        && let Some(early_air) = crate::sim::ai_base_defense::dynamic_ai_mass_air_early_airfield_pick(
+            interner, house, rules, preset, nodes, &stands, &can_add_type, airfield, air_cap,
+            runway_building, runway_cap,
+        )
+    {
+        return Some(early_air);
+    }
+    if pending_core_tech {
+        return None;
+    }
+    let sw_front_at = nodes
+        .iter()
+        .position(|n| !stands(n))
+        .unwrap_or(nodes.len())
+        .max(1)
+        .min(nodes.len());
+    // Prioritize missing/buried 1st primary/secondary superweapon ahead of 36 defense
+    // towers once core T3 + basic production stand, exempting `max_nodes` once per SW slot.
+    let missing_first_sw_slots = if !sw_disabled {
+        let basic_prod_ready = crate::sim::ai_base_defense::dynamic_ai_basic_production_ready(
+            interner, house, war_factory, wf_cap, barracks, rax_cap, airfield, air_cap, naval_yard,
+            naval_cap,
+        );
+        let (priority_sw, missing_slots) = crate::sim::ai_base_defense::dynamic_ai_priority_first_sw(
+            interner, house, nodes, &stands, &can_add_type, superweapon, sw_c, secondary_sw,
+            sec_sw_cap, sw_front_at, max_nodes, basic_prod_ready,
+        );
+        if let Some(idx) = priority_sw {
+            return Some((sw_front_at, idx));
+        }
+        missing_slots
+    } else {
+        0
+    };
+    if at_node_cap {
+        return None;
+    }
+    let (bypass_anchor_bldg, bypass_anchor_cap) =
+        crate::sim::ai_base_defense::pick_dynamic_ai_bypass_anchor_expansion(
+            interner, debug_tools, house, rules, preset, nodes, &stands, &is_legal_expansion_type,
+            &can_add_type,
+        );
+    // Priority expansion targets: (type, standing_cap, priority_weight_divisor, is_runway_pool, is_sw)
+    let targets: [(Option<&ObjectType>, usize, usize, bool, bool); 8] = [
+        (naval_yard.filter(|_| naval_cap > 0), naval_cap, naval_div, false, false),
+        (airfield, air_cap, air_div, false, false),
+        (runway_building.filter(|_| runway_cap > 0), runway_cap, 3, true, false),
+        (war_factory, wf_cap, wf_div, false, false),
+        (barracks, rax_cap, rax_div, false, false),
+        (bypass_anchor_bldg, bypass_anchor_cap, 2, false, false),
+        (superweapon.filter(|_| !sw_disabled && sw_c > 0), sw_c, 1, false, true),
+        (secondary_sw.filter(|_| !sw_disabled && sec_sw_cap > 0), sec_sw_cap, 1, false, true),
+    ];
+
+    let mut best: Option<(usize, usize, i32)> = None;
+    for (ty_opt, cap, weight_div, is_runway_pool, is_sw_slot) in targets {
+        let Some(ty) = ty_opt else {
+            continue;
+        };
+        let sw_multi_bypass = is_sw_slot
+            && crate::sim::ai_base_defense::dynamic_ai_allows_multi_superweapon_bypass(
+                interner, session, debug_tools, houses, rules, type_tech_levels, owner, ty,
+            );
+        let bypass_bl = preset.is_some_and(|p| p.ext.bypasses_build_limit(&ty.id))
+            || (!has_ext && bug_rush)
+            || sw_multi_bypass;
+        let effective_cap = if !bypass_bl && ty.build_limit > 0 {
+            cap.min(ty.build_limit as usize)
+        } else {
+            cap
+        };
+        if effective_cap == 0 {
+            continue;
+        }
+        let type_idx = ty.base_plan_type_index;
+        let matches_pool = |node_ty_idx: i32| -> bool {
+            if is_runway_pool {
+                rules
+                    .building_type_at(node_ty_idx)
+                    .is_some_and(|t| preset.is_some_and(|p| p.ext.is_runway_type(&t.id)))
+            } else {
+                node_ty_idx == type_idx
+            }
+        };
+        let mut standing_count = 0usize;
+        let mut pending_count = 0usize;
+        for n in nodes.iter().filter(|n| matches_pool(n.type_or_control)) {
+            if stands(n) {
+                standing_count += 1;
+            } else {
+                pending_count += 1;
+            }
+        }
+        let owned_live = if is_runway_pool {
+            preset.map_or(0usize, |p| {
+                p.ext
+                    .factory_caps
+                    .runway_types
+                    .iter()
+                    .filter_map(|id| interner.get(id))
+                    .map(|tid| {
+                        house
+                            .tracking()
+                            .owned_count(EntityCategory::Structure, tid)
+                            .max(0) as usize
+                    })
+                    .sum()
+            })
+        } else {
+            interner.get(&ty.id).map_or(0usize, |tid| {
+                house
+                    .tracking()
+                    .owned_count(EntityCategory::Structure, tid)
+                    .max(0) as usize
+            })
+        };
+        let effective_standing = standing_count.max(owned_live);
+        let has_explicit_cap = preset.is_some_and(|p| match ty.factory_type() {
+            Some(FactoryType::InfantryType) => p.ext.factory_caps.barracks.is_some(),
+            Some(FactoryType::UnitType) if !ty.naval => p.ext.factory_caps.war_factory.is_some(),
+            Some(FactoryType::UnitType) if ty.naval => p.ext.factory_caps.shipyard.is_some(),
+            Some(FactoryType::AircraftType) if is_runway_pool => p.ext.factory_caps.runway.is_some(),
+            Some(FactoryType::AircraftType) => p.ext.factory_caps.airfield.is_some(),
+            _ => false,
+        });
+        // Strictly obey configured `factory_caps`, superweapon tier caps, bypass anchor caps,
+        // and non-bypassed `BuildLimit`!
+        let is_bypass_anchor =
+            bypass_anchor_bldg.is_some_and(|a| a.base_plan_type_index == ty.base_plan_type_index);
+        if has_explicit_cap || is_sw_slot || is_bypass_anchor || (!bypass_bl && ty.build_limit > 0)
+        {
+            if effective_standing + pending_count >= effective_cap {
+                continue;
+            }
+        } else if effective_standing >= effective_cap
+            || pending_count >= 2
+            || effective_standing + pending_count >= effective_cap + 2
+        {
+            continue;
+        }
+        if !can_add_type(ty) {
+            continue;
+        }
+        let rank = (effective_standing + pending_count) / weight_div.max(1);
+        if best.is_none_or(|(best_rank, best_cnt, _)| {
+            rank < best_rank || (rank == best_rank && effective_standing < best_cnt)
+        }) {
+            best = Some((rank, effective_standing, type_idx));
+        }
+    }
+
+    // Interleave defense towers with factory expansion so defenses establish early
+    // and scale steadily without ever starving factories or superweapons.
+    let chosen_type = if let Some((def_standing, def_pending, def_cap, ratio_div)) =
+        defense_interleave_state
+        && def_standing < def_cap
+        && def_pending == 0
+        && nodes.len().saturating_add(missing_first_sw_slots) < max_nodes
+    {
+        let def_rank = def_standing / ratio_div.max(1);
+        match best {
+            Some((best_rank, _, factory_type)) if best_rank < def_rank || (def_standing >= 2 && best_rank == def_rank) => {
+                factory_type
+            }
+            _ => -1,
+        }
+    } else {
+        let (_, _, chosen) = best?;
+        chosen
+    };
+    Some((sw_front_at, chosen_type))
 }
 
 /// The plan index after the last node of `type_index`, 0 without one.
@@ -1313,15 +2931,19 @@ fn scan_base_perimeter(
     interner: &StringInterner,
     terrain_objects: &TerrainObjectStore,
     session: &ScenarioSession,
+    debug_tools: &DebugTools,
     houses: &mut Houses,
     resolved_terrain: Option<&ResolvedTerrainGrid>,
     overlays: Option<&OverlayGrid>,
     rules: &RuleSet,
     owner: InternedId,
+    tech_allowed: impl Fn(&ObjectType) -> bool,
 ) {
     use crate::map::cell_index::NativeCellIdentity;
     use crate::map::resolved_terrain::NativeCellQuery;
 
+    let sw_allowed = session.game_options().super_weapons
+        && !crate::sim::cheats::trainer_ai_sw_disabled(session, debug_tools, houses, owner);
     let (Some(house), Some(terrain)) = (houses.get(&owner), resolved_terrain) else {
         // Mapless component fixtures have no native CellClass receiver.
         return;
@@ -1340,8 +2962,9 @@ fn scan_base_perimeter(
             types,
             country,
             house.side_index(),
-            session.game_options().super_weapons,
+            sw_allowed,
         )
+        .filter(|ty| tech_allowed(ty))
         .and_then(|ty| rules.building_type_index(&ty.id))
     });
     let (x, y, width, height) = house.base_reservation().bounds();
@@ -1555,22 +3178,51 @@ fn power_plant_to_splice(
     let side = houses.get(&owner)?.side_index();
     let unpowered = PowerState::default();
     let power = power_states.get(&owner).unwrap_or(&unpowered);
-    let drain = ty.power_drain();
+    let drain = crate::sim::power_system::scale_building_drain_for_preset_ext(
+        ty.power_drain(),
+        ty,
+        power.offline_preset_ext(),
+    );
+    let is_dynamic = crate::sim::cheats::trainer_is_dynamic_ai_house(debug_tools, owner);
+    let dyn_preset = dynamic_ai_preset_for_rules(debug_tools, houses, rules, owner);
+    let dynamic_surplus = if is_dynamic {
+        dynamic_power_surplus(entities, interner, rules, owner, dyn_preset)
+    } else {
+        0
+    };
+    let surplus = power.power_surplus(rules).max(dynamic_surplus);
     // `0x004FE6FC..0x004FE71D`: dword SUB, ADD and a signed compare.
-    let output = power
-        .total_output()
-        .wrapping_sub(power.power_surplus(rules));
-    let short = power.total_drain().wrapping_add(drain) > output;
+    let output = power.total_output().wrapping_sub(surplus);
+    let already_low = power.total_drain() > power.total_output();
+    let short = power.total_drain().wrapping_add(drain.max(0)) > output;
+    // Allow splicing power plants even when the planned node has `drain <= 0` (e.g.
+    // walls/pillboxes) if the house is already in low power or a dynamic AI fell below
+    // its power safety margin, while never interrupting another power plant or ConYard.
+    let offline_mode = crate::sim::cheats::trainer_available(session, debug_tools, houses);
+    let filter_plant = is_dynamic || offline_mode;
+    let skip_zero_drain = drain <= 0 && !(offline_mode && already_low) && !(is_dynamic && short);
     if !short
         || ty.build_const_eligible()
-        || drain <= 0
+        || ty.power > 0
+        || skip_zero_drain
         || (!rules.ra2()
             && (power.blackout_remaining(session.binary_frame()) > 0
                 || power.has_drained_power_source()))
+        || (filter_plant
+            && emp_power_plants_suppress_splice(
+                entities, interner, rules, owner, power, drain, surplus,
+            ))
     {
         return None;
     }
-    if rules.ares_form() {
+    // A non-producing or forbidden plant would be removed and reinserted every tick.
+    let plant_usable = |&idx: &i32| {
+        !filter_plant
+            || rules.building_type_at(idx).is_some_and(|p| {
+                p.power > 0 && !dyn_preset.is_some_and(|pr| pr.ext.forbids_building(&p.id))
+            })
+    };
+    let picked = if rules.ares_form() {
         ares_power_plant(
             entities,
             interner,
@@ -1589,7 +3241,6 @@ fn power_plant_to_splice(
     } else {
         let plants = &rules.general.building_types;
         let index = |name: Option<&str>| name.and_then(|name| rules.building_type_index(name));
-        // A missing plant is dereferenced natively (module residual): no splice.
         match side {
             0 => index(plants.gdi_power_plant.as_deref()),
             2 if !rules.ra2() => index(plants.third_power_plant.as_deref()),
@@ -1605,9 +3256,11 @@ fn power_plant_to_splice(
                         .building_type_at(advanced)
                         .is_some_and(|advanced| advanced.prerequisite.is_empty())
                 })
+                .filter(plant_usable)
                 .or_else(|| index(plants.nod_regular_power.as_deref())),
         }
-    }
+    };
+    picked.filter(plant_usable)
 }
 
 /// Ares 3.0 replaces the stock choice (`0x004FE782`, six bytes, resuming at
@@ -1641,35 +3294,80 @@ fn ares_power_plant(
     use crate::sim::production::{CanBuild, can_build, owns_prerequisites};
     let house = houses.get(&owner)?;
     let candidates = rules.ares_power_plants(interner.resolve(house.house_type_id()), side);
+    let is_dynamic = crate::sim::cheats::trainer_is_dynamic_ai_house(debug_tools, owner);
+    let player_rules = house.commander_uses_player_rules(session.rule_policy());
+    let offline_guard =
+        crate::sim::cheats::trainer_available(session, debug_tools, houses) || is_dynamic;
+    let dyn_preset = crate::sim::ai_base_defense::dynamic_ai_preset_for_rules(
+        debug_tools,
+        houses,
+        rules,
+        owner,
+    );
     let buildable: Vec<i32> = candidates
         .iter()
         .copied()
         .filter(|&index| {
             rules.building_type_at(index).is_some_and(|plant| {
-                can_build(
-                    entities,
-                    interner,
-                    type_tech_levels,
-                    production,
-                    session,
-                    debug_tools,
-                    houses,
-                    triggers,
-                    ext_modules,
-                    rules,
-                    owner,
-                    plant,
-                    false,
-                    true,
-                ) == CanBuild::Yes
+                if dyn_preset.is_some_and(|pr| pr.ext.forbids_building(&plant.id)) {
+                    return false;
+                }
+                // Allow `PowersUpBuilding=` power upgrades (e.g. power turbines) whenever an
+                // owned host has a free slot; exclude `TechLevel < 0` AI-only clones under
+                // `player_rules` (which `player_factory_for_new_order` rejects); and in offline
+                // mode exclude any plant whose map-overridden `Power<=0`.
+                let host_ready = plant.building_upgrade().host().is_none()
+                    || find_upgrade_host_cell_in(entities, interner, houses, rules, owner, plant)
+                        .is_some();
+                let tl_ok = (!player_rules && !offline_guard) || type_tech_levels.get(plant) >= 0;
+                (!offline_guard || plant.power > 0)
+                    && tl_ok
+                    && host_ready
+                    && can_build(
+                        entities,
+                        interner,
+                        type_tech_levels,
+                        production,
+                        session,
+                        debug_tools,
+                        houses,
+                        triggers,
+                        ext_modules,
+                        rules,
+                        owner,
+                        plant,
+                        false,
+                        true,
+                    ) == CanBuild::Yes
                     && owns_prerequisites(entities, interner, rules, house, plant)
             })
         })
         .collect();
     if buildable.is_empty() {
-        // No candidate at all is fatal natively (`0x1001DEF6`, a module
-        // residual); VERA splices nothing.
-        return candidates.first().copied();
+        // In offline/dynamic/player-rules AI mode, never force-splice an unbuildable/locked
+        // or `TechLevel=-1` power plant (which would strip-then-re-splice forever).
+        if offline_guard || player_rules {
+            return None;
+        }
+        return candidates
+            .iter()
+            .copied()
+            .find(|&idx| {
+                rules
+                    .building_type_at(idx)
+                    .is_some_and(|p| p.building_upgrade().host().is_none())
+            })
+            .or_else(|| candidates.first().copied());
+    }
+    // For dynamic or commander AIs, prefer zero-footprint `PowersUpBuilding=` power upgrades
+    // onto bare hosts first (e.g. power turbines), then pick the highest-output standalone plant
+    // (e.g. nuclear reactor over basic reactor) instead of burning Yard time on tiny plants.
+    if is_dynamic || player_rules {
+        return buildable.iter().copied().max_by_key(|&idx| {
+            rules
+                .building_type_at(idx)
+                .map_or((false, 0), |p| (p.building_upgrade().host().is_some(), p.power))
+        });
     }
     let last = buildable.len() as i32 - 1;
     let picked = rng.next_range_i32_inclusive(0, last);
@@ -1709,7 +3407,24 @@ pub(crate) fn exit_building(
     registry: Option<&OverlayTypeRegistry>,
     effects: &mut FrameEffects<'_>,
 ) -> BuildingExit {
-    let Some(owner) = sim.substrate.entities.get(factory).map(|yard| yard.owner()) else {
+    let Some((owner, yard_alive)) = sim.substrate.entities.get(factory).map(|yard| {
+        let is_yard_type = yard.seldom.type_facts.build_const_eligible()
+            || sim
+                .interner
+                .object_type(yard.type_ref(), rules)
+                .is_some_and(|ty| {
+                    ty.construction_yard
+                        || ty.build_const_eligible()
+                        || ty.factory_type() == Some(FactoryType::BuildingType)
+                });
+        let alive = yard.category() == EntityCategory::Structure
+            && yard.lifecycle.object_alive()
+            && !yard.lifecycle.in_limbo()
+            && !yard.death.is_dying()
+            && yard.health.current() > 0
+            && is_yard_type;
+        (yard.owner(), alive)
+    }) else {
         return BuildingExit::Failed;
     };
     let policy = sim.session.rule_policy();
@@ -1719,6 +3434,20 @@ pub(crate) fn exit_building(
         .get(&owner)
         .is_none_or(|house| house.is_controlled_by_human(policy))
     {
+        return BuildingExit::Failed;
+    }
+    if !yard_alive
+        || !house_has_live_building_yard(
+            &sim.substrate.entities,
+            &sim.interner,
+            &sim.houses,
+            rules,
+            owner,
+        )
+    {
+        if let Some(house) = sim.houses.get_mut(&owner) {
+            house.ai_production_mut().clear_building_choice();
+        }
         return BuildingExit::Failed;
     }
     let Some(ty) = sim
@@ -1792,15 +3521,42 @@ pub(crate) fn exit_building(
         ty,
         node,
     );
+    // Install a `PowersUpBuilding=` upgrade directly onto the host building's cell.
+    if ty.building_upgrade().host().is_some() {
+        if site == (0, 0)
+            || !place_building(sim, rules, owner, ty, product, site, registry, effects)
+        {
+            forget_failed_site(&mut sim.houses, &sim.debug_tools, rules, owner, node, site);
+            return BuildingExit::Failed;
+        }
+        if let Some(index) = node
+            && let Some(house) = sim.houses.get_mut(&owner)
+        {
+            house.base_plan_mut().assign_site(
+                index,
+                pack_base_plan_cell(i32::from(site.0), i32::from(site.1)),
+            );
+            house.base_plan_mut().mark_placed(index);
+        }
+        log::info!(
+            "{} installed upgrade {} at ({}, {})",
+            sim.interner.resolve(owner),
+            ty.id,
+            site.0,
+            site.1
+        );
+        return BuildingExit::Placed;
+    }
     // VERA improvement (docs/en/vera-ai.md): where the retail search finds no
     // site, a house VERA AI's commander plays takes an open one
     // ([`open_site`]), so the building it built still goes up.
     let house = &sim.houses[&owner];
     let commander = house.plays_commander();
+    let is_dynamic_ai = crate::sim::cheats::trainer_is_hyper_ai_house(&sim.debug_tools, owner);
     let player_rules = house.commander_uses_player_rules(policy);
     let needs_open_site =
         site == (0, 0) || player_rules && !sim.player_build_area_admits(rules, owner, ty, site);
-    let site = if commander && needs_open_site {
+    let site = if (commander || is_dynamic_ai) && needs_open_site {
         match open_site(
             sim.playfield_bounds(),
             sim.object_placement_scope_depth(),
@@ -1828,7 +3584,7 @@ pub(crate) fn exit_building(
                 open
             }
             None if player_rules => {
-                forget_failed_site(&mut sim.houses, rules, owner, node, site);
+                forget_failed_site(&mut sim.houses, &sim.debug_tools, rules, owner, node, site);
                 return BuildingExit::Failed;
             }
             None => site,
@@ -1850,10 +3606,26 @@ pub(crate) fn exit_building(
             site,
         )
     {
-        forget_failed_site(&mut sim.houses, rules, owner, node, site);
+        forget_failed_site(&mut sim.houses, &sim.debug_tools, rules, owner, node, site);
         return BuildingExit::Failed;
     }
-    let flush = flush_for_placement(
+    let is_any_dynamic_ai =
+        crate::sim::cheats::trainer_is_dynamic_ai_house(&sim.debug_tools, owner);
+    let allow_ruins = if is_any_dynamic_ai {
+        sim.debug_tools
+            .ai_doctrine()
+            .build_mode
+            .allows_clutter_bulldoze()
+    } else {
+        crate::sim::cheats::trainer_build_on_ruins_for(
+            &sim.session,
+            &sim.debug_tools,
+            &sim.houses,
+            owner,
+        )
+    };
+    let mut site = site;
+    let mut flush = flush_for_placement_with_ruins(
         sim.playfield_bounds(),
         sim.playfield_size_height(),
         &sim.substrate.occupancy,
@@ -1868,8 +3640,68 @@ pub(crate) fn exit_building(
         ty,
         site,
         owner,
+        RuinPlacementGuard::from_flags(allow_ruins, &sim.trigger_runtime, &sim.debug_tools.protected_entity_ids),
     );
     sim.apply_call_follow_ups(rules, effects);
+    // For dynamic Helper/Warlord AI: if the first site is blocked or crowded by units,
+    // immediately leap via `open_site` (up to 72 cells across cliffs/plateaus) in the SAME
+    // frame instead of abandoning or stalling the finished factory!
+    if is_dynamic_ai && flush != Flush::Clear {
+        if let Some(open) = open_site(
+            sim.playfield_bounds(),
+            sim.object_placement_scope_depth(),
+            &sim.substrate,
+            &sim.interner,
+            &sim.terrain_objects,
+            &sim.session,
+            &sim.debug_tools,
+            &sim.house_alliances,
+            &sim.houses,
+            &sim.map,
+            rules,
+            owner,
+            ty,
+        ) && open != site
+            && !(rules.phobos()
+                && rules.general.ai_clean_wall_node
+                && ty.wall
+                && !wall_protected_by_neighbour(
+                    &sim.substrate.entities,
+                    &sim.interner,
+                    &sim.substrate.occupancy,
+                    rules,
+                    open,
+                ))
+        {
+            site = open;
+            if let Some(index) = node
+                && let Some(house) = sim.houses.get_mut(&owner)
+            {
+                house.base_plan_mut().assign_site(
+                    index,
+                    pack_base_plan_cell(i32::from(open.0), i32::from(open.1)),
+                );
+            }
+            flush = flush_for_placement_with_ruins(
+                sim.playfield_bounds(),
+                sim.playfield_size_height(),
+                &sim.substrate.occupancy,
+                &sim.substrate.entities,
+                &mut sim.substrate.call_follow_ups,
+                &sim.interner,
+                &sim.terrain_objects,
+                &sim.house_alliances,
+                &sim.houses,
+                sim.map.overlay_grid.as_ref(),
+                rules,
+                ty,
+                site,
+                owner,
+                RuinPlacementGuard::from_flags(allow_ruins, &sim.trigger_runtime, &sim.debug_tools.protected_entity_ids),
+            );
+            sim.apply_call_follow_ups(rules, effects);
+        }
+    }
     match flush {
         Flush::Scattered => {
             // `0x00445237..0x004452C3`.
@@ -1885,15 +3717,20 @@ pub(crate) fn exit_building(
             BuildingExit::TryLater
         }
         Flush::Blocked => {
-            forget_failed_site(&mut sim.houses, rules, owner, node, site);
+            forget_failed_site(&mut sim.houses, &sim.debug_tools, rules, owner, node, site);
             BuildingExit::Failed
         }
         Flush::Clear => {
             if !place_building(sim, rules, owner, ty, product, site, registry, effects) {
-                forget_failed_site(&mut sim.houses, rules, owner, node, site);
+                forget_failed_site(&mut sim.houses, &sim.debug_tools, rules, owner, node, site);
                 return BuildingExit::Failed;
             }
             carry_wall_tower_site(&mut sim.houses, rules, owner, ty, node, site);
+            if is_any_dynamic_ai {
+                crate::sim::ai_base_defense::on_dynamic_ai_building_placed(
+                    &sim.substrate.entities, &mut sim.houses, &mut sim.debug_tools, owner, ty, product, node, site,
+                );
+            }
             log::info!(
                 "{} placed {} at ({}, {})",
                 sim.interner.resolve(owner),
@@ -1940,106 +3777,233 @@ fn open_site(
     if ty.naval && !house.commander_uses_player_rules(session.rule_policy()) {
         return None;
     }
-    let center = match house.base_plan_center() {
+    let base_center = match house.base_plan_center() {
         (0, 0) => house.base_origin(),
         center => center,
+    };
+    let is_crawl_def =
+        crate::sim::build_site::is_defense_crawl_anchor_for_house(debug_tools, houses, owner, ty);
+    let center = if is_crawl_def
+        && let Some(target) = crate::sim::ai_base_site::nearest_enemy_structure_cell(
+            &substrate.entities,
+            interner,
+            debug_tools,
+            houses,
+            rules,
+            owner,
+            house.enemy_house(),
+            (base_center.0 as i16, base_center.1 as i16),
+        )
+    {
+        substrate
+            .entities
+            .owned_ids(owner, EntityCategory::Structure)
+            .iter()
+            .filter_map(|&id| substrate.entities.get(id).map(|e| (id, e)))
+            .filter(|&(_, e)| {
+                e.lifecycle.object_alive()
+                    && !e.lifecycle.in_limbo()
+                    && !e.death.is_dying()
+                    && interner.object_type(e.type_ref(), rules).is_some_and(|ety| {
+                        ety.base_normal
+                            || crate::sim::build_site::is_defense_crawl_anchor_for_house(
+                                debug_tools, houses, owner, ety,
+                            )
+                    })
+            })
+            .min_by_key(|&(id, e)| {
+                let dx = i32::from(e.position.rx()) - i32::from(target.0);
+                let dy = i32::from(e.position.ry()) - i32::from(target.1);
+                (dx.saturating_mul(dx).saturating_add(dy.saturating_mul(dy)), id)
+            })
+            .map(|(_, e)| (e.position.rx(), e.position.ry()))
+            .unwrap_or(base_center)
+    } else {
+        base_center
     };
     let terrain = map.resolved_terrain.as_ref()?;
     let level = |x: i32, y: i32| {
         i32::from(crate::sim::cell_rect::get_cellclass_fallback(Some(terrain), x, y).signed_level())
     };
+    let is_dynamic_ai = crate::sim::cheats::trainer_is_hyper_ai_house(debug_tools, owner);
     let (width, height) = crate::sim::ai_base_site::foundation_size(ty);
     let name = interner.resolve(owner);
-    let search = |anchor: (u16, u16), max_reach: i32| {
+    let search = |anchor: (u16, u16), max_reach: i32, require_ring: bool, require_flat: bool| {
         if anchor == (0, 0) {
             return None;
         }
         let center = (i32::from(anchor.0), i32::from(anchor.1));
         let center_level = level(center.0, center.1);
-        for reach in 0..=max_reach {
-            for dy in -reach..=reach {
-                for dx in -reach..=reach {
-                    if dx.abs().max(dy.abs()) != reach {
-                        continue;
-                    }
-                    let (x, y) = (center.0 + dx - width / 2, center.1 + dy - height / 2);
-                    let (Ok(sx), Ok(sy), Ok(ux), Ok(uy)) = (
-                        i16::try_from(x),
-                        i16::try_from(y),
-                        u16::try_from(x),
-                        u16::try_from(y),
+        let try_offset = |dx: i32, dy: i32| -> Option<(i16, i16)> {
+            let (x, y) = (center.0 + dx - width / 2, center.1 + dy - height / 2);
+            let (Ok(sx), Ok(sy), Ok(ux), Ok(uy)) = (
+                i16::try_from(x),
+                i16::try_from(y),
+                u16::try_from(x),
+                u16::try_from(y),
+            ) else {
+                return None;
+            };
+            if (sx, sy) == (0, 0) {
+                return None;
+            }
+            if !(ty.naval || is_dynamic_ai || (level(x, y) - center_level).abs() < 3) {
+                return None;
+            }
+            if require_flat
+                && !ty.foundation.cell_offsets().all(|(fx, fy)| {
+                    let (Ok(cx), Ok(cy)) = (
+                        u16::try_from(x + i32::from(fx)),
+                        u16::try_from(y + i32::from(fy)),
                     ) else {
-                        continue;
+                        return false;
                     };
-                    if (sx, sy) == (0, 0) || !ty.naval && (level(x, y) - center_level).abs() >= 3 {
-                        continue;
-                    }
-                    if !can_place_building_at(
-                        bounds,
-                        placement_depth,
-                        &substrate.occupancy,
-                        &substrate.raw_cell_occupation,
-                        &substrate.entities,
-                        interner,
-                        terrain_objects,
-                        session,
-                        debug_tools,
-                        houses,
-                        Some(terrain),
-                        map.overlay_grid.as_ref(),
-                        rules,
-                        Some(rules.overlay_registry()),
-                        ty,
-                        (sx, sy),
-                        Some(owner),
-                        None,
-                        None,
-                    ) {
-                        continue;
-                    }
-                    // The ring round the foundation holds no building or terrain
-                    // object, so units pass between it and its neighbours.
-                    let ring_free = ty.naval
-                        || (x - 1..=x + width).all(|cx| {
-                            (y - 1..=y + height).all(|cy| {
-                                let inner =
-                                    (x..x + width).contains(&cx) && (y..y + height).contains(&cy);
-                                let (Ok(cx), Ok(cy)) = (u16::try_from(cx), u16::try_from(cy))
-                                else {
-                                    return true;
-                                };
-                                inner
-                                    || substrate
-                                        .occupancy
-                                        .first_building_on_layer(cx, cy, MovementLayer::Ground)
-                                        .is_none()
-                                        && !terrain_objects.cell_index().contains_key(&(cx, cy))
-                            })
-                        });
-                    if ring_free
-                        && crate::sim::production::is_within_build_area(
-                            &substrate.occupancy,
-                            &substrate.entities,
-                            interner,
-                            session,
-                            debug_tools,
-                            alliances,
-                            houses,
-                            rules,
-                            name,
-                            ty,
-                            ux,
-                            uy,
-                        )
-                    {
-                        return Some((sx, sy));
-                    }
+                    terrain.cell(cx, cy).is_some_and(|c| c.slope_type == 0)
+                })
+            {
+                return None;
+            }
+            if !can_place_building_at(
+                bounds,
+                placement_depth,
+                &substrate.occupancy,
+                &substrate.raw_cell_occupation,
+                &substrate.entities,
+                interner,
+                terrain_objects,
+                session,
+                debug_tools,
+                houses,
+                Some(terrain),
+                map.overlay_grid.as_ref(),
+                rules,
+                Some(rules.overlay_registry()),
+                ty,
+                (sx, sy),
+                Some(owner),
+                None,
+                None,
+            ) {
+                return None;
+            }
+            if (!is_dynamic_ai || is_crawl_def)
+                && !crate::sim::production::is_within_build_area(
+                    &substrate.occupancy,
+                    &substrate.entities,
+                    interner,
+                    session,
+                    debug_tools,
+                    alliances,
+                    houses,
+                    rules,
+                    name,
+                    ty,
+                    ux,
+                    uy,
+                )
+            {
+                return None;
+            }
+            let is_any_dynamic_ai =
+                crate::sim::cheats::trainer_is_dynamic_ai_house(debug_tools, owner);
+            let allow_ruins = if is_any_dynamic_ai {
+                debug_tools
+                    .ai_doctrine()
+                    .build_mode
+                    .allows_clutter_bulldoze()
+            } else {
+                crate::sim::cheats::trainer_build_on_ruins_for(
+                    session,
+                    debug_tools,
+                    houses,
+                    owner,
+                )
+            };
+            let ring_free = !require_ring
+                || ty.naval
+                || (x - 1..=x + width).all(|cx| {
+                    (y - 1..=y + height).all(|cy| {
+                        let inner = (x..x + width).contains(&cx) && (y..y + height).contains(&cy);
+                        let (Ok(cx), Ok(cy)) = (u16::try_from(cx), u16::try_from(cy)) else {
+                            return true;
+                        };
+                        inner
+                            || substrate
+                                .occupancy
+                                .first_building_on_layer(cx, cy, MovementLayer::Ground)
+                                .is_none_or(|bid| {
+                                    allow_ruins
+                                        && crate::sim::cheats::is_clearable_ruin_entity(
+                                            &substrate.entities,
+                                            interner,
+                                            houses,
+                                            rules,
+                                            bid,
+                                        )
+                                })
+                                && (allow_ruins
+                                    || !terrain_objects.cell_index().contains_key(&(cx, cy)))
+                    })
+                });
+            ring_free.then_some((sx, sy))
+        };
+        for reach in 0..=max_reach {
+            if reach == 0 {
+                if let Some(found) = try_offset(0, 0) {
+                    return Some(found);
                 }
+                continue;
+            }
+            // Walk only the 4 perimeter edges of ring `reach` (O(reach) instead of O(reach^2))
+            // so 72-cell cross-cliff sweeps stay blazing fast and symmetric in all 4 directions!
+            let step = if is_dynamic_ai && reach > 40 {
+                3
+            } else if is_dynamic_ai && reach > 12 {
+                2
+            } else {
+                1
+            };
+            let mut d = -reach;
+            while d <= reach {
+                if let Some(found) = try_offset(d, -reach) {
+                    return Some(found);
+                }
+                if let Some(found) = try_offset(d, reach) {
+                    return Some(found);
+                }
+                d += step;
+            }
+            let mut d = -reach + step;
+            while d < reach {
+                if let Some(found) = try_offset(-reach, d) {
+                    return Some(found);
+                }
+                if let Some(found) = try_offset(reach, d) {
+                    return Some(found);
+                }
+                d += step;
             }
         }
         None
     };
-    if let Some(site) = search(center, OPEN_SITE_REACH) {
+    if is_dynamic_ai && !ty.naval {
+        // Pass 1: clean flat land with 1-cell walking gap across any cliff out to 36 cells!
+        if let Some(site) = search(center, 36, true, true) {
+            return Some(site);
+        }
+        // Pass 2: tight-packed flat land across cliffs/rivers/ally bases out to 72 cells!
+        if let Some(site) = search(center, 72, false, true) {
+            return Some(site);
+        }
+        // Pass 3: ultimate fallback — any non-water, non-bridge land cell out to 72 cells!
+        return search(center, 72, false, false);
+    }
+    let max_reach = if houses.order().len() > 32 {
+        14
+    } else {
+        OPEN_SITE_REACH
+    };
+    if let Some(site) = search(center, max_reach, true, false) {
         return Some(site);
     }
     if !ty.naval {
@@ -2065,14 +4029,22 @@ fn open_site(
                     name,
                 ));
         let anchor = (provider.position.rx(), provider.position.ry());
-        if anchor == center || !(own && provider_type.base_normal || allied) {
+        let own_provider = own
+            && (provider_type.base_normal
+                || crate::sim::build_site::is_defense_crawl_anchor_for_house(
+                    debug_tools,
+                    houses,
+                    owner,
+                    provider_type,
+                ));
+        if anchor == center || !(own_provider || allied) {
             return None;
         }
         let (w, h) = provider_type.foundation.dimensions();
         let reach = crate::sim::production::build_area_reach_cells(ty)
             .saturating_add(i32::from(w.max(h)))
             .clamp(0, OPEN_SITE_REACH);
-        search(anchor, reach)
+        search(anchor, reach, true, false)
     })
 }
 
@@ -2105,6 +4077,20 @@ fn building_site(
     ty: &ObjectType,
     node: Option<usize>,
 ) -> (i16, i16) {
+    if ty.building_upgrade().host().is_some() {
+        let site = find_upgrade_host_cell_in(entities, interner, &*houses, rules, owner, ty)
+            .unwrap_or((0, 0));
+        if site != (0, 0)
+            && let Some(index) = node
+            && let Some(house) = houses.get_mut(&owner)
+        {
+            house.base_plan_mut().assign_site(
+                index,
+                pack_base_plan_cell(i32::from(site.0), i32::from(site.1)),
+            );
+        }
+        return site;
+    }
     let node_cell = node
         .map(|index| plan_node(&*houses, owner, index).packed_cell)
         .filter(|&packed| packed != 0);
@@ -2187,6 +4173,41 @@ fn place_building(
     registry: Option<&OverlayTypeRegistry>,
     effects: &mut FrameEffects<'_>,
 ) -> bool {
+    let is_any_dynamic_ai =
+        crate::sim::cheats::trainer_is_dynamic_ai_house(&sim.debug_tools, owner);
+    if ty.building_upgrade().host().is_some() {
+        let (Ok(rx), Ok(ry)) = (u16::try_from(site.0), u16::try_from(site.1)) else {
+            return false;
+        };
+        let z = terrain_cell_level(sim.map.resolved_terrain.as_ref(), rx, ry).unwrap_or(0);
+        if sim
+            .reveal_constructed_object_at_height(
+                product,
+                rx,
+                ry,
+                0,
+                z,
+                PlacementEvidence::EvaluateMark,
+                rules,
+                effects,
+            )
+            .is_none()
+        {
+            return false;
+        }
+        if rules.npatch()
+            && let Some(house) = sim.houses.get_mut(&owner)
+        {
+            house
+                .ai_production_mut()
+                .release_parallel(ObjectCategory::Building, false);
+        }
+        sim.houses.request_house_tech_tree_recheck(owner);
+        if is_any_dynamic_ai && ty.power > 0 {
+            Simulation::invalidate_house_power(&sim.houses, &mut sim.power_states, owner, false);
+        }
+        return true;
+    }
     if !can_place_building_at(
         sim.playfield_bounds(),
         sim.object_placement_scope_depth(),
@@ -2213,6 +4234,15 @@ fn place_building(
     let (Ok(rx), Ok(ry)) = (u16::try_from(site.0), u16::try_from(site.1)) else {
         return false;
     };
+    if !is_any_dynamic_ai
+        || sim
+            .debug_tools
+            .ai_doctrine()
+            .build_mode
+            .allows_clutter_bulldoze()
+    {
+        sim.trainer_clear_ruins_under_footprint(owner, ty, site, rules, registry, effects);
+    }
     if ty.wall {
         let Some(registry) = registry else {
             return false;
@@ -2289,6 +4319,31 @@ fn place_building(
     if rules.ares_form() {
         sim.ares_build_lines(product, (rx, ry), owner, rules, registry, effects);
     }
+    if !ty.base_normal
+        && crate::sim::build_site::is_defense_crawl_anchor_for_house(
+            &sim.debug_tools,
+            &sim.houses,
+            owner,
+            ty,
+        )
+    {
+        crate::sim::ai_base_defense::stamp_defense_crawl_reservation(
+            &mut sim.substrate.base_reservations,
+            &mut sim.houses,
+            sim.map.resolved_terrain.as_ref(),
+            rules,
+            owner,
+            ty,
+            rx,
+            ry,
+        );
+    }
+    if is_any_dynamic_ai && ty.power > 0 {
+        // Immediately invalidate dynamic AI power upon placement so fast 4x/11x
+        // construction sees the new plant's output right away instead of over-splicing
+        // duplicate plants while the first one is still playing its buildup animation.
+        Simulation::invalidate_house_power(&sim.houses, &mut sim.power_states, owner, false);
+    }
     true
 }
 
@@ -2306,6 +4361,7 @@ const COMMANDER_SITE_TRIES: i32 = 3;
 /// again at once and fail again.
 fn forget_failed_site(
     houses: &mut Houses,
+    debug_tools: &DebugTools,
     rules: &RuleSet,
     owner: InternedId,
     node: Option<usize>,
@@ -2323,22 +4379,23 @@ fn forget_failed_site(
         return;
     }
     let extra_factory = vera_extra_factory_node(houses, rules, owner, index);
+    let is_dynamic_ai = crate::sim::cheats::trainer_is_hyper_ai_house(debug_tools, owner);
     if let Some(house) = houses.get_mut(&owner) {
         // VERA improvement (docs/en/vera-ai.md): a house VERA AI's commander
-        // plays counts the node's failures, and after `COMMANDER_SITE_TRIES`
-        // builds the rest of its plan before it tries such a building again,
-        // instead of building it over and over where it fits nowhere.
+        // (or dynamic Helper/Warlord AI) counts failures and rotates blocked
+        // nodes to the end instead of stalling forever on cramped terrain.
         let commander = house.plays_commander();
         let plan = house.base_plan_mut();
         plan.clear_failed_site(pack_base_plan_cell(i32::from(site.0), i32::from(site.1)));
-        if commander {
+        if commander || is_dynamic_ai {
             plan.count_failed_site(index);
         }
-        let given_up = commander
+        let tries_cap = if is_dynamic_ai { 2 } else { COMMANDER_SITE_TRIES };
+        let given_up = (commander || is_dynamic_ai)
             && plan
                 .nodes()
                 .get(index)
-                .is_some_and(|node| node.retry_count >= COMMANDER_SITE_TRIES);
+                .is_some_and(|node| node.retry_count >= tries_cap);
         if extra_factory || given_up {
             plan.move_to_end(index);
         }
@@ -2407,6 +4464,24 @@ pub(crate) fn suggest_new_object<'r>(
     factory_rtti: i32,
     producer_naval: bool,
 ) -> Option<&'r ObjectType> {
+    suggest_new_object_with_split(
+        houses,
+        rules,
+        owner,
+        factory_rtti,
+        producer_naval,
+        rules.npatch(),
+    )
+}
+
+pub(crate) fn suggest_new_object_with_split<'r>(
+    houses: &Houses,
+    rules: &'r RuleSet,
+    owner: InternedId,
+    factory_rtti: i32,
+    producer_naval: bool,
+    split_naval: bool,
+) -> Option<&'r ObjectType> {
     let house = houses.get(&owner)?;
     let unit_choice = |kind: UnitChoiceKind| {
         rules.type_array_at(kind.category(), house.ai_unit_choices().get(kind))
@@ -2419,7 +4494,7 @@ pub(crate) fn suggest_new_object<'r>(
         FactoryType::UnitType => unit_choice(UnitChoiceKind::of(
             ObjectCategory::Vehicle,
             producer_naval,
-            rules.npatch(),
+            split_naval,
         )?),
         FactoryType::InfantryType => unit_choice(UnitChoiceKind::Infantry),
         FactoryType::AircraftType => unit_choice(UnitChoiceKind::Aircraft),
@@ -2438,14 +4513,11 @@ pub(crate) fn con_yard_count(
     owner: InternedId,
 ) -> usize {
     entities
-        .iter_sorted()
-        .filter(|(_, entity)| {
-            entity.owner() == owner
-                && entity.category() == EntityCategory::Structure
-                && entity.lifecycle.object_alive()
-                && !entity.in_limbo()
-        })
-        .filter(|(_, entity)| {
+        .owned_ids(owner, EntityCategory::Structure)
+        .iter()
+        .filter_map(|&id| entities.get(id))
+        .filter(|entity| entity.lifecycle.object_alive() && !entity.in_limbo())
+        .filter(|entity| {
             interner
                 .object_type(entity.type_ref(), rules)
                 .is_some_and(|ty| ty.construction_yard)
@@ -2588,12 +4660,48 @@ pub(crate) fn node_satisfied(
     node: &BasePlanNode,
     registry: Option<&OverlayTypeRegistry>,
 ) -> bool {
+    node_satisfied_with_interner(substrate, overlays, rules, owner, node, registry, None)
+}
+
+pub(crate) fn node_satisfied_with_interner(
+    substrate: &ObjectSubstrate,
+    overlays: Option<&OverlayGrid>,
+    rules: &RuleSet,
+    owner: InternedId,
+    node: &BasePlanNode,
+    registry: Option<&OverlayTypeRegistry>,
+    interner: Option<&StringInterner>,
+) -> bool {
     if node_building(substrate, owner, node).is_some() {
         return true;
     }
     let Some(ty) = rules.building_type_at(node.type_or_control) else {
         return false;
     };
+    if ty.building_upgrade().host().is_some() {
+        if !node.filled {
+            return false;
+        }
+        let Some((rx, ry)) = map_cell(node.packed_cell) else {
+            return false;
+        };
+        return substrate
+            .occupancy
+            .first_building_on_layer(rx, ry, MovementLayer::Ground)
+            .and_then(|id| substrate.entities.get(id))
+            .is_some_and(|host| {
+                host.owner() == owner
+                    && host.is_alive()
+                    && !host.in_limbo()
+                    && if let Some(int) = interner {
+                        host.building_upgrades().types().iter().flatten().any(|&up| {
+                            int.resolve(up).eq_ignore_ascii_case(&ty.id)
+                        })
+                    } else {
+                        host.building_upgrades().count() > 0
+                    }
+            });
+    }
     if !ty.wall {
         return false;
     }
@@ -2758,11 +4866,15 @@ fn build_walls(
     rules: &RuleSet,
     owner: InternedId,
     index: usize,
+    tech_allowed: impl Fn(&ObjectType) -> bool,
 ) -> bool {
     let Some(house) = houses.get(&owner) else {
         return false;
     };
     let wall = wall_type(rules, house.side_index());
+    if rules.building_type_at(wall).is_some_and(|ty| !tech_allowed(ty)) {
+        return false;
+    }
     let nodes = house.base_plan().nodes();
     let walls = wall_nodes(nodes, index, wall, |at| {
         let building = substrate
@@ -2845,27 +4957,13 @@ fn wall_nodes(
     Some((at, walls))
 }
 
-/// Removes house `owner`'s node `index`
-/// ([`crate::sim::base_plan::BasePlanState::remove`]).
-fn remove_node(houses: &mut Houses, owner: InternedId, index: usize) {
-    if let Some(house) = houses.get_mut(&owner) {
-        house.base_plan_mut().remove(index);
-    }
-}
-
-/// A node cell as a map cell. `MapClass::operator[] @ 0x005657A0` answers
-/// its empty dummy for a cell off the map, which holds no object and no
-/// overlay; a negative word is always off the map.
-fn map_cell(packed_cell: u32) -> Option<(u16, u16)> {
-    let (x, y) = unpack_base_plan_cell(packed_cell);
-    Some((u16::try_from(x).ok()?, u16::try_from(y).ok()?))
-}
-
-fn map_cell_offset(rx: u16, ry: u16, dx: i32, dy: i32) -> Option<(u16, u16)> {
-    let x = u16::try_from(i32::from(rx) + dx).ok()?;
-    let y = u16::try_from(i32::from(ry) + dy).ok()?;
-    Some((x, y))
-}
+#[path = "ai_base_building_helpers.rs"]
+mod helpers;
+pub(crate) use helpers::{find_upgrade_host_cell_in, house_has_live_or_building_refinery};
+use helpers::{
+    find_upgrade_host_cell, house_owns_prereq_entry_for_building, map_cell, map_cell_offset,
+    remove_node,
+};
 
 #[cfg(all(test, tests_sim_a_b))]
 #[path = "ai_base_building_tests.rs"]

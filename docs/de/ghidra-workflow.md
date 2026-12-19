@@ -8,7 +8,7 @@ lang: de
 
 *Maschinelle Erstübersetzung; Termini, Code und Pfade bleiben unverändert, im Zweifel gilt das englische Original.*
 
-[AGENTS.md](../../AGENTS.md) definiert Beweis und Zustellung. Diese Hinweise behandeln das Verhalten des Werkzeugs und wiederkehrende Interpretationsfehler. Wählen Sie die Untersuchungsmethode selbst.
+[CONTRIBUTING.md](../../CONTRIBUTING.md) definiert Beweis und Zustellung. Diese Hinweise behandeln das Verhalten des Werkzeugs und wiederkehrende Interpretationsfehler. Wählen Sie die Untersuchungsmethode selbst.
 
 Für wiederholbare statische Byte-Lesevorgänge, Disassemblierung, direkte Aufrufkandidaten und Feldscans neben Ghidra verwenden Sie [the shared native inspection tool](../../tools/native_inspect.md). Es ordnet dateigestützte PE-Bereiche der ausgewählten ausführbaren Datei über den Oracle-Eigentümer zu. Seine linearen Durchläufe legen keinen Befehlsgrenzen, Erreichbarkeit oder erschöpfende Aliase fest; Bewahren Sie diese Grenzen in den Ergebnissen.
 

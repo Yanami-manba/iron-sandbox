@@ -65,11 +65,9 @@ pub const HAS_VSYNC: bool = !BROWSER;
 /// The General page's HD Map Previews (`app::map_picture`). The browser
 /// build cannot start the hidden run that draws a map's picture.
 pub const HAS_HD_MAP_PREVIEWS: bool = !BROWSER;
-/// The General page's Check for Updates: the desktop updater
-/// (`app::updater`) checks once the dialog has slid out. The browser build
-/// has no updater, and the in-game menu shows it greyed: no slide-out
-/// happens there.
-pub const HAS_CHECK_FOR_UPDATES: bool = !BROWSER;
+/// IronSandbox is a strictly offline single-player derivative with no remote
+/// update channel, so the General page omits Check for Updates.
+pub const HAS_CHECK_FOR_UPDATES: bool = false;
 /// The column's Mods button, which opens VERA's Mods page
 /// (`ui::mods_shell`). The browser build has no Mods folder.
 pub const HAS_MODS: bool = !BROWSER;
@@ -1783,11 +1781,14 @@ impl Default for LauncherOptionsValues {
         for on in [
             C::Tooltips,
             C::TargetLines,
+            C::MouseWheelZoom,
+            C::VeraIcon,
             C::VSync,
             C::RenderInterpolation,
             C::HdMapPreviews,
             C::CommanderFeedback,
             C::BuildPerimeter,
+            C::AllowCheats,
             #[cfg(target_os = "android")]
             C::TouchControls,
             #[cfg(target_os = "android")]

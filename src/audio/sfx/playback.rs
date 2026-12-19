@@ -885,12 +885,19 @@ impl ExactSizeIterator for ClipSource {}
 
 impl Source for ClipSource {
     fn current_span_len(&self) -> Option<usize> {
-        // rodio 0.22.2 `SamplesBuffer`: the whole buffer is one span, and
-        // `Some(0)` marks it exhausted.
+        // Bound each reported span to `MAX_SPAN_FRAMES` (same rodio 0.22.2
+        // SampleRateConverter u32-overflow guard as `RingSource`). Short clips
+        // keep exact `SamplesBuffer` parity (`Some(self.samples.len())`); long
+        // clips step in bounded spans until `Some(0)` marks exhaustion.
         if self.position >= self.samples.len() {
             Some(0)
         } else {
-            Some(self.samples.len())
+            let max_span = MAX_SPAN_FRAMES * usize::from(self.channels.get());
+            if self.samples.len() <= max_span {
+                Some(self.samples.len())
+            } else {
+                Some((self.samples.len() - self.position).min(max_span))
+            }
         }
     }
     fn channels(&self) -> NonZero<u16> {

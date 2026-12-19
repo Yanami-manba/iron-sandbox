@@ -1,3 +1,4 @@
+// Modified for IronSandbox (2026-12-17) — GPLv3-only
 //! The Ares 3.0 Lightning Storm: SW_LightningStorm's Activate and AbortFire
 //! (`10072B00`, `10072AB0`) and the hooks that rewrite the stock storm while
 //! an Ares storm is current (`SW_LightningStorm::CurrentLightningStorm`,
@@ -182,6 +183,7 @@ pub(in crate::sim::superweapon) fn ares_launch(
     sw_type: InternedId,
     sw: &crate::rules::superweapon_type::SuperWeaponType,
     (rx, ry): (u16, u16),
+    cap: i32,
 ) -> bool {
     if !crate::sim::superweapon::is_charged(super_weapons, owner, sw_type) {
         return false;
@@ -192,7 +194,6 @@ pub(in crate::sim::superweapon) fn ares_launch(
     else {
         return false;
     };
-    let cap = rules.general.lightning_storm_max_concurrent;
     let slot = if cap <= 1 {
         0
     } else {
@@ -1157,17 +1158,27 @@ pub(crate) fn ares_bolt_explosion<'r>(
     rules: &'r RuleSet,
     warhead: &crate::rules::warhead_type::WarheadType,
 ) -> Option<&'r str> {
-    let (_, _, launch) = current(interner, lightning_storm, rules)?;
-    let storm_warhead = match launch.warhead() {
-        Some(warhead) => warhead?,
-        None => rules.general.lightning_warhead.as_str(),
-    };
-    if !storm_warhead.eq_ignore_ascii_case(&warhead.id) {
-        return None;
+    for slot in 0..lightning_storm.instance_count() {
+        if !lightning_storm.instance(slot).active {
+            continue;
+        }
+        let Some((_, _, launch)) = storm_at(interner, lightning_storm, rules, slot) else {
+            continue;
+        };
+        let Some(storm_warhead) = (match launch.warhead() {
+            Some(wh) => wh,
+            None => Some(rules.general.lightning_warhead.as_str()),
+        }) else {
+            continue;
+        };
+        if !storm_warhead.eq_ignore_ascii_case(&warhead.id) {
+            continue;
+        }
+        return match &launch.lightning().bolt_explosion {
+            Some(explosion) => explosion.as_deref(),
+            None => Some(rules.general.weather_con_bolt_explosion.as_str()),
+        }
+        .filter(|name| !name.is_empty());
     }
-    match &launch.lightning().bolt_explosion {
-        Some(explosion) => explosion.as_deref(),
-        None => Some(rules.general.weather_con_bolt_explosion.as_str()),
-    }
-    .filter(|name| !name.is_empty())
+    None
 }

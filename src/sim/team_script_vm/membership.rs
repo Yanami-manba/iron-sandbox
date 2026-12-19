@@ -1,3 +1,4 @@
+// Modified for IronSandbox (2026-12-17) — GPLv3-only
 //! Who joins a team: `TeamClass::Can_Add @ 0x006EA610`, `Add_Member @
 //! 0x006EA500` and `Recruit @ 0x006EAA90`, with the team's destructor
 //! (`0x006E8DE0`).
@@ -714,7 +715,61 @@ impl SimTeamMembership for Simulation {
                 matches: true,
             })
         };
+        let dynamic_ai_owner = self.debug_session_context()
+            == crate::sim::cheats::DebugSessionContext::Offline
+            && (crate::sim::cheats::trainer_is_dynamic_ai_house(self.debug_tools(), team.owner)
+                || self
+                    .debug_tools()
+                    .ai_doctrine()
+                    .doctrine_for_house(self.houses(), team.owner)
+                    .is_some());
+        let base_anchor = dynamic_ai_owner
+            .then(|| {
+                self.houses().get(&team.owner).and_then(|h| {
+                    h.base_center()
+                        .map(|(x, y)| (i32::from(x), i32::from(y)))
+                        .or_else(|| {
+                            let (bx, by) = h.base_plan_center();
+                            (bx != 0 || by != 0).then_some((i32::from(bx), i32::from(by)))
+                        })
+                })
+            })
+            .flatten();
         let can_add = |id| {
+            if dynamic_ai_owner
+                && self.entities().get(id).is_some_and(|ent| {
+                    use crate::sim::mission::MissionType;
+                    let is_combat = |m: Option<MissionType>| {
+                        matches!(
+                            m,
+                            Some(
+                                MissionType::Attack
+                                    | MissionType::AttackMove
+                                    | MissionType::Hunt
+                            )
+                        )
+                    };
+                    let cur = ent.mission.effective().known();
+                    let queued = ent.mission.queued().known();
+                    if ent.attack_target.target().is_some() || is_combat(cur) || is_combat(queued) {
+                        return true;
+                    }
+                    if cur == Some(MissionType::Move) || queued == Some(MissionType::Move) {
+                        let outside_base = base_anchor.is_none_or(|(bx, by)| {
+                            (i32::from(ent.position.rx()) - bx)
+                                .abs()
+                                .max((i32::from(ent.position.ry()) - by).abs())
+                                > 18
+                        });
+                        if outside_base {
+                            return true;
+                        }
+                    }
+                    false
+                })
+            {
+                return false;
+            }
             team_can_add(
                 self.object_placement_scope_depth(),
                 self.entities(),

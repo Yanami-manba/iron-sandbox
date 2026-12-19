@@ -1,3 +1,4 @@
+// Modified for IronSandbox (2026-12-17) — GPLv3-only
 //! The updater's HTTP, on worker threads only: the check reads `latest.json`
 //! and, only when it names a newer version, that version's signature; the
 //! download streams the installer to disk while hashing it.
@@ -16,18 +17,31 @@ use super::manifest::{self, Offer, Release, Version};
 /// (`.github/release/downloads.md`). A test build names its own server.
 const BASE_URL: &str = match option_env!("VERA20K_UPDATE_URL") {
     Some(url) => url,
-    None => "https://downloads.vera20k.org/",
+    None => "",
 };
 
-/// The base64 Ed25519 public key a manifest's signature must verify with
-/// (`.github/release/update-key.pub`). A test build names its own key.
+/// The base64 Ed25519 public key a manifest's signature must verify with.
+/// Empty by default in IronSandbox (offline single-player derivative; no
+/// upstream signing key embedded). A custom test build supplies its own key
+/// via `VERA20K_UPDATE_KEY`.
 const PUBLIC_KEY: &str = match option_env!("VERA20K_UPDATE_KEY") {
     Some(key) => key,
-    None => include_str!("../../../.github/release/update-key.pub"),
+    None => "",
 };
 
+/// Join a configured update base URL and relative asset path with a single `/`.
+/// Returns `None` when `base` is blank (updater disabled).
+fn join_base_url(base: &str, path: &str) -> Option<String> {
+    let base = base.trim().trim_end_matches('/');
+    if base.is_empty() {
+        return None;
+    }
+    let path = path.trim_start_matches('/');
+    Some(format!("{base}/{path}"))
+}
+
 fn user_agent() -> String {
-    format!("VERA20k/{} updater", crate::util::version::GAME_VERSION)
+    "IronSandbox/1.1.0".to_owned()
 }
 
 /// `latest.json` is under 1 KiB and a signature 88 bytes.
@@ -71,9 +85,11 @@ impl Agents {
 }
 
 fn agent(roots: RootCerts) -> ureq::Agent {
+    let base = BASE_URL.trim();
     ureq::Agent::config_builder()
+        .proxy(None)
         .tls_config(TlsConfig::builder().root_certs(roots).build())
-        .https_only(BASE_URL.starts_with("https://"))
+        .https_only(base.is_empty() || base.starts_with("https://"))
         .max_redirects(0)
         .http_status_as_error(false)
         .timeout_connect(Some(Duration::from_secs(15)))
@@ -85,6 +101,10 @@ fn agent(roots: RootCerts) -> ureq::Agent {
 }
 
 fn get(agents: &Agents, url: &str) -> Result<ureq::http::Response<ureq::Body>> {
+    ensure!(
+        !crate::app::lobby_http::is_blocked_upstream_host(url),
+        "IronSandbox 非官方单机衍生版已禁用对上游官方域名的连接: {url}"
+    );
     let ua = user_agent();
     let call = |agent: &ureq::Agent| agent.get(url).header("User-Agent", &ua).call();
     let response = match call(&agents.system) {
@@ -135,32 +155,31 @@ fn get_small(agents: &Agents, url: &str, limit: u64) -> Result<Vec<u8>> {
 /// is still found: Check for Updates offers it, and so does the check the
 /// lobby's word that this version is behind starts (`lobby_outdated`).
 pub(super) fn check(current: Version, platform: &str) -> Result<Option<Offer>> {
+    let Some(latest_url) = join_base_url(BASE_URL, "latest.json") else {
+        return Ok(None);
+    };
+    let key = public_key()?;
     let agents = Agents::new();
-    let latest = get_small(
-        &agents,
-        &format!("{BASE_URL}latest.json"),
-        MAX_POINTER_BYTES,
-    )?;
+    let latest = get_small(&agents, &latest_url, MAX_POINTER_BYTES)?;
     let (version, _) = manifest::pointer(&latest)?;
     if version <= current {
         return Ok(None);
     }
-    let signature = get_small(
-        &agents,
-        &format!(
-            "{BASE_URL}{}/manifest.json.sig",
-            manifest::release_folder(version)
-        ),
-        MAX_SIGNATURE_BYTES,
-    )?;
-    manifest::offer(&latest, &signature, &public_key()?, platform).map(Some)
+    let sig_path = format!("{}/manifest.json.sig", manifest::release_folder(version));
+    let Some(sig_url) = join_base_url(BASE_URL, &sig_path) else {
+        return Ok(None);
+    };
+    let signature = get_small(&agents, &sig_url, MAX_SIGNATURE_BYTES)?;
+    manifest::offer(&latest, &signature, &key, platform).map(Some)
 }
 
 /// Download `release` into `folder` and return the installer's path once its
 /// size and SHA-256 match the signed manifest. Nothing is left behind on
 /// failure or [`Cancelled`].
 pub(super) fn download(release: &Release, folder: &Path, progress: &Progress) -> Result<PathBuf> {
-    let url = format!("{BASE_URL}{}", release.key);
+    let Some(url) = join_base_url(BASE_URL, &release.key) else {
+        anyhow::bail!("IronSandbox offline build has automatic update downloads disabled");
+    };
     let mut response = get(&Agents::new(), &url)?;
     save(response.body_mut().as_reader(), release, folder, progress)
         .with_context(|| format!("cannot download {url}"))
@@ -334,10 +353,60 @@ UfvWNHIPedtHqL1okYOx6aPtsftpmcRpBJgMK4txTACVw669msIaMMm4
     }
 
     #[test]
-    fn user_agent_uses_game_package_version() {
+    fn user_agent_uses_ironsandbox_release_version() {
+        assert_eq!(user_agent(), "IronSandbox/1.1.0");
+    }
+
+    #[test]
+    fn updater_get_blocks_upstream_vera20k_domains_including_trailing_dots() {
+        let agents = Agents::new();
+        for url in [
+            "https://downloads.vera20k.org/latest.json",
+            "https://downloads.vera20k.org./latest.json",
+            "https://vera20k.com/latest.json",
+            "https://api.vera20k.com./releases/latest.json",
+        ] {
+            let err = get(&agents, url).expect_err("must block upstream updater domain");
+            assert!(
+                err.to_string().contains("阻断"),
+                "unexpected error for {url}: {err:#}"
+            );
+        }
+    }
+
+    #[test]
+    fn join_base_url_handles_empty_and_missing_trailing_slash() {
+        assert_eq!(join_base_url("", "latest.json"), None);
+        assert_eq!(join_base_url("   ", "latest.json"), None);
         assert_eq!(
-            user_agent(),
-            format!("VERA20k/{} updater", crate::util::version::GAME_VERSION)
+            join_base_url("https://example.test/updates", "latest.json").as_deref(),
+            Some("https://example.test/updates/latest.json")
         );
+        assert_eq!(
+            join_base_url("https://example.test/updates/", "/releases/v1/sig").as_deref(),
+            Some("https://example.test/updates/releases/v1/sig")
+        );
+    }
+
+    #[test]
+    fn default_empty_updater_short_circuits_without_network_and_omits_upstream_key() {
+        if BASE_URL.trim().is_empty() {
+            assert!(check(Version::parse("1.1.0").unwrap(), "windows-x86_64").unwrap().is_none());
+            let release = Release {
+                version: Version::parse("1.2.0").unwrap(),
+                key: "releases/v1.2.0/test.zip".into(),
+                name: "test.zip".into(),
+                sha256: [0; 32],
+                size: 0,
+                notes: Vec::new(),
+            };
+            let err = download(&release, Path::new("."), &Progress::default())
+                .expect_err("empty BASE_URL must refuse download immediately");
+            assert!(err.to_string().contains("disabled"));
+        }
+        if option_env!("VERA20K_UPDATE_KEY").is_none() {
+            assert!(PUBLIC_KEY.is_empty());
+            assert!(public_key().is_err());
+        }
     }
 }

@@ -1,3 +1,4 @@
+// Modified for IronSandbox (2026-12-17) — GPLv3-only
 //! World-owned synchronous FireAt execution: fire admission, emission and
 //! bookkeeping for each firer's own visit. The receivers it reaches stay in
 //! `world_receiver`.
@@ -538,7 +539,9 @@ fn admit_attacker_fire<'r>(
         {
             let ask = || {
                 let mut code = None;
-                subject(&*world, &mut |s| code = Some(s.fire_error(true)));
+                subject(&*world, &mut |s| {
+                    code = Some(s.fire_error_for_trainer(Some(&world.debug_tools), true))
+                });
                 code
             };
             let (code, touched) = match world.map.resolved_terrain.as_ref() {
@@ -563,7 +566,9 @@ fn admit_attacker_fire<'r>(
         answer.code
     } else {
         let mut code = None;
-        subject(&*world, &mut |s| code = Some(s.fire_error(true)));
+        subject(&*world, &mut |s| {
+            code = Some(s.fire_error_for_trainer(Some(&world.debug_tools), true))
+        });
         code?
     };
     // Firestorm 2.0 `UnitClass::Firing_AI` 0x0064E770 (`0x0064E7C3..
@@ -1019,7 +1024,7 @@ fn admit_attacker_fire<'r>(
             target,
             weapon_index,
         }
-        .fire_error(true);
+        .fire_error_for_trainer(Some(&world.debug_tools), true);
         reach.code = Some(code);
         if code != fire_error::FireError::Ok {
             world
@@ -1902,8 +1907,11 @@ fn reveal_on_fire(
         FireDisclosurePath::Shot => admitted,
     };
     let mut context = crate::sim::world::UninitContext::new(rules);
-    let config = sight_reveal_config(playfield_bounds, playfield_size_height, &*houses, rules);
-    let heights = sight_height_grid(&*fog, path_grid_slot, resolved_terrain.as_ref(), &config);
+    // Lazily materialize `VisionConfig` and `heights` only when at least one viewer
+    // actually passes the `!shrouded` gate and requires `reveal_area`, avoiding per-shot
+    // allocations for already-visible units in 3,500+ unit battles.
+    let mut owned_config = None;
+    let mut cached_heights = None;
     // FireAt6FDE73..6FDF5A / 6FF66C..6FF73D may read PlayerPtr's
     // discovery byte. It cannot supply shared input to lockstep.
     let uses_local_discovery = !session.execution_topology().is_lockstep()
@@ -1953,41 +1961,52 @@ fn reveal_on_fire(
         let origin = ((coord.x / 256) as u16, (coord.y / 256) as u16, coord.z);
         if admitted.contains(&house)
             && let Some(victim) = victim
-            && crate::sim::vision::reveal_admits(alliances, victim, house, &config, interner)
         {
-            let local_origin = reveal_area(
-                object_placement_scope_depth,
-                occupancy,
-                entities,
-                discovery_follow_ups,
-                interner,
-                session,
-                fog,
-                houses,
-                resolved_terrain.as_ref(),
-                dirty_cells,
-                power_states,
-                triggers,
-                &[house],
-                (origin.0, origin.1),
-                origin.2,
-                3,
-                Some(&heights),
-                false,
-                &config,
-                context.reborrow(),
-                crate::sim::vision::MapRevealProjection::Fire,
-                Some(house),
-            );
-            if let Some(local_origin) = local_origin {
-                Simulation::refresh_sight_border(
-                    &mut *fog,
-                    resolved_terrain,
-                    house,
-                    local_origin,
-                    6,
+            let config = if let Some(pass_cfg) = reveal_viewers.pass_config(houses.len()) {
+                pass_cfg
+            } else {
+                owned_config.get_or_insert_with(|| {
+                    sight_reveal_config(playfield_bounds, playfield_size_height, &*houses, rules)
+                })
+            };
+            if crate::sim::vision::reveal_admits(alliances, victim, house, config, interner) {
+                let heights = cached_heights.get_or_insert_with(|| {
+                    sight_height_grid(&*fog, path_grid_slot, resolved_terrain.as_ref(), config)
+                });
+                let local_origin = reveal_area(
+                    object_placement_scope_depth,
+                    occupancy,
+                    entities,
+                    discovery_follow_ups,
+                    interner,
+                    session,
+                    fog,
+                    houses,
+                    resolved_terrain.as_ref(),
+                    dirty_cells,
+                    power_states,
+                    triggers,
+                    &[house],
+                    (origin.0, origin.1),
+                    origin.2,
+                    3,
+                    Some(&*heights),
+                    false,
+                    config,
                     context.reborrow(),
+                    crate::sim::vision::MapRevealProjection::Fire,
+                    Some(house),
                 );
+                if let Some(local_origin) = local_origin {
+                    Simulation::refresh_sight_border(
+                        &mut *fog,
+                        resolved_terrain,
+                        house,
+                        local_origin,
+                        6,
+                        context.reborrow(),
+                    );
+                }
             }
         }
         //6FDF4D/6FF738: independent of Map's center/radius admission.
@@ -2645,6 +2664,14 @@ pub(super) fn emit_admitted_fire(
             rof_weapon,
             burst.next_index(),
             rof_occupant,
+        );
+        let rof = crate::sim::cheats::trainer_scale_rof(
+            &world.session,
+            &world.debug_tools,
+            &world.houses,
+            snap.owner,
+            snap.stable_id,
+            rof,
         );
         if let Some(entity) = world.substrate.entities.get_mut(snap.stable_id) {
             entity.rearm_after_fire(binary_frame as i32, rof);
@@ -3354,6 +3381,14 @@ pub(super) fn emit_admitted_fire(
         next_index,
         rof_occupant,
     );
+    let rof = crate::sim::cheats::trainer_scale_rof(
+        &world.session,
+        &world.debug_tools,
+        &world.houses,
+        snap.owner,
+        snap.stable_id,
+        rof,
+    );
 
     // `0x006FF274..0x006FF2CB`, all on the firer: the burst step around GetROF,
     // then the rearm (`+0x2EC`) with GetROF's value, which a berserk firer
@@ -3592,7 +3627,12 @@ pub(super) fn emit_admitted_fire(
     }
     // FireAt6FF65A: shared DecreaseAmmo70D670 (+390) debits only signed>0.
     // Aircraft's override is RET41B900; release/dock retain their own writes.
-    if let Some(entity) = world.substrate.entities.get_mut(snap.stable_id)
+    if !crate::sim::cheats::trainer_no_ammo_consume(
+        &world.session,
+        &world.debug_tools,
+        &world.houses,
+        snap.owner,
+    ) && let Some(entity) = world.substrate.entities.get_mut(snap.stable_id)
         && entity.category() != EntityCategory::Aircraft
         && let Some(ammo) = entity.ammo_mut()
     {

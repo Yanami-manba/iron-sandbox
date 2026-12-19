@@ -6,7 +6,10 @@
 use super::draw_plan_lowering::{
     ObjectBodyDraw, ObjectPieceInstance, OwnedPlannedObject, lower_object_instances,
 };
-use super::merge_passes::{ObjectDrawPhase, draw_native_object_pass};
+use super::merge_passes::{
+    ObjectDrawPhase, build_fast_ordinary_plan, draw_fast_ordinary_plan, draw_native_object_pass,
+    draw_native_object_pass_counted,
+};
 use super::object_stages::SERIAL;
 use crate::render::batch::{BatchRenderer, InstanceBufferPool, SpriteInstance};
 use crate::render::combat_light::{CombatLightDrawRecord, CombatLightRenderer};
@@ -941,6 +944,316 @@ fn multi_wave_multi_atlas_and_near_one_zoom_translucent_shps_match_strict_order(
                 staged <= 10 && serial >= 120,
                 "multi-wave translucent SHPs collapse passes (staged={staged}, serial={serial})"
             );
+        }
+    }
+}
+
+/// Real GPU 3,500-entity massive battle benchmark driving `draw_native_object_pass`
+/// across `zoom = 1.0`, `zoom = 0.5`, and `zoom = 0.20` (strategic zoom) to quantify
+/// real wgpu `closed_passes()`, `submissions()`, `packed_frame_stats()`, and main-thread
+/// CPU recording ms.
+#[test]
+#[ignore = "requires GPU; real 3,500-entity massive battle render pass benchmark"]
+fn mass_battle_3500_entity_gpu_render_pass_benchmark() {
+    use std::time::Instant;
+
+    let gpu = Gpu::new();
+    let format = wgpu::TextureFormat::Bgra8UnormSrgb;
+    let bench_size = [1600u32, 900u32];
+    let tex_w = 32u32;
+    let tex_h = 32u32;
+    let make_page = |batch: &BatchRenderer, seed: u8| {
+        let mut indices = vec![0u8; (tex_w * tex_h) as usize];
+        let mut rgba = vec![0u8; (tex_w * tex_h * 4) as usize];
+        for y in 0..tex_h {
+            for x in 0..tex_w {
+                let i = (y * tex_w + x) as usize;
+                let idx = 1 + ((x * 5 + y * 9 + u32::from(seed) * 17) % 60) as u8;
+                indices[i] = idx;
+                let b = i * 4;
+                rgba[b] = (80 + (idx as u32 * 3) % 160) as u8;
+                rgba[b + 1] = (70 + (idx as u32 * 5) % 160) as u8;
+                rgba[b + 2] = (90 + (idx as u32 * 7) % 150) as u8;
+                rgba[b + 3] = 255;
+            }
+        }
+        SpriteAtlasPage {
+            texture: batch.create_texture_on_device(
+                &gpu.device,
+                &gpu.queue,
+                &rgba,
+                tex_w,
+                tex_h,
+                Some(&indices),
+            ),
+        }
+    };
+
+    // Build a deterministic 3,000-parent (3,500+ piece) Y-sorted overlapping battle scene:
+    // opaque SHP buildings/infantry + translucent/alpha units (Ordinary) + Z-tested shadows +
+    // overlapping smoke/explosion translucent SHPs across 3 atlas pages + no-Z anim shadows + combat lights.
+    let mut seed = 0x51A7_9001u32;
+    let mut next = || {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        seed
+    };
+    let mut raw_parents: Vec<(i32, OwnedPlannedObject)> = Vec::with_capacity(3000);
+    for id in 0..3000u64 {
+        let front = (next() % 6) as i32;
+        let cx = 240 + (front % 3) * 520;
+        let cy = 220 + (front / 3) * 420;
+        let x = (cx + (next() % 360) as i32 - 180).clamp(16, 1520);
+        let y = (cy + (next() % 280) as i32 - 140).clamp(16, 820);
+        let r = next() % 100;
+        let obj = if r < 30 {
+            // Ordinary body with non-zero fx/alpha (simulates voxel tank / status ordinary pass)
+            let mut body = sprite([x as f32, y as f32], [32.0, 32.0], -10.0);
+            body.alpha = 0.99;
+            let mut shadow = sprite([(x + 8) as f32, (y + 12) as f32], [32.0, 32.0], -9.0);
+            shadow.draw_state = DrawState::from_native_selector(0, 1);
+            parent(
+                id,
+                vec![
+                    piece(
+                        ObjectTexture::SpriteAtlasEdit(2, TerrainPiece::Shadow),
+                        RenderZPolicy::ReadOnly,
+                        shadow,
+                    ),
+                    piece(ObjectTexture::ShpPage(0), RenderZPolicy::ReadOnly, body),
+                ],
+            )
+        } else if r < 55 {
+            // Opaque Z-writing building/infantry SHP + Z-tested shadow
+            let body = sprite([x as f32, y as f32], [32.0, 32.0], -12.0);
+            let mut shadow = sprite([(x + 6) as f32, (y + 10) as f32], [32.0, 32.0], -11.0);
+            shadow.draw_state = DrawState::from_native_selector(0, 1);
+            parent(
+                id,
+                vec![
+                    piece(
+                        ObjectTexture::SpriteAtlasEdit(2, TerrainPiece::Shadow),
+                        RenderZPolicy::ReadOnly,
+                        shadow,
+                    ),
+                    piece(ObjectTexture::ShpPage(0), RenderZPolicy::ReadWrite, body),
+                ],
+            )
+        } else if r < 90 {
+            // Translucent smoke / explosion / muzzle flash SHP across 3 atlas pages
+            let page = (next() % 3) as usize;
+            let mut puff = sprite([x as f32, y as f32], [32.0, 32.0], -5.0);
+            puff.draw_state = DrawState::from_native_selector(0, [2, 4, 6][(id % 3) as usize]);
+            let rz = if id % 4 == 0 {
+                RenderZPolicy::None
+            } else {
+                RenderZPolicy::ReadOnly
+            };
+            parent(id, vec![piece(ObjectTexture::ShpPage(page), rz, puff)])
+        } else if r < 96 {
+            // No-Z Anim shadow (Packed)
+            let mut shadow = sprite([x as f32, y as f32], [32.0, 32.0], 0.0);
+            shadow.draw_state = DrawState::from_native_selector(0, 1);
+            parent(
+                id,
+                vec![piece(
+                    ObjectTexture::SpriteAtlasEdit(2, TerrainPiece::Shadow),
+                    RenderZPolicy::None,
+                    shadow,
+                )],
+            )
+        } else {
+            // Combat light
+            effect_parent(id, ObjectBodyDraw::CombatLight(light_at([x, y], 40)))
+        };
+        raw_parents.push((y, obj));
+    }
+    raw_parents.sort_by_key(|(y, _)| *y);
+    let mut ordered = Vec::with_capacity(raw_parents.len());
+    for (idx, (_, mut obj)) in raw_parents.into_iter().enumerate() {
+        obj.parent.display_order = idx as u64;
+        ordered.push(obj);
+    }
+    let layers = lower_object_instances(ordered.into());
+    let layer = &layers[2];
+
+    for zoom in [1.0f32, 0.5, 0.20, 0.59460354] {
+        let batch = BatchRenderer::new_with_device(&gpu.device, &gpu.queue, format);
+        let mut cam = camera(bench_size);
+        cam.zoom = zoom;
+        batch.write_camera(&gpu.queue, cam);
+        let mut lights = CombatLightRenderer::new_with_device(&gpu.device, &gpu.queue, format);
+        lights.prepare_with_device(
+            &gpu.device,
+            &gpu.queue,
+            &layer.light_records,
+            bench_size.map(|v| v as f32),
+            [0.0, 0.0],
+            zoom,
+        );
+        let color = lights.composition_texture().clone();
+        let cv = lights.composition_view();
+        let depth = gpu.target(bench_size, wgpu::TextureFormat::Depth32Float);
+        let dv = depth.create_view(&Default::default());
+        let mut terrain = TerrainDrawRenderer::new(&gpu.device, &gpu.queue, format, &batch);
+        let atlas = SpriteAtlas::from_test_pages(vec![
+            make_page(&batch, 1),
+            make_page(&batch, 2),
+            make_page(&batch, 3),
+        ]);
+        let mut pool = InstanceBufferPool::new();
+        pool.upload_on_device(&gpu.device, &gpu.queue, "mass", &layer.instances);
+
+        // Warm up once, then time 3 frames in both default (lossless) and
+        // MassBattleFastRender modes, clearing before each mode so fast_mode
+        // proves non-blank rendering independently of the default pass.
+        let mut default_draw_calls = 0usize;
+        for fast_mode in [false, true] {
+            let mut clear_encoder = gpu.device.create_command_encoder(&Default::default());
+            clear(
+                &mut clear_encoder,
+                &cv,
+                &dv,
+                40000,
+                wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+            );
+            let _ = gpu.queue.submit([clear_encoder.finish()]);
+            let mut last_passes = 0usize;
+            let mut last_subs = 0usize;
+            let mut last_draw_calls = 0usize;
+            let mut last_packed = crate::render::terrain_draw::PackedFrameStats::default();
+            let mut total_ms = 0.0f64;
+            for run in 0..4 {
+                terrain.prepare(&gpu.device, &color, &dv, batch.camera_uniform());
+                terrain.set_mass_battle_fast_render(fast_mode);
+                let mut encoder = gpu.device.create_command_encoder(&Default::default());
+                let t0 = Instant::now();
+                let draw_calls = if fast_mode {
+                    let mut scratch = pool.take_instance_scratch();
+                    let fast_plan = build_fast_ordinary_plan(
+                        ObjectDrawPhase::Display,
+                        layer,
+                        &terrain,
+                        [0, 0, bench_size[0], bench_size[1]],
+                        false,
+                        Some(&lights),
+                        &mut scratch,
+                    );
+                    if let Some(plan) = fast_plan.as_ref() {
+                        if plan.has_draws() {
+                            pool.upload_page_on_device(
+                                &gpu.device,
+                                &gpu.queue,
+                                "fast_mass",
+                                0,
+                                &scratch,
+                            );
+                        }
+                        pool.return_instance_scratch(scratch);
+                        draw_fast_ordinary_plan(
+                            &mut encoder,
+                            &cv,
+                            &dv,
+                            &mut terrain,
+                            [0, 0, bench_size[0], bench_size[1]],
+                            &batch,
+                            pool.get_page("fast_mass", 0),
+                            layer,
+                            plan,
+                            None,
+                            None,
+                            None,
+                            Some(&atlas),
+                            None,
+                            batch.default_zshape_bind_group(),
+                            None,
+                            Some(&mut lights),
+                        )
+                        .1
+                    } else {
+                        pool.return_instance_scratch(scratch);
+                        draw_native_object_pass_counted(
+                            &mut encoder,
+                            ObjectDrawPhase::Display,
+                            &cv,
+                            &dv,
+                            &mut terrain,
+                            [0, 0, bench_size[0], bench_size[1]],
+                            &batch,
+                            pool.get("mass"),
+                            layer,
+                            None,
+                            None,
+                            None,
+                            Some(&atlas),
+                            None,
+                            batch.default_zshape_bind_group(),
+                            None,
+                            Some(&mut lights),
+                        )
+                        .1
+                    }
+                } else {
+                    draw_native_object_pass_counted(
+                        &mut encoder,
+                        ObjectDrawPhase::Display,
+                        &cv,
+                        &dv,
+                        &mut terrain,
+                        [0, 0, bench_size[0], bench_size[1]],
+                        &batch,
+                        pool.get("mass"),
+                        layer,
+                        None,
+                        None,
+                        None,
+                        Some(&atlas),
+                        None,
+                        batch.default_zshape_bind_group(),
+                        None,
+                        Some(&mut lights),
+                    )
+                    .1
+                };
+                let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                last_passes = terrain.closed_passes();
+                last_subs = terrain.submissions() + 1;
+                last_draw_calls = draw_calls;
+                last_packed = terrain.packed_frame_stats();
+                let _ = gpu.queue.submit([encoder.finish()]);
+                if run > 0 {
+                    total_ms += elapsed_ms;
+                }
+            }
+            if !fast_mode {
+                default_draw_calls = last_draw_calls;
+            }
+            let mode_name = if fast_mode { "FAST" } else { "DEFAULT" };
+            eprintln!(
+                "[GPU-MASS-BATTLE-BENCH {mode_name} zoom={zoom:.4}] instances={} | closed_passes={last_passes} | submissions={last_subs} | draw_calls={last_draw_calls} | packed_stages={} packed_waves={} packed_passes={} | cpu_record={:.3}ms",
+                layer.instances.len(),
+                last_packed.stages,
+                last_packed.waves,
+                last_packed.passes,
+                total_ms / 3.0
+            );
+            if fast_mode {
+                assert!(
+                    last_passes <= 15,
+                    "MassBattleFastRender must collapse 3,500-entity battle to <= 15 passes (got {last_passes} at zoom={zoom})"
+                );
+                assert!(
+                    last_draw_calls > 0 && last_draw_calls <= 32,
+                    "MassBattleFastRender must collapse 3,500-entity battle to <= 32 instanced draw calls (got {last_draw_calls}, default={default_draw_calls} at zoom={zoom})"
+                );
+                // Verify fast mode actually rendered visible content (not blank black).
+                let mut encoder = gpu.device.create_command_encoder(&Default::default());
+                let reads = [gpu.read(&mut encoder, &color)];
+                let pixels = gpu.finish(encoder, &reads, bench_size);
+                assert!(
+                    pixels[0].chunks_exact(4).any(|px| px[0] > 0 || px[1] > 0 || px[2] > 0),
+                    "MassBattleFastRender produced non-blank output at zoom={zoom}"
+                );
+            }
         }
     }
 }

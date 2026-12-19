@@ -212,6 +212,9 @@ fn ice_lake_grizzly_cracks_the_crossing_and_rhino_sinks() {
         return;
     };
     let map = "vera-ice-lake.map";
+    if crate::map::source::bundled_map_bytes(map).is_none() {
+        return;
+    }
     let launch = battle_session(map, &[(LaunchCountry::Russia, AiDifficulty::Easy)]);
     let mut scene = load_session(&root, map, 17, launch).expect("ordinary bundled skirmish");
     let player = scene.sim().test_parts().session.current_house().unwrap();

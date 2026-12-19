@@ -287,3 +287,80 @@ fn a_wall_rebuilds_only_over_its_own_damaged_wall() {
     assert!(!a.cell_clear((11, 10), "GAWALL", Some(americans)));
     assert!(!a.cell_clear((10, 10), "GAWALL", None));
 }
+
+#[test]
+fn dynamic_ai_and_ruins_fallback_reject_non_waterset_water_cells() {
+    use crate::rules::terrain_rules::LandType;
+    use crate::sim::ai_doctrine::AiBuildMode;
+    use crate::sim::cheats::DebugSessionContext;
+
+    let mut a = arena(CLEAR_BUILDABLE);
+    let americans = a.house_on("Americans", 0);
+    a.sim.set_debug_session_context(DebugSessionContext::Offline);
+    a.sim.session.set_current_house_for_test(Some(americans));
+    a.sim
+        .houses
+        .get_mut(&americans)
+        .unwrap()
+        .set_is_human_for_test(true);
+    let cell = (10_i16, 10_i16);
+    let land_cell = (11_i16, 10_i16);
+    // Mark (10, 10) as LandType::Water WITHOUT marking it as a WaterSet tile
+    // (simulating coastline/shoreline, river, canal, or waterfall sub-cells).
+    {
+        let terrain = a.sim.map.resolved_terrain.as_mut().expect("terrain");
+        terrain.set_projectile_water_set_base(100);
+        terrain
+            .cell_mut_for_test(10, 10)
+            .expect("water cell")
+            .land_type = LandType::Water.as_index();
+        terrain.refresh_hot_cells();
+        let water_id = terrain.native_cell_identity(cell);
+        assert!(
+            !terrain.native_cell_is_water_set_tile(water_id),
+            "precondition: shoreline/river cell is non-WaterSet LandType::Water"
+        );
+    }
+    // Place a clearable non-ore overlay on both cells to exercise cleared_ruin_overlay.
+    a.overlay((10, 10), "CYCL", 0, None);
+    a.overlay((11, 10), "CYCL", 0, None);
+
+    // 1) Dynamic AI (BugRush) branch: must reject non-WaterSet LandType::Water, admit valid land.
+    a.sim
+        .trainer_update_ai_doctrine(|d| d.build_mode = AiBuildMode::BugRush)
+        .expect("set BugRush mode");
+    a.sim.debug_tools.helper_ai_houses.push(americans);
+    assert!(
+        crate::sim::cheats::trainer_is_hyper_ai_house(&a.sim.debug_tools, americans),
+        "precondition: hyper dynamic AI branch must be active"
+    );
+    assert!(
+        !a.cell_clear(cell, "GAPOWR", Some(americans)),
+        "is_dynamic_ai must reject non-WaterSet LandType::Water cells for land buildings"
+    );
+    assert!(
+        a.cell_clear(land_cell, "GAPOWR", Some(americans)),
+        "positive control: is_dynamic_ai must still admit valid land cells"
+    );
+
+    // 2) Human build_on_ruins cleared_ruin_overlay branch: must reject non-WaterSet LandType::Water, admit land.
+    a.sim.debug_tools.helper_ai_houses.clear();
+    a.sim.debug_tools.flags.build_on_ruins = true;
+    assert!(
+        crate::sim::cheats::trainer_build_on_ruins_for(
+            &a.sim.session,
+            &a.sim.debug_tools,
+            &a.sim.houses,
+            americans,
+        ),
+        "precondition: build_on_ruins branch must be active"
+    );
+    assert!(
+        !a.cell_clear(cell, "GAPOWR", Some(americans)),
+        "build_on_ruins cleared_ruin_overlay fallback must reject non-WaterSet LandType::Water cells"
+    );
+    assert!(
+        a.cell_clear(land_cell, "GAPOWR", Some(americans)),
+        "positive control: build_on_ruins must still admit valid land cells with clearable overlay"
+    );
+}

@@ -1115,7 +1115,7 @@ pub fn build_overlay_atlas_on_device(
         );
     }
 
-    let mut atlas = pack_overlay_sprites(device, queue, batch, &rendered);
+    let mut atlas = pack_overlay_sprites(device, queue, batch, &rendered, rules);
     atlas.zshapes = OverlayZShapes::load(device, queue, batch, asset_manager, theater_ext);
     Some(atlas)
 }
@@ -1776,11 +1776,68 @@ mod tibtre_tests;
 mod mirage_tests;
 
 /// Shelf-pack rendered overlay sprites into a GPU texture atlas.
+/// Build a `16×256` RGBA house-ramp texture for remappable wall overlays.
+///
+/// Row `0` holds the neutral fallback for unowned map walls (preferring the
+/// rules' `Grey`/`LightGrey` scheme, falling back to a neutral concrete-grey
+/// ramp so unowned walls never show raw unremapped red). Rows `1..=255` hold
+/// `[Colors]` entry `hc = HouseColorIndex(row - 1)` directly so any live house
+/// color (including dynamically spawned AI houses) remaps wall indices `16..31`
+/// on the GPU without extra atlas entries.
+fn build_wall_house_ramp_bytes(rules: &RuleSet) -> Vec<u8> {
+    use crate::assets::pal_file::Color;
+    use crate::rules::house_colors::HouseColorIndex;
+
+    let mut bytes = vec![0u8; 16 * 256 * 4];
+    let neutral_ramp: [Color; 16] = rules
+        .color_schemes
+        .iter()
+        .enumerate()
+        .find(|(_, entry)| {
+            entry.name.eq_ignore_ascii_case("Grey")
+                || entry.name.eq_ignore_ascii_case("LightGrey")
+                || entry.name.eq_ignore_ascii_case("Gray")
+        })
+        .and_then(|(idx, _)| u8::try_from(idx).ok())
+        .map(|idx| *rules.house_color_ramps.ramp(HouseColorIndex(idx)))
+        .unwrap_or_else(|| {
+            std::array::from_fn(|i| {
+                // Descending neutral grey ramp from light concrete (204) to shadow (44).
+                let v = (204u32.saturating_sub((i as u32) * 10)).max(44) as u8;
+                Color {
+                    r: v,
+                    g: v,
+                    b: v,
+                    a: 255,
+                }
+            })
+        });
+    for (i, c) in neutral_ramp.iter().enumerate() {
+        let off = i * 4;
+        bytes[off] = c.r;
+        bytes[off + 1] = c.g;
+        bytes[off + 2] = c.b;
+        bytes[off + 3] = 255;
+    }
+    for row in 1usize..256 {
+        let ramp = rules.house_color_ramps.ramp(HouseColorIndex((row - 1) as u8));
+        for (i, c) in ramp.iter().enumerate() {
+            let off = (row * 16 + i) * 4;
+            bytes[off] = c.r;
+            bytes[off + 1] = c.g;
+            bytes[off + 2] = c.b;
+            bytes[off + 3] = 255;
+        }
+    }
+    bytes
+}
+
 fn pack_overlay_sprites(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     batch: &BatchRenderer,
     sprites: &[RenderedOverlay],
+    rules: &RuleSet,
 ) -> OverlayAtlas {
     let PackedOverlaySprites {
         rgba,
@@ -1798,13 +1855,15 @@ fn pack_overlay_sprites(
         entries.len()
     );
 
-    let texture: BatchTexture = batch.create_texture_on_device(
+    let house_ramps = build_wall_house_ramp_bytes(rules);
+    let texture: BatchTexture = batch.create_remappable_texture_on_device(
         device,
         queue,
         &rgba,
         atlas_width,
         atlas_height,
         Some(&source_indices),
+        &house_ramps,
     );
     // The HD twin is made from the page itself (`hd_terrain::RgbaTwin`).
     let hd = crate::render::hd_art::pack_available()
@@ -2180,5 +2239,31 @@ mod tests {
         assert_eq!(red(terrain_shadow_key("TREE", 0)), Some(30));
         assert_eq!(red(terrain_body_key("TREE", 1)), Some(20));
         assert_eq!(red(terrain_shadow_key("TREE", 1)), Some(40));
+    }
+
+    #[test]
+    fn wall_house_ramp_uses_neutral_grey_for_row_zero_and_scheme_ramps_for_houses() {
+        use super::*;
+        use crate::rules::house_colors::HouseColorIndex;
+
+        let rules = RuleSet::from_ini(&crate::rules::ini_parser::IniFile::from_str(
+            "[Colors]\nGreen=85,255,200\nGrey=0,0,170\n[Sides]\nGDI=Americans\n[Americans]\nSide=GDI\n",
+        ))
+        .expect("rules");
+        let bytes = build_wall_house_ramp_bytes(&rules);
+        assert_eq!(bytes.len(), 16 * 256 * 4);
+        // Row 0 must use Grey scheme (R==G==B), never bright red.
+        let r0 = bytes[0];
+        let g0 = bytes[1];
+        let b0 = bytes[2];
+        assert_eq!((r0, g0, b0), (g0, g0, g0), "row 0 fallback must be neutral grey");
+        assert!(r0 > 40 && bytes[3] == 255);
+        // Row 1 (HouseColorIndex(0) = Green) must match `rules.house_color_ramps.ramp(0)`.
+        let expected = rules.house_color_ramps.ramp(HouseColorIndex(0));
+        let off = 16 * 4;
+        assert_eq!(
+            [bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]],
+            [expected[0].r, expected[0].g, expected[0].b, 255]
+        );
     }
 }

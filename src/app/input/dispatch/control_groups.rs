@@ -45,6 +45,28 @@ pub enum GroupPressAction {
 /// plain recall that condition holds, which is why the familiar double-tap
 /// works; shift-clicking one extra unit between the taps makes the second tap
 /// recall instead of centre. Only a plain recall stamps the timer.
+/// Check whether every id in `needles` appears in `haystack` without O(N×M)
+/// linear scans on 2,000+ unit control groups. Uses zero-alloc binary search
+/// when `haystack` is already sorted (the common `team_walk_members` path),
+/// falling back to a temporary sorted copy only for large unsorted slices.
+fn all_in_slice(needles: &[u64], haystack: &[u64]) -> bool {
+    if needles.is_empty() {
+        return true;
+    }
+    if haystack.is_empty() {
+        return false;
+    }
+    if haystack.len() <= 16 {
+        return needles.iter().all(|id| haystack.contains(id));
+    }
+    if haystack.windows(2).all(|w| w[0] <= w[1]) {
+        return needles.iter().all(|id| haystack.binary_search(id).is_ok());
+    }
+    let mut sorted = haystack.to_vec();
+    sorted.sort_unstable();
+    needles.iter().all(|id| sorted.binary_search(id).is_ok())
+}
+
 pub fn control_group_press_action(
     modifiers: KeyModifiers,
     slot: usize,
@@ -69,8 +91,8 @@ pub fn control_group_press_action(
         last_slot == slot && elapsed.as_millis() < GROUP_DOUBLE_TAP_MS
     });
     let selection_is_exactly_the_group = !group.is_empty()
-        && group.iter().all(|id| selected.contains(id))
-        && selected.iter().all(|id| group.contains(id));
+        && all_in_slice(group, selected)
+        && all_in_slice(selected, group);
     if within_window && selection_is_exactly_the_group {
         return Some(GroupPressAction::Center);
     }
@@ -86,7 +108,7 @@ pub fn control_group_press_action(
 pub fn command_bar_team_press_action(group: &[u64], selected: &[u64]) -> GroupPressAction {
     if group.is_empty() {
         GroupPressAction::Assign
-    } else if group.iter().all(|id| selected.contains(id)) {
+    } else if all_in_slice(group, selected) {
         GroupPressAction::Center
     } else {
         GroupPressAction::Recall
@@ -204,8 +226,7 @@ pub fn team_selection(
         GroupPressAction::AddToSelection => false,
         GroupPressAction::Assign => return None,
     };
-    (clear || select.iter().any(|id| !selected.contains(id)))
-        .then_some(TeamSelection { clear, select })
+    (clear || !all_in_slice(&select, selected)).then_some(TeamSelection { clear, select })
 }
 
 /// The members a team walk Selects, in its order. Recall `0x007311C0`,

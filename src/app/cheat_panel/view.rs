@@ -1,3 +1,4 @@
+// Modified for IronSandbox (2026-12-17) — GPLv3-only
 //! Retained-mode window-pixel view for the offline in-game RA2: Yuri's Revenge
 //! Cheat Console.
 //!
@@ -17,14 +18,13 @@ use crate::render::text_engine::Fit;
 
 use super::{
     AI_DIFFICULTY_ORDER, CheatPanelData, CheatPanelState, CheatPanelTheme, CheatTab, CheatToggle,
-    HitTarget, PanelButton, PanelLayout, PanelRect, SPAWN_VISIBLE_ROWS, SUPER_VISIBLE_ROWS,
-    TextFieldId, ai_difficulty_label,
+    HitTarget, PanelButton, PanelLayout, PanelRect, SPAWN_VISIBLE_ROWS, SUPER_VISIBLE_ROWS, TextFieldId, ai_difficulty_label,
 };
 
 pub const SOLID_POOL_KEY: &str = "cheat_panel_solid";
 pub const TEXT_POOL_KEY: &str = "cheat_panel_text";
 
-const MAX_NODES: usize = 1536;
+const MAX_NODES: usize = 2048;
 const SOLIDS: usize = 0;
 const TEXTS: usize = 1;
 
@@ -358,6 +358,43 @@ impl CheatPanelView {
         self.text_at(font, header, title, pal.section_text, false);
     }
 
+    fn text_at_scaled(
+        &mut self,
+        font: &BitFont,
+        rect: PanelRect,
+        text: &str,
+        color: Rgba,
+        font_scale_mul: f32,
+    ) {
+        if text.is_empty() || rect.w <= 2.0 {
+            return;
+        }
+        let s = (self.scale * font_scale_mul).max(0.35);
+        let max_font_w = ((rect.w / s).floor() as u32).max(1);
+        let fitted = if font.text_width(text) > max_font_w {
+            font.truncate_with_ellipsis(text, max_font_w, "...")
+        } else {
+            text.to_owned()
+        };
+        let text_w = font.text_width(&fitted) as f32 * s;
+        let text_h = font.cell_height() * s;
+        let x = rect.x;
+        let y = rect.y + ((rect.h - text_h) * 0.5).max(0.0);
+        let draw = NodeDraw {
+            position: Some([x, y]),
+            text_scale: Some(s),
+            fit: Fit::default(),
+            ..Default::default()
+        };
+        self.nodes.select(TEXTS);
+        self.nodes.text(
+            whole(PanelRect::new(x, y, text_w.max(1.0), text_h.max(1.0))),
+            &fitted,
+            color,
+            draw,
+        );
+    }
+
     fn text_at(&mut self, font: &BitFont, rect: PanelRect, text: &str, color: Rgba, centered: bool) {
         if text.is_empty() || rect.w <= 2.0 {
             return;
@@ -470,58 +507,60 @@ fn build_view(
     view.begin(s);
 
     if !state.open {
-        let chip = layout.collapsed_chip;
-        let active_count = state.active_toggle_count();
-        let hovered = state.hovered == Some(HitTarget::CollapsedChip);
-        let pressed = state.pressed == Some(HitTarget::CollapsedChip);
-        view.fill(
-            PanelRect::new(chip.x + 2.0 * s, chip.y + 2.0 * s, chip.w, chip.h),
-            SHADOW_DROP,
-        );
-        let bg = if pressed {
-            pal.btn_pressed
-        } else if hovered {
-            pal.btn_hover
-        } else {
-            pal.header_bg
-        };
-        view.bevel_plate(
-            chip,
-            bg,
-            Some(pal.btn_sheen),
-            if hovered { pal.bracket } else { pal.bevel_hi },
-            pal.bevel_lo,
-            pressed,
-        );
-        view.outline(chip.inset(s, s), pal.accent_trim, s);
-        // Active status LED on left of the chip.
-        let led_size = 7.0 * s;
-        let led_rect = PanelRect::new(
-            chip.x + 7.0 * s,
-            chip.y + (chip.h - led_size) * 0.5,
-            led_size,
-            led_size,
-        );
-        view.fill(led_rect, if active_count > 0 { LED_ON } else { LED_OFF });
-        view.outline(led_rect, BLACK_SEAM, 1.0);
-        let label = if active_count > 0 {
-            format!("CHEATS ({active_count})")
-        } else {
-            "CHEATS".to_owned()
-        };
-        let shift = if pressed { s } else { 0.0 };
-        view.text_at(
-            font,
-            PanelRect::new(
-                led_rect.right() + 4.0 * s + shift,
-                chip.y + shift,
-                (chip.right() - led_rect.right() - 8.0 * s).max(1.0),
-                chip.h,
-            ),
-            &label,
-            if active_count > 0 { LED_ON } else { RA2_YELLOW },
-            true,
-        );
+        if !state.snapshot.flags.clean_recording_mode {
+            let chip = layout.collapsed_chip;
+            let active_count = state.active_toggle_count();
+            let hovered = state.hovered == Some(HitTarget::CollapsedChip);
+            let pressed = state.pressed == Some(HitTarget::CollapsedChip);
+            view.fill(
+                PanelRect::new(chip.x + 2.0 * s, chip.y + 2.0 * s, chip.w, chip.h),
+                SHADOW_DROP,
+            );
+            let bg = if pressed {
+                pal.btn_pressed
+            } else if hovered {
+                pal.btn_hover
+            } else {
+                pal.header_bg
+            };
+            view.bevel_plate(
+                chip,
+                bg,
+                Some(pal.btn_sheen),
+                if hovered { pal.bracket } else { pal.bevel_hi },
+                pal.bevel_lo,
+                pressed,
+            );
+            view.outline(chip.inset(s, s), pal.accent_trim, s);
+            // Active status LED on left of the chip.
+            let led_size = 7.0 * s;
+            let led_rect = PanelRect::new(
+                chip.x + 7.0 * s,
+                chip.y + (chip.h - led_size) * 0.5,
+                led_size,
+                led_size,
+            );
+            view.fill(led_rect, if active_count > 0 { LED_ON } else { LED_OFF });
+            view.outline(led_rect, BLACK_SEAM, 1.0);
+            let label = if active_count > 0 {
+                format!("控制台 ({active_count})")
+            } else {
+                "控制台".to_owned()
+            };
+            let shift = if pressed { s } else { 0.0 };
+            view.text_at(
+                font,
+                PanelRect::new(
+                    led_rect.right() + 4.0 * s + shift,
+                    chip.y + shift,
+                    (chip.right() - led_rect.right() - 8.0 * s).max(1.0),
+                    chip.h,
+                ),
+                &label,
+                if active_count > 0 { LED_ON } else { RA2_YELLOW },
+                true,
+            );
+        }
 
         if let Some(prompt) = state.snapshot.active_spawn_prompt.as_deref() {
             let banner = layout.collapsed_banner;
@@ -603,11 +642,12 @@ fn build_view(
         ButtonTone::Danger,
     );
 
-    // Tabs row (RA2 beveled metallic tabs).
-    for &(tab, rect) in &layout.tabs {
-        let active = state.tab == tab;
-        let hovered = state.hovered == Some(HitTarget::Tab(tab));
-        let pressed = state.pressed == Some(HitTarget::Tab(tab));
+    // Level-1 Primary Tabs row (5 wide RA2 beveled metallic categories).
+    let active_primary = state.tab.primary();
+    for &(primary, rect) in &layout.tabs {
+        let active = active_primary == primary;
+        let hovered = state.hovered == Some(HitTarget::PrimaryTab(primary));
+        let pressed = state.pressed == Some(HitTarget::PrimaryTab(primary));
         let bg = if active {
             pal.tab_active
         } else if hovered {
@@ -636,19 +676,70 @@ fn build_view(
         view.text_at(
             font,
             rect.inset(4.0 * s, 1.0 * s),
-            tab.label(),
+            primary.label(),
             if active { RA2_YELLOW } else { TEXT_BRIGHT },
             true,
         );
     }
 
-    // Active tab body.
+    // Level-2 Sub-Tabs bar (sleek recessed tray under multi-page categories).
+    if layout.sub_tab_count > 0 {
+        view.sunken_crt(layout.sub_bar, None, &pal);
+        for &(sub_tab, rect) in layout.sub_tabs.iter().take(layout.sub_tab_count).flatten() {
+            let active = state.tab == sub_tab;
+            let hovered = state.hovered == Some(HitTarget::Tab(sub_tab));
+            let pressed = state.pressed == Some(HitTarget::Tab(sub_tab));
+            let bg = if active {
+                PRIMARY_BG
+            } else if hovered {
+                pal.btn_hover
+            } else {
+                pal.tab_bg
+            };
+            view.bevel_plate(
+                rect,
+                bg,
+                None,
+                if active { RA2_GOLD } else { pal.bevel_hi },
+                pal.bevel_lo,
+                pressed,
+            );
+            if active {
+                view.fill(
+                    PanelRect::new(
+                        rect.x + 3.0 * s,
+                        rect.bottom() - 2.5 * s,
+                        rect.w - 6.0 * s,
+                        2.0 * s,
+                    ),
+                    RA2_YELLOW,
+                );
+            }
+            view.text_at(
+                font,
+                rect.inset(4.0 * s, 0.5 * s),
+                sub_tab.label(),
+                if active { RA2_YELLOW } else { TEXT_BRIGHT },
+                true,
+            );
+        }
+    }
+
+    // Active leaf sub-tab body.
     match state.tab {
         CheatTab::General => draw_general_tab(view, state, layout, font, &pal),
+        CheatTab::AmmoRank => draw_ammo_rank_tab(view, state, layout, font, &pal),
         CheatTab::Combat => draw_combat_tab(view, state, layout, font, &pal),
-        CheatTab::Superweapons => draw_superweapons_tab(view, state, layout, font, &pal),
-        CheatTab::Spawn => draw_spawn_tab(view, state, layout, font, &pal),
+        CheatTab::TechLoadout => draw_tech_loadout_tab(view, state, layout, font, &pal),
+        CheatTab::Armory => draw_armory_tab(view, state, layout, font, &pal),
+        CheatTab::Mutators => draw_mutators_tab(view, state, layout, font, &pal),
+        CheatTab::EnemyMutators => draw_enemy_mutators_tab(view, state, layout, font, &pal),
+        CheatTab::EventsRts => draw_events_rts_tab(view, state, layout, font, &pal),
+        CheatTab::HelperDeploy => draw_helper_deploy_tab(view, state, layout, font, &pal),
+        CheatTab::WarDirector => draw_war_director_tab(view, state, layout, font, &pal),
         CheatTab::Ai => draw_ai_tab(view, state, layout, font, &pal),
+        CheatTab::Spawn => draw_spawn_tab(view, state, layout, font, &pal),
+        CheatTab::Superweapons => draw_superweapons_tab(view, state, layout, font, &pal),
     }
 
     // Active map-spawn banner (visible across all tabs while armed).
@@ -666,7 +757,7 @@ fn build_view(
             view,
             font,
             layout.cancel_spawn_btn,
-            "Cancel",
+            "取消",
             HitTarget::Button(PanelButton::CancelSpawn),
             state,
             &pal,
@@ -674,36 +765,117 @@ fn build_view(
         );
     }
 
-    // Footer status strip + Reset All.
+    // Two-row Footer: Global Utility Strip + Full-width CRT Status Bar.
     view.fill(layout.footer, pal.header_bg);
     view.fill(
         PanelRect::new(layout.footer.x, layout.footer.y, layout.footer.w, (1.5 * s).max(1.0)),
         pal.accent_trim,
     );
-    let status_box = PanelRect::new(
-        layout.footer.x + 6.0 * s,
-        layout.footer.y + 4.0 * s,
-        (layout.reset_btn.x - layout.footer.x - 14.0 * s).max(20.0),
-        layout.footer.h - 8.0 * s,
-    );
-    view.sunken_crt(status_box, None, &pal);
-    view.text_at(
+    draw_button(
+        view,
         font,
-        status_box.inset(6.0 * s, 1.0 * s),
-        &state.status_message,
-        RA2_GOLD,
-        false,
+        layout.save_default_btn,
+        "存为默认配置",
+        HitTarget::Button(PanelButton::SaveDefaultConfig),
+        state,
+        &pal,
+        ButtonTone::Primary,
+    );
+    draw_button(
+        view,
+        font,
+        layout.load_saved_btn,
+        "读取默认配置",
+        HitTarget::Button(PanelButton::LoadSavedProfile),
+        state,
+        &pal,
+        ButtonTone::Primary,
+    );
+    let hk_on = state.snapshot.flags.global_hotkeys_enabled;
+    draw_button(
+        view,
+        font,
+        layout.hotkeys_btn,
+        if hk_on { "全局热键:开" } else { "全局热键:关" },
+        HitTarget::Button(PanelButton::ToggleGlobalHotkeys),
+        state,
+        &pal,
+        if hk_on {
+            ButtonTone::Primary
+        } else {
+            ButtonTone::Danger
+        },
+    );
+    let rec_on = state.snapshot.flags.clean_recording_mode;
+    draw_button(
+        view,
+        font,
+        layout.clean_rec_btn,
+        if rec_on { "纯净录屏:开" } else { "纯净录屏:关" },
+        HitTarget::Button(PanelButton::ToggleCleanRecording),
+        state,
+        &pal,
+        if rec_on {
+            ButtonTone::Primary
+        } else {
+            ButtonTone::Normal
+        },
+    );
+    let fast_render_on = state.snapshot.mass_battle_fast_render;
+    draw_button(
+        view,
+        font,
+        layout.fast_render_btn,
+        if fast_render_on {
+            "极速渲染:开"
+        } else {
+            "极速渲染:关"
+        },
+        HitTarget::Button(PanelButton::ToggleMassBattleFastRender),
+        state,
+        &pal,
+        if fast_render_on {
+            ButtonTone::Primary
+        } else {
+            ButtonTone::Normal
+        },
     );
     draw_button(
         view,
         font,
         layout.reset_btn,
-        "Reset All",
+        "全部重置",
         HitTarget::Button(PanelButton::ResetAll),
         state,
         &pal,
         ButtonTone::Danger,
     );
+    view.sunken_crt(layout.status_box, None, &pal);
+    view.text_at(
+        font,
+        layout.status_box.inset(6.0 * s, 1.0 * s),
+        &state.status_message,
+        RA2_GOLD,
+        false,
+    );
+    let notice_plate = PanelRect::new(
+        layout.disclaimer_rects[0].x,
+        layout.disclaimer_rects[0].y,
+        layout.disclaimer_rects[0].w,
+        (layout.disclaimer_rects[3].bottom() - layout.disclaimer_rects[0].y).max(1.0),
+    );
+    view.fill(notice_plate, BANNER_BG);
+    view.outline(notice_plate, BANNER_TRIM, (1.0 * s).max(1.0));
+    for (idx, line) in super::CONSOLE_ISOLATION_NOTICE_LINES.iter().enumerate() {
+        let color = if idx < 2 { RA2_YELLOW } else { TEXT_BRIGHT };
+        view.text_at_scaled(
+            font,
+            layout.disclaimer_rects[idx].inset(4.0 * s, 0.5 * s),
+            line,
+            color,
+            super::CONSOLE_ISOLATION_FONT_SCALE,
+        );
+    }
 }
 
 fn draw_general_tab(
@@ -717,7 +889,7 @@ fn draw_general_tab(
         font,
         layout.money_group,
         layout.money_group_header,
-        "CREDITS",
+        "资金操控",
         pal,
     );
     draw_text_field(
@@ -734,7 +906,7 @@ fn draw_general_tab(
         view,
         font,
         layout.money_add_btn,
-        "+Add",
+        "+增加",
         HitTarget::Button(PanelButton::MoneyAdd),
         state,
         pal,
@@ -744,7 +916,7 @@ fn draw_general_tab(
         view,
         font,
         layout.money_set_btn,
-        "Set",
+        "设为",
         HitTarget::Button(PanelButton::MoneySet),
         state,
         pal,
@@ -754,7 +926,7 @@ fn draw_general_tab(
         view,
         font,
         layout.money_50k_btn,
-        "+50k",
+        "+5万",
         HitTarget::Button(PanelButton::MoneyQuick50k),
         state,
         pal,
@@ -764,7 +936,7 @@ fn draw_general_tab(
         view,
         font,
         layout.money_500k_btn,
-        "+500k",
+        "+50万",
         HitTarget::Button(PanelButton::MoneyQuick500k),
         state,
         pal,
@@ -775,12 +947,334 @@ fn draw_general_tab(
         font,
         layout.toggles_group,
         layout.toggles_group_header,
-        "CHEAT TOGGLES",
+        "核心修改开关 (4项)",
         pal,
     );
     for &(toggle, rect) in &layout.general_toggles {
         draw_toggle_card(view, font, rect, toggle, state, pal);
     }
+
+    let ai_pct = state.snapshot.flags.ai_income_percent();
+    let gs_mode = state.snapshot.flags.game_speed_mode;
+    let pace_header = format!(
+        "局内经济与节奏 (电脑经济: {ai_pct}% | 游戏速度: {})",
+        super::game_speed_mode_label(gs_mode)
+    );
+    view.group_box(
+        font,
+        layout.pace_group,
+        layout.pace_group_header,
+        &pace_header,
+        pal,
+    );
+    view.text_at(font, layout.ai_income_label, "电脑经济:", pal.section_text, false);
+    for &(pct, rect) in &layout.ai_income_btns {
+        let active = ai_pct == pct;
+        draw_button(
+            view,
+            font,
+            rect,
+            &format!("{pct}%"),
+            HitTarget::Button(PanelButton::AiIncomePreset(pct)),
+            state,
+            pal,
+            if active {
+                ButtonTone::Primary
+            } else {
+                ButtonTone::Normal
+            },
+        );
+    }
+    view.text_at(font, layout.game_speed_label, "游戏变速:", pal.section_text, false);
+    for &(mode, rect) in &layout.game_speed_btns {
+        let active = gs_mode == mode;
+        draw_button(
+            view,
+            font,
+            rect,
+            super::game_speed_mode_label(mode),
+            HitTarget::Button(PanelButton::GameSpeedPreset(mode)),
+            state,
+            pal,
+            if active {
+                ButtonTone::Primary
+            } else {
+                ButtonTone::Normal
+            },
+        );
+    }
+
+    view.group_box(
+        font,
+        layout.build_group,
+        layout.build_group_header,
+        "细化建造控制 [F11切速] (仅己方生效)",
+        pal,
+    );
+    let current_speed = if state.snapshot.flags.instant_build {
+        4
+    } else {
+        state.snapshot.flags.build_speed_mode
+    };
+    for &(mode, rect) in &layout.build_speed_btns {
+        let lbl = if mode == 4 {
+            "0秒极速[F11]"
+        } else {
+            super::build_speed_mode_label(mode)
+        };
+        draw_button(
+            view,
+            font,
+            rect,
+            lbl,
+            HitTarget::Button(PanelButton::BuildSpeedPreset(mode)),
+            state,
+            pal,
+            if current_speed == mode {
+                ButtonTone::Primary
+            } else {
+                ButtonTone::Normal
+            },
+        );
+    }
+    view.text_at(font, layout.build_scope_label, "加速作用域:", pal.section_text, false);
+    let current_scope = state.snapshot.flags.build_speed_scope;
+    for &(scope, rect) in &layout.build_scope_btns {
+        draw_button(
+            view,
+            font,
+            rect,
+            super::build_speed_scope_label(scope),
+            HitTarget::Button(PanelButton::BuildSpeedScope(scope)),
+            state,
+            pal,
+            if current_scope == scope {
+                ButtonTone::Primary
+            } else {
+                ButtonTone::Normal
+            },
+        );
+    }
+    for &(toggle, rect) in &layout.build_toggles {
+        draw_toggle_card(view, font, rect, toggle, state, pal);
+    }
+}
+
+fn draw_ammo_rank_tab(
+    view: &mut CheatPanelView,
+    state: &CheatPanelData,
+    layout: &PanelLayout,
+    font: &BitFont,
+    pal: &ConsolePalette,
+) {
+    let s = layout.scale;
+    let flags = state.snapshot.flags;
+    let rof = flags.effective_rof_scale_tenths();
+    let rof_str = format!("{}.{}x", rof / 10, rof % 10);
+    let ammo_header = format!(
+        "弹药、射速冷却与子机重生 (当前射速冷却: {rof_str} | 子机重生: {})",
+        super::spawn_regen_mult_label(flags.spawn_regen_mult)
+    );
+    view.group_box(
+        font,
+        layout.ammo_group,
+        layout.ammo_group_header,
+        &ammo_header,
+        pal,
+    );
+    draw_toggle_card(
+        view,
+        font,
+        layout.air_no_reload_toggle,
+        CheatToggle::AirNoReload,
+        state,
+        pal,
+    );
+    draw_button(
+        view,
+        font,
+        layout.rof_minus_btn,
+        "-0.1",
+        HitTarget::Button(PanelButton::RofMinus),
+        state,
+        pal,
+        ButtonTone::Normal,
+    );
+    draw_button(
+        view,
+        font,
+        layout.rof_val_btn,
+        &format!("射速冷却: {rof_str}"),
+        HitTarget::Button(PanelButton::RofCycle),
+        state,
+        pal,
+        if rof < 10 {
+            ButtonTone::Primary
+        } else {
+            ButtonTone::Normal
+        },
+    );
+    draw_button(
+        view,
+        font,
+        layout.rof_plus_btn,
+        "+0.1",
+        HitTarget::Button(PanelButton::RofPlus),
+        state,
+        pal,
+        ButtonTone::Normal,
+    );
+    view.text_at(font, layout.rof_preset_label, "射速预设:", pal.section_text, false);
+    for &(tenths, rect) in &layout.rof_preset_btns {
+        let lbl = match tenths {
+            10 => "1.0 原版",
+            5 => "0.5 双倍",
+            2 => "0.2 五倍",
+            1 => "0.1 十倍",
+            _ => "1.0",
+        };
+        draw_button(
+            view,
+            font,
+            rect,
+            lbl,
+            HitTarget::Button(PanelButton::RofPreset(tenths)),
+            state,
+            pal,
+            if rof == tenths {
+                ButtonTone::Primary
+            } else {
+                ButtonTone::Normal
+            },
+        );
+    }
+    view.text_at(font, layout.spawn_regen_label, "子机/导弹重生:", pal.section_text, false);
+    for &(mode, rect) in &layout.spawn_regen_btns {
+        draw_button(
+            view,
+            font,
+            rect,
+            super::spawn_regen_mult_label(mode),
+            HitTarget::Button(PanelButton::SpawnRegenPreset(mode)),
+            state,
+            pal,
+            if flags.spawn_regen_mult == mode {
+                ButtonTone::Primary
+            } else {
+                ButtonTone::Normal
+            },
+        );
+    }
+
+    let rank_header = format!(
+        "超限军衔系统 (出厂默认: {} | 超限晋升: {})",
+        super::initial_vet_level_label(flags.initial_vet_level),
+        if flags.overcap_vet_enabled { "开启" } else { "关闭" }
+    );
+    view.group_box(
+        font,
+        layout.rank_group,
+        layout.rank_group_header,
+        &rank_header,
+        pal,
+    );
+    draw_toggle_card(
+        view,
+        font,
+        layout.overcap_vet_toggle,
+        CheatToggle::OvercapVetEnabled,
+        state,
+        pal,
+    );
+    view.text_at(font, layout.init_vet_label, "出厂等级:", pal.section_text, false);
+    for &(lvl, rect) in &layout.init_vet_btns {
+        draw_button(
+            view,
+            font,
+            rect,
+            super::initial_vet_level_label(lvl),
+            HitTarget::Button(PanelButton::InitialVetPreset(lvl)),
+            state,
+            pal,
+            if flags.initial_vet_level == lvl {
+                ButtonTone::Primary
+            } else {
+                ButtonTone::Normal
+            },
+        );
+    }
+    view.sunken_crt(layout.rank_summary_box, None, pal);
+    let sb = layout.rank_summary_box.inset(6.0 * s, 3.0 * s);
+    let line_h = sb.h / 3.0;
+    let r1 = PanelRect::new(sb.x, sb.y, sb.w, line_h);
+    let r2 = PanelRect::new(sb.x, sb.y + line_h, sb.w, line_h);
+    let r3 = PanelRect::new(sb.x, sb.y + 2.0 * line_h, sb.w, line_h);
+    view.text_at(
+        font,
+        r1,
+        "Lv.3 王牌: 火力+25% | 减伤15% | 移速+10% | 射速+15%",
+        TEXT_BRIGHT,
+        false,
+    );
+    view.text_at(
+        font,
+        r2,
+        "Lv.4 传奇: 火力+55% | 减伤30% | 移速+20% | 射速+30% | 2倍自愈",
+        RA2_GOLD,
+        false,
+    );
+    view.text_at(
+        font,
+        r3,
+        "Lv.5 战神: 火力+100% | 减伤45% | 移速+30% | 射速+50% | 4倍自愈",
+        RA2_YELLOW,
+        false,
+    );
+
+    let heal_header = format!(
+        "医院与维修回血 (当前倍率: {} | 涵盖医院/维修厂/机场/建筑与自愈)",
+        super::heal_rate_mult_label(flags.heal_rate_mult)
+    );
+    view.group_box(
+        font,
+        layout.heal_group,
+        layout.heal_group_header,
+        &heal_header,
+        pal,
+    );
+    view.text_at(font, layout.heal_rate_label, "医院/维修倍率:", pal.section_text, false);
+    for &(mode, rect) in &layout.heal_rate_btns {
+        draw_button(
+            view,
+            font,
+            rect,
+            super::heal_rate_mult_label(mode),
+            HitTarget::Button(PanelButton::HealRatePreset(mode)),
+            state,
+            pal,
+            if flags.heal_rate_mult == mode {
+                ButtonTone::Primary
+            } else {
+                ButtonTone::Normal
+            },
+        );
+    }
+    draw_toggle_card(
+        view,
+        font,
+        layout.heal_auto_bldg_toggle,
+        CheatToggle::AutoRepairBuildings,
+        state,
+        pal,
+    );
+    draw_toggle_card(
+        view,
+        font,
+        layout.heal_auto_unit_toggle,
+        CheatToggle::AutoRepairUnits,
+        state,
+        pal,
+    );
 }
 
 fn draw_combat_tab(
@@ -794,7 +1288,7 @@ fn draw_combat_tab(
         font,
         layout.damage_group,
         layout.damage_group_header,
-        "DAMAGE MULTIPLIER (1x - 100x)",
+        "火力倍率 (1x - 100x) 与秒杀",
         pal,
     );
     draw_button(
@@ -830,8 +1324,8 @@ fn draw_combat_tab(
     draw_toggle_card(
         view,
         font,
-        layout.combat_godmode_toggle,
-        CheatToggle::Invincible,
+        layout.combat_onehit_toggle,
+        CheatToggle::OneHitKill,
         state,
         pal,
     );
@@ -855,42 +1349,81 @@ fn draw_combat_tab(
 
     view.group_box(
         font,
-        layout.actions_group,
-        layout.actions_group_header,
-        "INSTANT BATTLEFIELD ACTIONS",
+        layout.crate_group,
+        layout.crate_group_header,
+        "原生箱子 Buff (给选中己方单位施加固定高阶增益，附原声效)",
         pal,
     );
-    let selected_label = if state.snapshot.selected_units > 0 {
-        format!("Selected -> Elite ({})", state.snapshot.selected_units)
+    draw_button(
+        view,
+        font,
+        layout.crate_fp_btn,
+        "箱子:+火力(+35%)",
+        HitTarget::Button(PanelButton::CrateFirepower),
+        state,
+        pal,
+        ButtonTone::Normal,
+    );
+    draw_button(
+        view,
+        font,
+        layout.crate_armor_btn,
+        "箱子:+装甲(+35%)",
+        HitTarget::Button(PanelButton::CrateArmor),
+        state,
+        pal,
+        ButtonTone::Normal,
+    );
+    draw_button(
+        view,
+        font,
+        layout.crate_speed_btn,
+        "箱子:+移速(+25%)",
+        HitTarget::Button(PanelButton::CrateSpeed),
+        state,
+        pal,
+        ButtonTone::Normal,
+    );
+    draw_button(
+        view,
+        font,
+        layout.crate_triple_btn,
+        "箱子:三连满配",
+        HitTarget::Button(PanelButton::CrateTriple),
+        state,
+        pal,
+        ButtonTone::Primary,
+    );
+
+    view.group_box(
+        font,
+        layout.actions_group,
+        layout.actions_group_header,
+        "战场与选中快捷操作",
+        pal,
+    );
+    let promote_label = if state.snapshot.selected_units > 0 {
+        format!("选中晋升+1 ({})", state.snapshot.selected_units)
     } else {
-        "Selected -> Elite".to_owned()
+        "选中晋升(至Lv.5)".to_owned()
     };
+    let iron_selected_label = format!(
+        "选中套铁幕({}s)",
+        state.snapshot.flags.effective_mut_iron_duration_secs()
+    );
     let buttons = [
-        (layout.heal_all_btn, "Heal All Friendly", PanelButton::HealAll, ButtonTone::Primary),
-        (
-            layout.superweapons_btn,
-            "Superweapons Ready",
-            PanelButton::SuperweaponsReady,
-            ButtonTone::Normal,
-        ),
-        (
-            layout.veteran_all_btn,
-            "All Units -> Elite",
-            PanelButton::VeteranAll,
-            ButtonTone::Normal,
-        ),
-        (
-            layout.promote_selected_btn,
-            selected_label.as_str(),
-            PanelButton::PromoteSelected,
-            ButtonTone::Normal,
-        ),
-        (
-            layout.reveal_once_btn,
-            "Reveal Map Once",
-            PanelButton::RevealOnce,
-            ButtonTone::Normal,
-        ),
+        (layout.heal_all_btn, "全体满血", PanelButton::HealAll, ButtonTone::Primary),
+        (layout.veteran_all_btn, "全体升精英", PanelButton::VeteranAll, ButtonTone::Normal),
+        (layout.superweapons_btn, "超武全就绪", PanelButton::SuperweaponsReady, ButtonTone::Normal),
+        (layout.reveal_once_btn, "全图探开", PanelButton::RevealOnce, ButtonTone::Normal),
+        (layout.heal_selected_btn, "选中满血", PanelButton::HealSelected, ButtonTone::Normal),
+        (layout.promote_selected_btn, promote_label.as_str(), PanelButton::PromoteSelected, ButtonTone::Primary),
+        (layout.iron_selected_btn, iron_selected_label.as_str(), PanelButton::IronSelected, ButtonTone::Normal),
+        (layout.buff_selected_hp_btn, "选中血量×3", PanelButton::BuffSelectedHp, ButtonTone::Normal),
+        (layout.capture_selected_btn, "选中占为己有", PanelButton::CaptureSelected, ButtonTone::Primary),
+        (layout.sell_selected_btn, "强制售卖选中", PanelButton::SellSelected, ButtonTone::Danger),
+        (layout.teleport_selected_btn, "点图瞬移选中", PanelButton::TeleportSelectedMap, ButtonTone::Primary),
+        (layout.recall_selected_btn, "超时空召回基地", PanelButton::RecallSelectedToBase, ButtonTone::Normal),
     ];
     for (rect, label, btn, tone) in buttons {
         draw_button(
@@ -904,13 +1437,1453 @@ fn draw_combat_tab(
             tone,
         );
     }
+
+    let micro_header = format!(
+        "贴身微操副驾与 RTS 便利 ({})",
+        state.snapshot.army_template_summary
+    );
+    view.group_box(
+        font,
+        layout.combat_micro_group,
+        layout.combat_micro_header,
+        &micro_header,
+        pal,
+    );
+    for &(toggle, rect) in &layout.combat_micro_toggles {
+        draw_toggle_card(view, font, rect, toggle, state, pal);
+    }
+    let tpl_on = state.snapshot.flags.army_template_enabled;
+    draw_button(
+        view,
+        font,
+        layout.combat_template_toggle_btn,
+        if tpl_on { "自动补兵:开" } else { "自动补兵:关" },
+        HitTarget::Toggle(CheatToggle::ArmyTemplateEnabled),
+        state,
+        pal,
+        if tpl_on {
+            ButtonTone::Primary
+        } else {
+            ButtonTone::Normal
+        },
+    );
+    draw_button(
+        view,
+        font,
+        layout.combat_template_snap_btn,
+        "记住配比",
+        HitTarget::Button(PanelButton::DirSnapshotTemplate),
+        state,
+        pal,
+        ButtonTone::Primary,
+    );
+    draw_button(
+        view,
+        font,
+        layout.combat_template_clr_btn,
+        "清空配比",
+        HitTarget::Button(PanelButton::DirClearTemplate),
+        state,
+        pal,
+        ButtonTone::Normal,
+    );
+    draw_button(
+        view,
+        font,
+        layout.combat_sel_idle_btn,
+        "选空闲战力",
+        HitTarget::Button(PanelButton::DirSelectIdleCombat),
+        state,
+        pal,
+        ButtonTone::Normal,
+    );
+    draw_button(
+        view,
+        font,
+        layout.combat_sel_harv_btn,
+        "全选采矿车",
+        HitTarget::Button(PanelButton::DirSelectHarvesters),
+        state,
+        pal,
+        ButtonTone::Normal,
+    );
+}
+
+fn draw_tech_loadout_tab(
+    view: &mut CheatPanelView,
+    state: &CheatPanelData,
+    layout: &PanelLayout,
+    font: &BitFont,
+    pal: &ConsolePalette,
+) {
+    let tech = &state.snapshot.commander_profile.tech;
+    view.group_box(
+        font,
+        layout.tech_top_group,
+        layout.tech_top_header,
+        "阵营科技树预设 & 战役锁科技穿透 (走正常科技树, 不改地图)",
+        pal,
+    );
+    let preset_label = format!("科技预设: {}", tech.preset.label());
+    draw_button(
+        view,
+        font,
+        layout.tech_preset_btn,
+        &preset_label,
+        HitTarget::Button(PanelButton::TechPresetCycle),
+        state,
+        pal,
+        if tech.preset != crate::sim::armory::TechPreset::Vanilla {
+            ButtonTone::Primary
+        } else {
+            ButtonTone::Normal
+        },
+    );
+    draw_button(
+        view,
+        font,
+        layout.tech_clear_custom_btn,
+        "清空附加槽",
+        HitTarget::Button(PanelButton::TechClearCustomUnits),
+        state,
+        pal,
+        ButtonTone::Danger,
+    );
+    draw_button(
+        view,
+        font,
+        layout.tech_bypass_lock_btn,
+        if tech.bypass_map_tech_lock {
+            "穿透锁科技: 开"
+        } else {
+            "穿透锁科技: 关"
+        },
+        HitTarget::Button(PanelButton::TechToggleBypassMapLock),
+        state,
+        pal,
+        if tech.bypass_map_tech_lock {
+            ButtonTone::Primary
+        } else {
+            ButtonTone::Normal
+        },
+    );
+    draw_button(
+        view,
+        font,
+        layout.tech_sw_fallback_btn,
+        if tech.bypass_map_sw_fallback {
+            "T3替代超武: 开"
+        } else {
+            "T3替代超武: 关"
+        },
+        HitTarget::Button(PanelButton::TechToggleSwFallback),
+        state,
+        pal,
+        if tech.bypass_map_sw_fallback {
+            ButtonTone::Primary
+        } else {
+            ButtonTone::Normal
+        },
+    );
+    draw_button(
+        view,
+        font,
+        layout.tech_ignore_prereq_btn,
+        if tech.ignore_prerequisites {
+            "忽略前置: 开"
+        } else {
+            "正常攀科技树"
+        },
+        HitTarget::Button(PanelButton::TechToggleIgnorePrereq),
+        state,
+        pal,
+        if tech.ignore_prerequisites {
+            ButtonTone::Danger
+        } else {
+            ButtonTone::Normal
+        },
+    );
+
+    let quick_header = format!(
+        "快捷附加单位到配装 ({}/32 | 更多单位可在[刷兵]页点[+加入配装])",
+        tech.custom_units.len()
+    );
+    view.group_box(
+        font,
+        layout.tech_quick_group,
+        layout.tech_quick_header,
+        &quick_header,
+        pal,
+    );
+    for (idx, &btn_rect) in layout.tech_quick_btns.iter().enumerate() {
+        let Some((unit_id, name)) = state.snapshot.quick_tech_unit_at(idx) else {
+            continue;
+        };
+        let on = tech.has_custom_unit(unit_id);
+        let label = if on {
+            format!("√ {name}")
+        } else {
+            format!("+ {name}")
+        };
+        draw_button(
+            view,
+            font,
+            btn_rect,
+            &label,
+            HitTarget::Button(PanelButton::TechQuickUnitToggle(idx)),
+            state,
+            pal,
+            if on {
+                ButtonTone::Primary
+            } else {
+                ButtonTone::Normal
+            },
+        );
+    }
+}
+
+fn draw_armory_tab(
+    view: &mut CheatPanelView,
+    state: &CheatPanelData,
+    layout: &PanelLayout,
+    font: &BitFont,
+    pal: &ConsolePalette,
+) {
+    let s = layout.scale;
+    let armory = &state.snapshot.commander_profile.armory;
+    let rp_mult = state
+        .snapshot
+        .commander_profile
+        .enemy_mutations
+        .rp_multiplier_tenths();
+    let mult_str = format!("{}.{}x", rp_mult / 10, rp_mult % 10);
+    let top_header = format!(
+        "指挥官军械库 2.0 (可用: {} RP | 成就: {}/10 | 敌方突变RP倍率: {mult_str})",
+        armory.available_rp(),
+        armory.unlocked_achievement_count(),
+    );
+    view.group_box(
+        font,
+        layout.armory_top_group,
+        layout.armory_top_header,
+        &top_header,
+        pal,
+    );
+    draw_button(
+        view,
+        font,
+        layout.armory_sandbox_btn,
+        if armory.sandbox_unlock_all {
+            "沙盒直通: 开 (零门槛免费)"
+        } else {
+            "沙盒直通: 关 (点此零门槛)"
+        },
+        HitTarget::Button(PanelButton::ArmoryToggleSandbox),
+        state,
+        pal,
+        if armory.sandbox_unlock_all {
+            ButtonTone::Primary
+        } else {
+            ButtonTone::Normal
+        },
+    );
+    view.sunken_crt(layout.armory_mode_badge, None, pal);
+    view.text_at(
+        font,
+        layout.armory_mode_badge.inset(5.0 * s, 1.0 * s),
+        "四阵营标准军械库",
+        TEXT_MUTED,
+        true,
+    );
+
+    let side_names = ["盟军军械", "苏军军械", "尤里军械", "第四阵营"];
+    let cur_side = state.armory_side.min(3);
+    for (i, &rect) in layout.armory_side_btns.iter().enumerate() {
+        draw_button(
+            view,
+            font,
+            rect,
+            side_names[i],
+            HitTarget::Button(PanelButton::ArmorySelectSide(i as u8)),
+            state,
+            pal,
+            if cur_side as usize == i {
+                ButtonTone::Primary
+            } else {
+                ButtonTone::Normal
+            },
+        );
+    }
+
+    let slots_header = format!(
+        "{} · 兵种槽位蓝图 (2 RP/槽 · 点击切换)",
+        side_names[cur_side as usize]
+    );
+    view.group_box(
+        font,
+        layout.armory_slots_group,
+        layout.armory_slots_header,
+        &slots_header,
+        pal,
+    );
+    let side_offset = (cur_side as usize) * 6;
+    for row in 0..6 {
+        let slot_idx = side_offset + row;
+        let Some(slot_def) = crate::sim::armory::ARMORY_SLOTS.get(slot_idx) else {
+            break;
+        };
+        view.sunken_crt(layout.armory_slot_labels[row], None, pal);
+        view.text_at(
+            font,
+            layout.armory_slot_labels[row].inset(3.0 * s, 1.0 * s),
+            slot_def.slot.label_zh(),
+            RA2_GOLD,
+            true,
+        );
+        let selected_bp = armory.selected_blueprint(slot_def.key);
+        let avail_cnt = state
+            .snapshot
+            .armory_slot_available_counts
+            .get(slot_idx)
+            .copied()
+            .unwrap_or(0);
+        let btn_label = match selected_bp {
+            Some(bp) => format!("√ {}", bp.name_zh),
+            None if avail_cnt > 0 => format!("原版默认 [{avail_cnt}套可选]"),
+            None => "原版默认".to_owned(),
+        };
+        draw_button(
+            view,
+            font,
+            layout.armory_slot_cycle_btns[row],
+            &btn_label,
+            HitTarget::Button(PanelButton::ArmoryCycleSlot(row)),
+            state,
+            pal,
+            if selected_bp.is_some() {
+                ButtonTone::Primary
+            } else {
+                ButtonTone::Normal
+            },
+        );
+        draw_button(
+            view,
+            font,
+            layout.armory_slot_reset_btns[row],
+            "还原",
+            HitTarget::Button(PanelButton::ArmoryResetSlot(row)),
+            state,
+            pal,
+            if selected_bp.is_some() {
+                ButtonTone::Danger
+            } else {
+                ButtonTone::Normal
+            },
+        );
+    }
+
+    view.group_box(
+        font,
+        layout.armory_bottom_group,
+        layout.armory_bottom_header,
+        "通用兵种军械升级 (2 RP/项) & 生涯成就进度条",
+        pal,
+    );
+    let perks = [
+        (0_u8, "复合装甲+25%", armory.perk_composite_armor),
+        (1_u8, "穿甲火力+25%", armory.perk_ap_shells),
+        (2_u8, "纳米持续回血", armory.perk_nano_repair),
+        (3_u8, "心控屏蔽芯片", armory.perk_anti_mind),
+    ];
+    for (i, (idx, name, on)) in perks.into_iter().enumerate() {
+        let label = name.to_owned();
+        draw_button(
+            view,
+            font,
+            layout.armory_perk_btns[i],
+            &label,
+            HitTarget::Button(PanelButton::ArmoryTogglePerk(idx)),
+            state,
+            pal,
+            if on {
+                ButtonTone::Primary
+            } else {
+                ButtonTone::Normal
+            },
+        );
+    }
+
+    view.sunken_crt(layout.armory_stats_box, None, pal);
+    let st = &armory.stats;
+    let line1 = format!(
+        "击毁:{} | 造车:{} | 步兵:{} | 超武:{} | 胜场:{} (突变加成:+{} RP)",
+        st.total_kills,
+        st.total_vehicles_built,
+        st.total_infantry_built,
+        st.total_superweapons_fired,
+        st.matches_won,
+        armory.mutation_bonus_rp,
+    );
+    let b = layout.armory_stats_box.inset(6.0 * s, 2.0 * s);
+    let r1 = PanelRect::new(b.x, b.y, b.w, b.h * 0.48);
+    let r2 = PanelRect::new(b.x, b.y + b.h * 0.50, b.w, b.h * 0.48);
+    view.text_at(font, r1, &line1, TEXT_BRIGHT, false);
+
+    if let Some(ach) = crate::sim::armory::ArmoryAchievement::ALL
+        .iter()
+        .find(|a| armory.unlocked_achievements & a.bit() == 0)
+    {
+        let (cur, target) = ach.progress(st);
+        let frac = if target == 0 {
+            1.0
+        } else {
+            (cur as f32 / target as f32).clamp(0.0, 1.0)
+        };
+        let bar_w = 110.0 * s;
+        let bar_h = (r2.h - 4.0 * s).max(8.0 * s);
+        let bar_rect = PanelRect::new(
+            r2.right() - bar_w,
+            r2.y + (r2.h - bar_h) * 0.5,
+            bar_w,
+            bar_h,
+        );
+        let text_rect = PanelRect::new(r2.x, r2.y, (bar_rect.x - r2.x - 6.0 * s).max(20.0), r2.h);
+        let ach_lbl = format!(
+            "下一成就: {} (+{}RP) [{cur}/{target}]",
+            ach.title(),
+            ach.reward_rp()
+        );
+        view.text_at(font, text_rect, &ach_lbl, RA2_YELLOW, false);
+        view.fill(bar_rect, LED_OFF_BG);
+        if frac > 0.0 {
+            view.fill(
+                PanelRect::new(
+                    bar_rect.x + 1.0,
+                    bar_rect.y + 1.0,
+                    ((bar_rect.w - 2.0) * frac).max(1.0),
+                    (bar_rect.h - 2.0).max(1.0),
+                ),
+                LED_ON,
+            );
+        }
+        view.outline(bar_rect, pal.bevel_hi, 1.0);
+    } else {
+        view.text_at(font, r2, "★ 全部 10 项指挥官成就已达成！", LED_ON, false);
+    }
+}
+
+fn draw_enemy_mutators_tab(
+    view: &mut CheatPanelView,
+    state: &CheatPanelData,
+    layout: &PanelLayout,
+    font: &BitFont,
+    pal: &ConsolePalette,
+) {
+    let s = layout.scale;
+    let emut = state.snapshot.commander_profile.enemy_mutations;
+    view.group_box(
+        font,
+        layout.emut_combat_group,
+        layout.emut_combat_header,
+        "敌方战斗突变因子 2.0 (6项 | 开启越多，军械库成就研发点倍率越高!)",
+        pal,
+    );
+    let combat_items = [
+        (0_u8, "敌军重甲 (+50%耐久)", emut.enemy_armor_boost),
+        (1_u8, "敌军狂暴 (+50%火力)", emut.enemy_damage_boost),
+        (2_u8, "敌军再生 (持续回血)", emut.enemy_regen),
+        (3_u8, "敌军钢铁长城 (亡语铁幕)", emut.enemy_death_iron),
+        (8_u8, "复仇战士 (亡语狂暴光环)", emut.avenger),
+        (9_u8, "基因裂变 (击杀进化高阶)", emut.transmutation),
+    ];
+    for (i, (idx, name, on)) in combat_items.into_iter().enumerate() {
+        let label = if on {
+            format!("● {name} [开]")
+        } else {
+            format!("{name} [关]")
+        };
+        draw_button(
+            view,
+            font,
+            layout.emut_combat_btns[i],
+            &label,
+            HitTarget::Button(PanelButton::EnemyMutToggle(idx)),
+            state,
+            pal,
+            if on {
+                ButtonTone::Danger
+            } else {
+                ButtonTone::Normal
+            },
+        );
+    }
+
+    let bldg_header = format!(
+        "敌方AI建筑与生产突变 2.0 (5项 | 当前活跃召唤平台: {} 座)",
+        state.snapshot.enemy_portal_count
+    );
+    view.group_box(
+        font,
+        layout.emut_bldg_group,
+        layout.emut_bldg_header,
+        &bldg_header,
+        pal,
+    );
+    let bldg_items = [
+        (4_u8, "建造【召唤平台】刷兵", emut.enemy_summon_portals),
+        (5_u8, "敌方超武突变(主动建)", emut.enemy_sw_mutation),
+        (6_u8, "敌方史诗/跨阵营出兵", emut.enemy_epic_units),
+        (7_u8, "战役AI进化(动态暴铺)", emut.enemy_hyper_expand),
+        (10_u8, "前线空投炮塔 (空投防塔)", emut.tower_rush),
+    ];
+    for (i, (idx, name, on)) in bldg_items.into_iter().enumerate() {
+        let label = if on {
+            format!("★ {name} [开]")
+        } else {
+            format!("{name} [关]")
+        };
+        draw_button(
+            view,
+            font,
+            layout.emut_bldg_btns[i],
+            &label,
+            HitTarget::Button(PanelButton::EnemyMutToggle(idx)),
+            state,
+            pal,
+            if on {
+                ButtonTone::Danger
+            } else {
+                ButtonTone::Normal
+            },
+        );
+    }
+    let mult_tenths = emut.rp_multiplier_tenths();
+    let mult_label = format!(
+        "突变→RP倍率: {}.{}x (已开{}项)",
+        mult_tenths / 10,
+        mult_tenths % 10,
+        emut.active_count()
+    );
+    view.sunken_crt(layout.emut_rp_mult_badge, None, pal);
+    view.text_at(
+        font,
+        layout.emut_rp_mult_badge.inset(5.0 * s, 1.0 * s),
+        &mult_label,
+        if mult_tenths > 10 { LED_ON } else { RA2_GOLD },
+        true,
+    );
+
+    view.group_box(
+        font,
+        layout.emut_preset_group,
+        layout.emut_preset_header,
+        "一键突变预设 (支持战役 & 遭遇战随时开关)",
+        pal,
+    );
+    draw_button(
+        view,
+        font,
+        layout.emut_clear_btn,
+        "清空敌方突变",
+        HitTarget::Button(PanelButton::EnemyMutClearAll),
+        state,
+        pal,
+        ButtonTone::Normal,
+    );
+    draw_button(
+        view,
+        font,
+        layout.emut_portal_preset_btn,
+        "一键:虚空召唤突变",
+        HitTarget::Button(PanelButton::EnemyMutPresetPortals),
+        state,
+        pal,
+        ButtonTone::Primary,
+    );
+    draw_button(
+        view,
+        font,
+        layout.emut_hell_preset_btn,
+        "一键:地狱全突变(11项)",
+        HitTarget::Button(PanelButton::EnemyMutPresetHell),
+        state,
+        pal,
+        ButtonTone::Danger,
+    );
+}
+
+fn draw_mutators_tab(
+    view: &mut CheatPanelView,
+    state: &CheatPanelData,
+    layout: &PanelLayout,
+    font: &BitFont,
+    pal: &ConsolePalette,
+) {
+    view.group_box(
+        font,
+        layout.mut_controls_group,
+        layout.mut_controls_header,
+        "钢铁长城参数、预设与生效阵营",
+        pal,
+    );
+    draw_button(
+        view,
+        font,
+        layout.mut_preset_iron_btn,
+        "一键钢铁长城",
+        HitTarget::Button(PanelButton::MutPresetIronWall),
+        state,
+        pal,
+        ButtonTone::Primary,
+    );
+    draw_button(
+        view,
+        font,
+        layout.mut_clear_btn,
+        "清空全部词条",
+        HitTarget::Button(PanelButton::MutClearAll),
+        state,
+        pal,
+        ButtonTone::Danger,
+    );
+    draw_button(
+        view,
+        font,
+        layout.mut_scope_btn,
+        super::mutator_scope_label(state.snapshot.flags.mutator_scope),
+        HitTarget::Button(PanelButton::MutScopeCycle),
+        state,
+        pal,
+        ButtonTone::Normal,
+    );
+
+    let radius_label = format!(
+        "铁幕范围: {} 格",
+        state.snapshot.flags.effective_mut_iron_radius()
+    );
+    let dur_label = format!(
+        "铁幕时长: {}秒",
+        state.snapshot.flags.effective_mut_iron_duration_secs()
+    );
+    draw_button(
+        view,
+        font,
+        layout.mut_iron_radius_minus_btn,
+        "-",
+        HitTarget::Button(PanelButton::MutIronRadiusMinus),
+        state,
+        pal,
+        ButtonTone::Normal,
+    );
+    draw_button(
+        view,
+        font,
+        layout.mut_iron_radius_val_btn,
+        &radius_label,
+        HitTarget::Button(PanelButton::MutIronRadiusCycle),
+        state,
+        pal,
+        ButtonTone::Primary,
+    );
+    draw_button(
+        view,
+        font,
+        layout.mut_iron_radius_plus_btn,
+        "+",
+        HitTarget::Button(PanelButton::MutIronRadiusPlus),
+        state,
+        pal,
+        ButtonTone::Normal,
+    );
+    draw_button(
+        view,
+        font,
+        layout.mut_iron_dur_minus_btn,
+        "-",
+        HitTarget::Button(PanelButton::MutIronDurMinus),
+        state,
+        pal,
+        ButtonTone::Normal,
+    );
+    draw_button(
+        view,
+        font,
+        layout.mut_iron_dur_val_btn,
+        &dur_label,
+        HitTarget::Button(PanelButton::MutIronDurCycle),
+        state,
+        pal,
+        ButtonTone::Primary,
+    );
+    draw_button(
+        view,
+        font,
+        layout.mut_iron_dur_plus_btn,
+        "+",
+        HitTarget::Button(PanelButton::MutIronDurPlus),
+        state,
+        pal,
+        ButtonTone::Normal,
+    );
+
+    view.group_box(
+        font,
+        layout.mut_toggles_group,
+        layout.mut_toggles_header,
+        "11 项高燃挑战词条 (铁幕全兵种安全)",
+        pal,
+    );
+    for &(toggle, rect) in &layout.mut_toggles {
+        draw_toggle_card(view, font, rect, toggle, state, pal);
+    }
+}
+
+fn draw_helper_deploy_tab(
+    view: &mut CheatPanelView,
+    state: &CheatPanelData,
+    layout: &PanelLayout,
+    font: &BitFont,
+    pal: &ConsolePalette,
+) {
+    use crate::sim::ai_doctrine::{
+        AiBuildMode, AiSpawnAllegiance, default_preset_for_side_in_set, presets_for_side_in_set,
+        side_name_zh_for_set,
+    };
+    let doc = &state.snapshot.ai_doctrine;
+    let preset_header = format!(
+        "投放归属 · 大阵营(子阵营随机)与 5 套核心战术偏好 (存活AI:{} | 辅助:{} | 军阀:{})",
+        state.snapshot.war_living_ai,
+        state.snapshot.helper_ai_count,
+        state.snapshot.war_warlords,
+    );
+    view.group_box(
+        font,
+        layout.ai_preset_group,
+        layout.ai_preset_header,
+        &preset_header,
+        pal,
+    );
+    view.text_at(font, layout.ai_allegiance_label, "投放归属:", pal.section_text, false);
+    for &(allegiance, rect) in &layout.ai_allegiance_btns {
+        let active = doc.selected_allegiance == allegiance;
+        let tone = if active {
+            match allegiance {
+                AiSpawnAllegiance::AllyHelper => ButtonTone::Primary,
+                AiSpawnAllegiance::EnemyReinforcement | AiSpawnAllegiance::IndependentWarlord => {
+                    ButtonTone::Danger
+                }
+            }
+        } else {
+            ButtonTone::Normal
+        };
+        draw_button(
+            view,
+            font,
+            rect,
+            allegiance.label_zh(),
+            HitTarget::Button(PanelButton::AiSetAllegiance(allegiance)),
+            state,
+            pal,
+            tone,
+        );
+    }
+
+    view.text_at(font, layout.ai_side_label, "阵营战术:", pal.section_text, false);
+    let cur_side = doc.selected_side.clamp(0, 3);
+    let profile_set = state.snapshot.ai_profile_set;
+    for &(side, rect) in &layout.ai_side_btns {
+        let lbl = side_name_zh_for_set(side, profile_set);
+        draw_button(
+            view,
+            font,
+            rect,
+            lbl,
+            HitTarget::Button(PanelButton::AiSelectSide(side)),
+            state,
+            pal,
+            if cur_side == side {
+                ButtonTone::Primary
+            } else {
+                ButtonTone::Normal
+            },
+        );
+    }
+
+    let selected_id = if presets_for_side_in_set(cur_side, profile_set)
+        .any(|p| p.id.eq_ignore_ascii_case(&doc.selected_doctrine_id))
+    {
+        doc.selected_doctrine_id.as_str()
+    } else {
+        default_preset_for_side_in_set(cur_side, profile_set).id
+    };
+    for (slot_idx, preset) in presets_for_side_in_set(cur_side, profile_set)
+        .take(10)
+        .enumerate()
+    {
+        let active = preset.id.eq_ignore_ascii_case(selected_id);
+        draw_button(
+            view,
+            font,
+            layout.ai_doctrine_btns[slot_idx],
+            preset.name_zh,
+            HitTarget::Button(PanelButton::AiSelectDoctrineSlot(slot_idx)),
+            state,
+            pal,
+            if active {
+                ButtonTone::Primary
+            } else {
+                ButtonTone::Normal
+            },
+        );
+    }
+
+    view.group_box(
+        font,
+        layout.ai_deploy_group,
+        layout.ai_deploy_header,
+        "动态AI投放与接管 ([F7]点图Shift批量 | 按Alt+A开关外交绿/红关系色)",
+        pal,
+    );
+    draw_button(
+        view,
+        font,
+        layout.helper_deploy_map_btn,
+        "点图投放 [F7]",
+        HitTarget::Button(PanelButton::HelperDeployOnMap),
+        state,
+        pal,
+        ButtonTone::Primary,
+    );
+    draw_button(
+        view,
+        font,
+        layout.helper_deploy_base_btn,
+        "基地空降 [F6]",
+        HitTarget::Button(PanelButton::HelperDeployAtBase),
+        state,
+        pal,
+        ButtonTone::Primary,
+    );
+    draw_button(
+        view,
+        font,
+        layout.helper_draft_btn,
+        "征调前线",
+        HitTarget::Button(PanelButton::HelperDraftArmy),
+        state,
+        pal,
+        ButtonTone::Normal,
+    );
+    draw_button(
+        view,
+        font,
+        layout.helper_absorb_btn,
+        "全面接管",
+        HitTarget::Button(PanelButton::HelperAbsorbAll),
+        state,
+        pal,
+        ButtonTone::Danger,
+    );
+    draw_button(
+        view,
+        font,
+        layout.helper_dismiss_btn,
+        "遣散全部AI",
+        HitTarget::Button(PanelButton::HelperDismissAll),
+        state,
+        pal,
+        ButtonTone::Danger,
+    );
+
+    view.group_box(
+        font,
+        layout.ai_matrix_group,
+        layout.ai_matrix_header,
+        "AI 强度预设 · 建设模式 · 细控开关 (选「Bug级建造」自动开启暴铺规则，可手动覆写)",
+        pal,
+    );
+    view.text_at(font, layout.ai_build_mode_label, "建设模式:", pal.section_text, false);
+    for &(mode, rect) in &layout.ai_build_mode_btns {
+        let active = doc.build_mode == mode;
+        let tone = if active {
+            if mode == AiBuildMode::BugRush {
+                ButtonTone::Danger
+            } else {
+                ButtonTone::Primary
+            }
+        } else {
+            ButtonTone::Normal
+        };
+        draw_button(
+            view,
+            font,
+            rect,
+            mode.label_zh(),
+            HitTarget::Button(PanelButton::AiSetBuildMode(mode)),
+            state,
+            pal,
+            tone,
+        );
+    }
+
+    view.text_at(font, layout.ai_prod_speed_label, "强度预设:", pal.section_text, false);
+    for &(speed, rect) in &layout.ai_prod_speed_btns {
+        let active = doc.prod_speed == speed;
+        let tone = if active {
+            if speed == crate::sim::ai_doctrine::AiProdSpeed::Burst1000 {
+                ButtonTone::Danger
+            } else {
+                ButtonTone::Primary
+            }
+        } else {
+            ButtonTone::Normal
+        };
+        draw_button(
+            view,
+            font,
+            rect,
+            speed.label_zh(),
+            HitTarget::Button(PanelButton::AiSetProdSpeed(speed)),
+            state,
+            pal,
+            tone,
+        );
+    }
+
     draw_toggle_card(
         view,
         font,
-        layout.combat_godmode_card,
-        CheatToggle::Invincible,
+        layout.helper_protect_ore_toggle,
+        CheatToggle::ProtectOreAndTechOil,
         state,
         pal,
+    );
+    let ally_sw_allowed = state.snapshot.flags.sw_ally_rate != 0;
+    draw_button(
+        view,
+        font,
+        layout.helper_ally_sw_btn,
+        if ally_sw_allowed {
+            "友方AI超武: 开"
+        } else {
+            "友方AI超武: 禁用"
+        },
+        HitTarget::Button(PanelButton::HelperAllySwToggle),
+        state,
+        pal,
+        if ally_sw_allowed {
+            ButtonTone::Primary
+        } else {
+            ButtonTone::Danger
+        },
+    );
+    draw_button(
+        view,
+        font,
+        layout.ai_fighter_aa_btn,
+        if doc.allow_ai_fighter_aa {
+            "战机对空: 开"
+        } else {
+            "战机对空: 关"
+        },
+        HitTarget::Button(PanelButton::AiToggleFighterAa),
+        state,
+        pal,
+        if doc.allow_ai_fighter_aa {
+            ButtonTone::Primary
+        } else {
+            ButtonTone::Normal
+        },
+    );
+    draw_button(
+        view,
+        font,
+        layout.ai_unit_cap_btn,
+        if doc.enforce_unit_cap {
+            "兵力上限: 防卡"
+        } else {
+            "兵力上限: 不限"
+        },
+        HitTarget::Button(PanelButton::AiToggleUnitCap),
+        state,
+        pal,
+        if doc.enforce_unit_cap {
+            ButtonTone::Primary
+        } else {
+            ButtonTone::Normal
+        },
+    );
+}
+
+fn draw_war_director_tab(
+    view: &mut CheatPanelView,
+    state: &CheatPanelData,
+    layout: &PanelLayout,
+    font: &BitFont,
+    pal: &ConsolePalette,
+) {
+    let s = layout.scale;
+    let doc = &state.snapshot.ai_doctrine;
+    let script_header = format!(
+        "AI 运行脚本选择 & 战机对空拦截增强 (当前脚本: {})",
+        doc.script_profile.label_zh()
+    );
+    view.group_box(
+        font,
+        layout.ai_script_group,
+        layout.ai_script_header,
+        &script_header,
+        pal,
+    );
+    for &(profile, rect) in &layout.ai_script_btns {
+        draw_button(
+            view,
+            font,
+            rect,
+            profile.short_label_zh(),
+            HitTarget::Button(PanelButton::AiSetScriptProfile(profile)),
+            state,
+            pal,
+            if doc.script_profile == profile {
+                ButtonTone::Primary
+            } else {
+                ButtonTone::Normal
+            },
+        );
+    }
+    draw_button(
+        view,
+        font,
+        layout.ai_fighter_boost_btn,
+        if doc.fighter_aa_boost {
+            "√ 战机对空拦截增强: 已开启 (主动起飞拦截基洛夫/轰炸机/敌方空军)"
+        } else {
+            "战机对空拦截增强: 关闭 (点击开启主动空中拦截与制空巡逻)"
+        },
+        HitTarget::Button(PanelButton::AiToggleFighterAaBoost),
+        state,
+        pal,
+        if doc.fighter_aa_boost {
+            ButtonTone::Primary
+        } else {
+            ButtonTone::Normal
+        },
+    );
+
+    let beacon_header = format!(
+        "多目标战术信标面板 ({}/{} | 瞄准时按住 Shift+左键可连续标点)",
+        doc.beacons.len(),
+        crate::sim::ai_doctrine::MAX_AI_TACTICAL_BEACONS
+    );
+    view.group_box(
+        font,
+        layout.ai_beacons_group,
+        layout.ai_beacons_header,
+        &beacon_header,
+        pal,
+    );
+    draw_button(
+        view,
+        font,
+        layout.ai_beacon_ground_btn,
+        "+对地",
+        HitTarget::Button(PanelButton::AiBeaconAddGround),
+        state,
+        pal,
+        ButtonTone::Primary,
+    );
+    draw_button(
+        view,
+        font,
+        layout.ai_beacon_air_strike_btn,
+        "+空袭斩首",
+        HitTarget::Button(PanelButton::AiBeaconAddAirStrike),
+        state,
+        pal,
+        ButtonTone::Danger,
+    );
+    draw_button(
+        view,
+        font,
+        layout.ai_beacon_air_btn,
+        "+制空",
+        HitTarget::Button(PanelButton::AiBeaconAddAir),
+        state,
+        pal,
+        ButtonTone::Primary,
+    );
+    draw_button(
+        view,
+        font,
+        layout.ai_beacon_defend_btn,
+        "+固守",
+        HitTarget::Button(PanelButton::AiBeaconAddDefend),
+        state,
+        pal,
+        ButtonTone::Normal,
+    );
+    draw_button(
+        view,
+        font,
+        layout.ai_all_out_attack_btn,
+        "全军出击",
+        HitTarget::Button(PanelButton::AiHelperAllOutAttack),
+        state,
+        pal,
+        ButtonTone::Primary,
+    );
+    draw_button(
+        view,
+        font,
+        layout.dir_sw_salvo_btn,
+        "超武齐射",
+        HitTarget::Button(PanelButton::DirHelperSwSalvo),
+        state,
+        pal,
+        ButtonTone::Danger,
+    );
+    draw_button(
+        view,
+        font,
+        layout.ai_beacon_clear_btn,
+        "清信标",
+        HitTarget::Button(PanelButton::AiBeaconClearAll),
+        state,
+        pal,
+        ButtonTone::Danger,
+    );
+
+    view.sunken_crt(layout.ai_beacon_list_box, None, pal);
+    if doc.beacons.is_empty() {
+        view.text_at(
+            font,
+            layout.ai_beacon_list_box.inset(10.0 * s, 8.0 * s),
+            "暂无活跃战术信标 — 点击 [+对地 / +空袭斩首(特种机队) / +制空 / +固守] 后点图标点",
+            TEXT_MUTED,
+            true,
+        );
+    } else {
+        for (slot, beacon) in doc.beacons.iter().take(layout.ai_beacon_rows.len()).enumerate() {
+            let row_rect = layout.ai_beacon_rows[slot];
+            view.fill(row_rect, pal.tab_bg);
+            view.outline(row_rect, pal.bevel_lo, 1.0);
+            let label = format!(
+                "#{}  [{}]  {}  —  坐标 ({}, {})",
+                beacon.id,
+                beacon.kind.short_tag(),
+                beacon.kind.label_zh(),
+                beacon.cell.0,
+                beacon.cell.1
+            );
+            view.text_at(
+                font,
+                row_rect.inset(7.0 * s, 1.0 * s),
+                &label,
+                RA2_YELLOW,
+                false,
+            );
+            draw_button(
+                view,
+                font,
+                layout.ai_beacon_revoke_btns[slot],
+                "撤销",
+                HitTarget::Button(PanelButton::AiBeaconRemoveSlot(slot)),
+                state,
+                pal,
+                ButtonTone::Danger,
+            );
+        }
+    }
+}
+
+fn draw_events_rts_tab(
+    view: &mut CheatPanelView,
+    state: &CheatPanelData,
+    layout: &PanelLayout,
+    font: &BitFont,
+    pal: &ConsolePalette,
+) {
+    view.group_box(
+        font,
+        layout.dir_events_group,
+        layout.dir_events_header,
+        "动态战场事件导演 (肉鸽补给 / 联军援军 / 无尽守城)",
+        pal,
+    );
+    for &(toggle, rect) in &layout.dir_event_toggles {
+        draw_toggle_card(view, font, rect, toggle, state, pal);
+    }
+
+    let rts_header = format!(
+        "现代RTS编队补兵与快捷选兵 ({} | 滚轮0.2x广角已解锁)",
+        state.snapshot.army_template_summary
+    );
+    view.group_box(
+        font,
+        layout.dir_rts_group,
+        layout.dir_rts_header,
+        &rts_header,
+        pal,
+    );
+    draw_toggle_card(
+        view,
+        font,
+        layout.dir_template_toggle,
+        CheatToggle::ArmyTemplateEnabled,
+        state,
+        pal,
+    );
+    draw_button(
+        view,
+        font,
+        layout.dir_template_snap_btn,
+        "记住选中配比",
+        HitTarget::Button(PanelButton::DirSnapshotTemplate),
+        state,
+        pal,
+        ButtonTone::Primary,
+    );
+    draw_button(
+        view,
+        font,
+        layout.dir_template_clr_btn,
+        "清空配比模板",
+        HitTarget::Button(PanelButton::DirClearTemplate),
+        state,
+        pal,
+        ButtonTone::Normal,
+    );
+    draw_button(
+        view,
+        font,
+        layout.dir_sel_idle_btn,
+        "全选空闲战力 [Ctrl+Alt+Q]",
+        HitTarget::Button(PanelButton::DirSelectIdleCombat),
+        state,
+        pal,
+        ButtonTone::Normal,
+    );
+    draw_button(
+        view,
+        font,
+        layout.dir_sel_harv_btn,
+        "全选采矿车 [Ctrl+Alt+E]",
+        HitTarget::Button(PanelButton::DirSelectHarvesters),
+        state,
+        pal,
+        ButtonTone::Normal,
+    );
+
+    let planes = super::strategic_airdrop_ui::normalize_strategic_airdrop_planes(
+        state.strategic_airdrop_planes,
+    );
+    let use_custom = state.strategic_airdrop_use_custom_squad;
+    view.group_box(
+        font,
+        layout.strategic_airdrop.events_group,
+        layout.strategic_airdrop.events_header,
+        "战略空降师团（战役级大场面 · 梯队运输机群 3:1 轻装混编伞降）",
+        pal,
+    );
+    draw_button(
+        view,
+        font,
+        layout.strategic_airdrop.events_planes_8_btn,
+        "8 架编队",
+        HitTarget::Button(PanelButton::StrategicAirdropSetPlanes(
+            super::strategic_airdrop_ui::STRATEGIC_AIRDROP_PLANES_8,
+        )),
+        state,
+        pal,
+        if planes == super::strategic_airdrop_ui::STRATEGIC_AIRDROP_PLANES_8 {
+            ButtonTone::Primary
+        } else {
+            ButtonTone::Normal
+        },
+    );
+    draw_button(
+        view,
+        font,
+        layout.strategic_airdrop.events_planes_10_btn,
+        "10 架编队",
+        HitTarget::Button(PanelButton::StrategicAirdropSetPlanes(
+            super::strategic_airdrop_ui::STRATEGIC_AIRDROP_PLANES_10,
+        )),
+        state,
+        pal,
+        if planes == super::strategic_airdrop_ui::STRATEGIC_AIRDROP_PLANES_10 {
+            ButtonTone::Primary
+        } else {
+            ButtonTone::Normal
+        },
+    );
+    draw_button(
+        view,
+        font,
+        layout.strategic_airdrop.events_default_squad_btn,
+        "默认 3:1 轻装师",
+        HitTarget::Button(PanelButton::StrategicAirdropSetCustomSquad(false)),
+        state,
+        pal,
+        if !use_custom {
+            ButtonTone::Primary
+        } else {
+            ButtonTone::Normal
+        },
+    );
+    draw_button(
+        view,
+        font,
+        layout.strategic_airdrop.events_custom_squad_btn,
+        "自定义编队",
+        HitTarget::Button(PanelButton::StrategicAirdropSetCustomSquad(true)),
+        state,
+        pal,
+        if use_custom {
+            ButtonTone::Primary
+        } else {
+            ButtonTone::Normal
+        },
+    );
+    draw_button(
+        view,
+        font,
+        layout.strategic_airdrop.events_camera_center_btn,
+        "空降当前镜头中心",
+        HitTarget::Button(PanelButton::StrategicAirdropCameraCenter),
+        state,
+        pal,
+        ButtonTone::Primary,
+    );
+    draw_button(
+        view,
+        font,
+        layout.strategic_airdrop.events_click_map_btn,
+        "点击战场选点空降",
+        HitTarget::Button(PanelButton::StrategicAirdropClickMap),
+        state,
+        pal,
+        ButtonTone::Danger,
+    );
+
+    let s = layout.scale;
+    let prot_cnt = state.snapshot.protected_entity_count;
+    let qol_header = format!(
+        "战役关键目标护航 · AI自定义编队 · 一键通关 (受保护目标: {prot_cnt} 个)"
+    );
+    view.group_box(
+        font,
+        layout.dir_qol_group,
+        layout.dir_qol_header,
+        &qol_header,
+        pal,
+    );
+    let prot_sel_lbl = if prot_cnt > 0 {
+        format!("保护选中免伤 ({prot_cnt})")
+    } else {
+        "保护选中免伤".to_owned()
+    };
+    draw_button(
+        view,
+        font,
+        layout.dir_protect_sel_btn,
+        &prot_sel_lbl,
+        HitTarget::Button(PanelButton::ProtectSelectedToggle),
+        state,
+        pal,
+        if prot_cnt > 0 {
+            ButtonTone::Primary
+        } else {
+            ButtonTone::Normal
+        },
+    );
+    draw_button(
+        view,
+        font,
+        layout.dir_protect_map_btn,
+        "点图保护目标",
+        HitTarget::Button(PanelButton::ProtectClickMap),
+        state,
+        pal,
+        ButtonTone::Primary,
+    );
+    draw_button(
+        view,
+        font,
+        layout.dir_protect_clr_btn,
+        "清空全部保护",
+        HitTarget::Button(PanelButton::ProtectClearAll),
+        state,
+        pal,
+        if prot_cnt > 0 {
+            ButtonTone::Danger
+        } else {
+            ButtonTone::Normal
+        },
+    );
+    draw_button(
+        view,
+        font,
+        layout.dir_ai_squad_rec_btn,
+        "录制选中为AI编队",
+        HitTarget::Button(PanelButton::RecordCustomAiSquad),
+        state,
+        pal,
+        ButtonTone::Primary,
+    );
+    draw_button(
+        view,
+        font,
+        layout.dir_ai_squad_clr_btn,
+        "清空AI自定义编队",
+        HitTarget::Button(PanelButton::ClearCustomAiSquad),
+        state,
+        pal,
+        ButtonTone::Normal,
+    );
+    let win_armed = state.instant_win_confirm_armed();
+    draw_button(
+        view,
+        font,
+        layout.dir_instant_win_btn,
+        if win_armed {
+            "再点确认通关!"
+        } else {
+            "战役一键通关"
+        },
+        HitTarget::Button(PanelButton::InstantWinMatch),
+        state,
+        pal,
+        if win_armed {
+            ButtonTone::Danger
+        } else {
+            ButtonTone::Normal
+        },
+    );
+    view.sunken_crt(layout.dir_qol_hint_box, None, pal);
+    let hb = layout.dir_qol_hint_box.inset(6.0 * s, 3.0 * s);
+    let lh = hb.h / 3.0;
+    let r1 = PanelRect::new(hb.x, hb.y, hb.w, lh);
+    let r2 = PanelRect::new(hb.x, hb.y + lh, hb.w, lh);
+    let r3 = PanelRect::new(hb.x, hb.y + 2.0 * lh, hb.w, lh);
+    let squad_line = format!(
+        "AI自定义编队: {} (受保护目标免受伤害且免疫友军AI误炸)",
+        state.snapshot.custom_ai_squad_summary
+    );
+    view.text_at(font, r1, &squad_line, RA2_GOLD, false);
+    view.text_at(
+        font,
+        r2,
+        "外交色提示: 按 Alt+A 切换外交关系色(盟友统一显绿色,再按恢复各阵营颜色)",
+        RA2_YELLOW,
+        false,
+    );
+    view.text_at(
+        font,
+        r3,
+        "观战席提示: 单人遭遇战玩家阵营下拉框最底部可选【观察者】开启全图观战",
+        TEXT_BRIGHT,
+        false,
     );
 }
 
@@ -922,26 +2895,125 @@ fn draw_superweapons_tab(
     pal: &ConsolePalette,
 ) {
     let s = layout.scale;
+    let flags = state.snapshot.flags;
     view.group_box(
         font,
         layout.super_controls_group,
         layout.super_controls_header,
-        "SUPERWEAPON CONTROLS",
+        "三方充能倍率 · 超武蓄能库 · Shift+左键拖动阵型",
         pal,
     );
-    draw_toggle_card(
+    let pr = if flags.instant_superweapons {
+        5
+    } else {
+        flags.sw_player_rate
+    };
+    draw_button(
         view,
         font,
-        layout.super_instant_toggle,
-        CheatToggle::InstantSuperweapons,
+        layout.sw_player_rate_btn,
+        &format!("己方充能: {}", super::sw_player_rate_label(pr)),
+        HitTarget::Button(PanelButton::SwPlayerRateCycle),
         state,
         pal,
+        if pr != 1 {
+            ButtonTone::Primary
+        } else {
+            ButtonTone::Normal
+        },
     );
     draw_button(
         view,
         font,
+        layout.sw_ally_rate_btn,
+        &format!("友方AI: {}", super::sw_ai_rate_label(flags.sw_ally_rate)),
+        HitTarget::Button(PanelButton::SwAllyRateCycle),
+        state,
+        pal,
+        if flags.sw_ally_rate == 0 {
+            ButtonTone::Danger
+        } else if flags.sw_ally_rate != 2 {
+            ButtonTone::Primary
+        } else {
+            ButtonTone::Normal
+        },
+    );
+    draw_button(
+        view,
+        font,
+        layout.sw_enemy_rate_btn,
+        &format!("敌方AI: {}", super::sw_ai_rate_label(flags.sw_enemy_rate)),
+        HitTarget::Button(PanelButton::SwEnemyRateCycle),
+        state,
+        pal,
+        if flags.sw_enemy_rate == 0 {
+            ButtonTone::Danger
+        } else if flags.sw_enemy_rate != 2 {
+            ButtonTone::Primary
+        } else {
+            ButtonTone::Normal
+        },
+    );
+
+    view.text_at(font, layout.sw_cap_label, "超武蓄能库:", pal.section_text, false);
+    for &(cap, rect) in &layout.sw_cap_btns {
+        draw_button(
+            view,
+            font,
+            rect,
+            super::sw_charge_cap_label(cap),
+            HitTarget::Button(PanelButton::SwChargeCapPreset(cap)),
+            state,
+            pal,
+            if flags.sw_charge_cap == cap {
+                ButtonTone::Primary
+            } else {
+                ButtonTone::Normal
+            },
+        );
+    }
+
+    view.text_at(font, layout.sw_form_label, "Shift+拖阵型:", pal.section_text, false);
+    for &(mode, rect) in &layout.sw_form_btns {
+        draw_button(
+            view,
+            font,
+            rect,
+            super::sw_formation_mode_label(mode),
+            HitTarget::Button(PanelButton::SwFormationMode(mode)),
+            state,
+            pal,
+            if flags.sw_formation_mode == mode {
+                ButtonTone::Primary
+            } else {
+                ButtonTone::Normal
+            },
+        );
+    }
+
+    view.text_at(font, layout.sw_spacing_label, "间距:", pal.section_text, false);
+    let cur_spacing = flags.effective_sw_formation_spacing();
+    for &(sp, rect) in &layout.sw_spacing_btns {
+        draw_button(
+            view,
+            font,
+            rect,
+            &format!("{sp}格"),
+            HitTarget::Button(PanelButton::SwFormationSpacing(sp)),
+            state,
+            pal,
+            if cur_spacing == sp {
+                ButtonTone::Primary
+            } else {
+                ButtonTone::Normal
+            },
+        );
+    }
+    draw_button(
+        view,
+        font,
         layout.super_charge_all_btn,
-        "Charge",
+        "全部充能",
         HitTarget::Button(PanelButton::SuperweaponsReady),
         state,
         pal,
@@ -951,7 +3023,7 @@ fn draw_superweapons_tab(
         view,
         font,
         layout.super_grant_all_btn,
-        "Grant All",
+        "全部授予",
         HitTarget::Button(PanelButton::SuperGrantAll),
         state,
         pal,
@@ -961,7 +3033,7 @@ fn draw_superweapons_tab(
         view,
         font,
         layout.super_clear_btn,
-        "Clear",
+        "清空",
         HitTarget::Button(PanelButton::SuperClearGranted),
         state,
         pal,
@@ -974,7 +3046,7 @@ fn draw_superweapons_tab(
         font,
         layout.super_search_field,
         &state.super_search,
-        "Search superweapons (e.g. Nuke, Storm, Chrono)...",
+        "搜索超级武器 (如 核弹 / 闪电 / 超时空 / Nuke)...",
         TextFieldId::SuperSearch,
         state,
         pal,
@@ -983,7 +3055,7 @@ fn draw_superweapons_tab(
         view,
         font,
         layout.super_search_clear_btn,
-        "Clear",
+        "清空",
         HitTarget::Button(PanelButton::SuperSearchClear),
         state,
         pal,
@@ -995,9 +3067,9 @@ fn draw_superweapons_tab(
     let total = state.filtered_super_indices.len();
     if total == 0 {
         let empty_msg = if state.super_catalog.is_empty() {
-            "No launchable superweapons in active rules"
+            "当前规则中没有可发射的超级武器"
         } else {
-            "No matching superweapons"
+            "没有匹配的超级武器"
         };
         view.text_at(
             font,
@@ -1038,7 +3110,19 @@ fn draw_superweapons_tab(
                 pill_w,
                 pill_h,
             );
-            let badge_w = if trainer_granted { 26.0 * s } else { 0.0 };
+            let stored_charges = status.map_or(0, |st| st.stored_charges);
+            let badge_text = match (trainer_granted, stored_charges > 0) {
+                (true, true) => format!("[+] ×{stored_charges}"),
+                (true, false) => "[+]".to_owned(),
+                (false, true) => format!("×{stored_charges}"),
+                (false, false) => String::new(),
+            };
+            let badge_w = match (trainer_granted, stored_charges > 0) {
+                (true, true) => 58.0 * s,
+                (true, false) => 26.0 * s,
+                (false, true) => 34.0 * s,
+                (false, false) => 0.0,
+            };
             let label_rect = PanelRect::new(
                 row_rect.x + 8.0 * s,
                 row_rect.y,
@@ -1052,26 +3136,26 @@ fn draw_superweapons_tab(
                 if selected { RA2_YELLOW } else { TEXT_BRIGHT },
                 false,
             );
-            if trainer_granted {
+            if !badge_text.is_empty() {
                 let badge_rect = PanelRect::new(
                     pill.x - badge_w - 4.0 * s,
                     row_rect.y,
                     badge_w,
                     row_rect.h,
                 );
-                view.text_at(font, badge_rect, "[+]", RA2_GOLD, true);
+                view.text_at(font, badge_rect, &badge_text, RA2_GOLD, true);
             }
 
             match status {
                 Some(st) if st.active && st.suspended => {
                     view.fill(pill, BANNER_BG);
                     view.outline(pill, BANNER_TRIM, 1.0);
-                    view.text_at(font, pill, "HELD", BANNER_TRIM, true);
+                    view.text_at(font, pill, "暂停", BANNER_TRIM, true);
                 }
                 Some(st) if st.active && st.ready => {
                     view.fill(pill, PRIMARY_BG);
                     view.outline(pill, LED_ON, 1.0);
-                    view.text_at(font, pill, "READY", LED_ON, true);
+                    view.text_at(font, pill, "就绪", LED_ON, true);
                 }
                 Some(st) if st.active => {
                     view.fill(pill, LED_OFF_BG);
@@ -1132,13 +3216,13 @@ fn draw_superweapons_tab(
     let selected_entry = state.resolved_super_entry();
     let selected_status = selected_entry.and_then(|e| state.super_status(&e.id));
     let fire_label = match selected_entry {
-        Some(entry) => format!("FIRE: {}", entry.display_name),
-        None => "FIRE".to_owned(),
+        Some(entry) => format!("发射: {}", entry.display_name),
+        None => "发射".to_owned(),
     };
     let grant_label = match selected_status {
-        Some(st) if st.active && st.ready && !st.suspended => "ON SIDEBAR",
-        Some(st) if st.active => "READY NOW",
-        _ => "+ SIDEBAR",
+        Some(st) if st.active && st.ready && !st.suspended => "已在侧边栏",
+        Some(st) if st.active => "立即就绪",
+        _ => "+ 加入侧边栏",
     };
     let revoke_tone = if selected_status.is_some_and(|st| st.trainer_granted) {
         ButtonTone::Danger
@@ -1169,7 +3253,7 @@ fn draw_superweapons_tab(
         view,
         font,
         layout.super_revoke_btn,
-        "REMOVE",
+        "移除",
         HitTarget::Button(PanelButton::SuperRevokeSelected),
         state,
         pal,
@@ -1191,7 +3275,7 @@ fn draw_spawn_tab(
         font,
         layout.spawn_search_field,
         &state.spawn_search,
-        "Search unit name or ID (e.g. ZEP, MTNK, Rhino)...",
+        "搜索单位名称或ID (如 ZEP, MTNK, 犀牛, 天启)...",
         TextFieldId::SpawnSearch,
         state,
         pal,
@@ -1200,14 +3284,14 @@ fn draw_spawn_tab(
         view,
         font,
         layout.spawn_search_clear_btn,
-        "Clear",
+        "清空",
         HitTarget::Button(PanelButton::SpawnSearchClear),
         state,
         pal,
         ButtonTone::Normal,
     );
 
-    // Category filter buttons.
+    // Category filter buttons (7: 全部 | 限定英雄 | 步兵 | 战车 | 海军 | 空军 | 建筑).
     for &(filter, rect) in &layout.spawn_filters {
         let active = state.spawn_filter == filter;
         draw_button(
@@ -1226,6 +3310,25 @@ fn draw_spawn_tab(
         );
     }
 
+    // Faction filter buttons (6: 全部 | 盟军 | 苏军 | 尤里 | 第四阵营 | 科技中立).
+    for &(faction, rect) in &layout.spawn_factions {
+        let active = state.spawn_faction == faction;
+        draw_button(
+            view,
+            font,
+            rect,
+            faction.label(),
+            HitTarget::Button(PanelButton::SpawnFaction(faction)),
+            state,
+            pal,
+            if active {
+                ButtonTone::Primary
+            } else {
+                ButtonTone::Normal
+            },
+        );
+    }
+
     // Sunken unit list box + interactive RA2 scrollbar.
     view.sunken_crt(layout.spawn_list_box, None, pal);
     let total = state.filtered_indices.len();
@@ -1233,7 +3336,7 @@ fn draw_spawn_tab(
         view.text_at(
             font,
             layout.spawn_list_box.inset(10.0 * s, 8.0 * s),
-            "No matching units (exact ID can still be spawned)",
+            "未匹配到单位 (输入准确ID仍可直接刷出)",
             TEXT_MUTED,
             false,
         );
@@ -1331,7 +3434,7 @@ fn draw_spawn_tab(
     }
 
     // Give-to (Owner) selector row with house colour swatch.
-    view.text_at(font, layout.spawn_owner_label, "Give to:", pal.section_text, false);
+    view.text_at(font, layout.spawn_owner_label, "归属:", pal.section_text, false);
     draw_button(
         view,
         font,
@@ -1358,7 +3461,7 @@ fn draw_spawn_tab(
         view,
         font,
         layout.spawn_owner_me_btn,
-        "Me",
+        "己方",
         HitTarget::Button(PanelButton::SpawnOwnerResetMe),
         state,
         pal,
@@ -1370,7 +3473,7 @@ fn draw_spawn_tab(
     );
 
     // Count input + 1..=2000 quick presets.
-    view.text_at(font, layout.spawn_count_label, "Count:", pal.section_text, false);
+    view.text_at(font, layout.spawn_count_label, "数量:", pal.section_text, false);
     draw_text_field(
         view,
         font,
@@ -1399,13 +3502,23 @@ fn draw_spawn_tab(
         );
     }
 
+    // Inherit initial rank toggle row.
+    draw_toggle_card(
+        view,
+        font,
+        layout.spawn_inherit_rank_toggle,
+        CheatToggle::SpawnInheritRank,
+        state,
+        pal,
+    );
+
     // Primary launch buttons.
     let resolved_id = state.resolved_spawn_id().unwrap_or("...");
     let click_label = match state.active_spawn_owner() {
         Some(owner) if !owner.is_local => {
-            format!("CLICK MAP: {current_count}x {resolved_id} -> {}", owner.display_name)
+            format!("点击地图刷兵: {current_count}x {resolved_id} -> {}", owner.display_name)
         }
-        _ => format!("CLICK MAP: {current_count}x {resolved_id}"),
+        _ => format!("点击地图刷兵: {current_count}x {resolved_id}"),
     };
     draw_button(
         view,
@@ -1421,11 +3534,82 @@ fn draw_spawn_tab(
         view,
         font,
         layout.spawn_at_base_btn,
-        "SPAWN AT BASE",
+        "基地附近刷出",
         HitTarget::Button(PanelButton::SpawnAtBase),
         state,
         pal,
         ButtonTone::Normal,
+    );
+    let in_loadout = state
+        .snapshot
+        .commander_profile
+        .tech
+        .has_custom_unit(resolved_id);
+    draw_button(
+        view,
+        font,
+        layout.spawn_attach_tech_btn,
+        if in_loadout { "√ 已入配装" } else { "+加入配装" },
+        HitTarget::Button(PanelButton::SpawnToggleLoadout),
+        state,
+        pal,
+        if in_loadout {
+            ButtonTone::Primary
+        } else {
+            ButtonTone::Normal
+        },
+    );
+
+    // 1-row quick trigger for "战略空降师团（战役级大场面）".
+    let planes_lbl = super::strategic_airdrop_ui::strategic_airdrop_planes_label(
+        state.strategic_airdrop_planes,
+    );
+    let squad_lbl = super::strategic_airdrop_ui::strategic_airdrop_squad_label(
+        state.strategic_airdrop_use_custom_squad,
+    );
+    draw_button(
+        view,
+        font,
+        layout.strategic_airdrop.spawn_planes_toggle_btn,
+        planes_lbl,
+        HitTarget::Button(PanelButton::StrategicAirdropTogglePlanes),
+        state,
+        pal,
+        ButtonTone::Normal,
+    );
+    draw_button(
+        view,
+        font,
+        layout.strategic_airdrop.spawn_squad_toggle_btn,
+        squad_lbl,
+        HitTarget::Button(PanelButton::StrategicAirdropToggleCustomSquad),
+        state,
+        pal,
+        if state.strategic_airdrop_use_custom_squad {
+            ButtonTone::Primary
+        } else {
+            ButtonTone::Normal
+        },
+    );
+    draw_button(
+        view,
+        font,
+        layout.strategic_airdrop.spawn_camera_center_btn,
+        "空降当前镜头中心",
+        HitTarget::Button(PanelButton::StrategicAirdropCameraCenter),
+        state,
+        pal,
+        ButtonTone::Primary,
+    );
+    draw_button(
+        view,
+        font,
+        layout.strategic_airdrop.spawn_click_map_btn,
+        "点击战场选点空降",
+        HitTarget::Button(PanelButton::StrategicAirdropClickMap),
+        state,
+        pal,
+        ButtonTone::Danger,
     );
 }
 
@@ -1440,14 +3624,14 @@ fn draw_ai_tab(
     let total = state.snapshot.ai_computers.len();
     // The header carries the total: a list cut at AI_VISIBLE_ROWS still tells
     // the player how many computers the match has.
-    let header = format!("COMPUTER PLAYERS ({total})");
+    let header = format!("电脑玩家实时调级 ({total})");
     view.group_box(font, layout.ai_group, layout.ai_group_header, &header, pal);
 
     if total == 0 {
         view.text_at(
             font,
             layout.ai_rows[0],
-            "No computer players in this match",
+            "本局没有存活的电脑玩家",
             TEXT_MUTED,
             false,
         );
@@ -1535,7 +3719,7 @@ fn draw_owner_pill(
     view.sunken_crt(rect, hovered.then_some(RA2_YELLOW), pal);
     let (label, swatch_rgb, is_other) = match state.active_spawn_owner() {
         Some(entry) => (entry.display_name.as_str(), entry.color_rgb, !entry.is_local),
-        None => ("Me (Local Player)", [255, 224, 72], false),
+        None => ("己方 (本地玩家)", [255, 224, 72], false),
     };
     let swatch_size = 13.0 * s;
     let swatch = PanelRect::new(
@@ -1686,7 +3870,7 @@ fn draw_toggle_card(
     view.text_at(
         font,
         pill,
-        if checked { "ON" } else { "OFF" },
+        if checked { "开" } else { "关" },
         if checked { LED_ON } else { TEXT_MUTED },
         true,
     );

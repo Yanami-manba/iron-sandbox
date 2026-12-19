@@ -254,6 +254,38 @@ fn scan_building_anim_frame_count(
     Some((count, raw_count, file.to_string()))
 }
 
+/// Minimum 0-based frame count `0..required` needed to cover a building
+/// animation's declared `LoopEnd` and any high-offset `Start` / `LoopStart` /
+/// `End` frame (such as `Start=21, LoopStart=21, LoopEnd=21` on a 24-frame
+/// upgrade SHP).
+fn building_anim_required_frames(
+    loop_end: u16,
+    config: Option<&crate::rules::art_data::AnimTypeRuntimeConfig>,
+) -> u16 {
+    let mut required = loop_end.max(1);
+    if let Some(config) = config {
+        let inclusive_high_frame = config.start >= i32::from(loop_end)
+            || config.loop_start >= i32::from(loop_end)
+            || config
+                .explicit_end
+                .is_some_and(|end| end >= i32::from(loop_end));
+        if inclusive_high_frame {
+            for frame in [config.start, config.loop_start, config.loop_end, config.end] {
+                if let Ok(frame_u16) = u16::try_from(frame) {
+                    required = required.max(frame_u16.saturating_add(1));
+                }
+            }
+        } else {
+            for frame in [config.start, config.loop_start] {
+                if let Ok(frame_u16) = u16::try_from(frame) {
+                    required = required.max(frame_u16.saturating_add(1));
+                }
+            }
+        }
+    }
+    required
+}
+
 /// A building animation's usable frame count of `raw_count` physical frames:
 /// the first half when it covers `loop_end`, else `loop_end` when the image
 /// has that many, else every frame.
@@ -287,13 +319,15 @@ fn register_building_anim(
     pictures: Option<&mut PictureRoutes<'_>>,
 ) {
     let upper = anim_type.to_ascii_uppercase();
+    let config = art.anim_runtime_config(anim_type);
+    let required_frames = building_anim_required_frames(loop_end, config);
     if !scanned.contains_key(&upper) {
         // VERA-only, experimental (docs/en/picture-model-art.md): a declared
         // picture's frames are counted from its header; its SHP is never
         // opened.
         match pictures.and_then(|routes| routes.anim_frames(anim_type)) {
             Some(Some(raw_count)) => {
-                let count = building_anim_frame_count(raw_count, loop_end);
+                let count = building_anim_frame_count(raw_count, required_frames);
                 scanned.insert(upper.clone(), (count, raw_count));
             }
             Some(None) => {}
@@ -302,7 +336,7 @@ fn register_building_anim(
                     asset_manager,
                     art,
                     anim_type,
-                    loop_end,
+                    required_frames,
                     theater_ext,
                     theater_name,
                 ) {
@@ -312,9 +346,13 @@ fn register_building_anim(
                 }
             }
         }
+    } else if let Some((count, raw_count)) = scanned.get_mut(&upper) {
+        let updated = building_anim_frame_count(*raw_count, required_frames);
+        if updated > *count {
+            *count = updated;
+        }
     }
     let (count, raw_count) = scanned.get(&upper).copied().unwrap_or((1, 1));
-    let config = art.anim_runtime_config(anim_type);
     let resident_count = if config.is_some_and(|config| config.shadow) {
         raw_count
     } else {
@@ -795,6 +833,11 @@ pub struct SpriteAtlas {
     shp_files: ShpFiles,
     /// ProjectileType image binding is separate from AnimType frame sources.
     projectile_files: HashMap<String, (String, u16)>,
+    /// House colours whose `FirersPalette=yes` projectile frames have already
+    /// been registered on this atlas, so mid-match refreshes only re-run
+    /// projectile registration when a new colour (e.g. Relation/Team Color
+    /// toggle) appears.
+    projectile_colors: HashSet<HouseColorIndex>,
     effects: EffectRegistry,
     /// Page refreshes append to; created when the first refresh needs room.
     growth: Option<GrowthShelf>,
@@ -902,6 +945,7 @@ impl SpriteAtlas {
             harvest_overlay_loaded: false,
             shp_files: HashMap::new(),
             projectile_files: HashMap::new(),
+            projectile_colors: HashSet::new(),
             effects: EffectRegistry::default(),
             growth: None,
             growth_indices: HashMap::new(),
@@ -3379,6 +3423,7 @@ pub struct ShpAtlasUpload {
     building_type_bounds: HashMap<String, [i32; 4]>,
     shp_files: HashMap<(ShpImageKind, String), String>,
     projectile_files: HashMap<String, (String, u16)>,
+    projectile_colors: HashSet<HouseColorIndex>,
     new_objects: HashSet<(String, HouseColorIndex)>,
     new_remaps: HashSet<AnimRemapKey>,
     load_harvest_overlay: bool,
@@ -3485,6 +3530,7 @@ impl ShpAtlasUpload {
             building_type_bounds,
             shp_files,
             projectile_files,
+            projectile_colors,
             new_objects,
             new_remaps,
             load_harvest_overlay,
@@ -3512,6 +3558,7 @@ impl ShpAtlasUpload {
         atlas.building_type_bounds = building_type_bounds;
         atlas.shp_files = shp_files;
         atlas.projectile_files = projectile_files;
+        atlas.projectile_colors = projectile_colors;
         for (type_id, color) in new_objects {
             atlas
                 .covered_objects

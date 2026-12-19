@@ -1,3 +1,4 @@
+// Modified for IronSandbox (2026-12-17) — GPLv3-only
 //! `TunnelLocomotionClass` methods that move the Foot: Process
 //! (`0x00728E30`) with its state helpers ProcessPreDigIn (`0x007291F0`),
 //! ProcessDigging (`0x00729580`) and ProcessPreDigOut (`0x007298F0`), and
@@ -1103,6 +1104,12 @@ impl Simulation {
             &self.houses,
             id,
             rules,
+        );
+        let speed = super::foot_speed::apply_trainer_refit_speed(
+            speed,
+            Some(&self.debug_tools),
+            id,
+            self.session.binary_frame(),
         );
         if tunnel_movement::beyond_travel_step(location, destination, speed) {
             let next = tunnel_movement::underground_step(location, destination, speed);

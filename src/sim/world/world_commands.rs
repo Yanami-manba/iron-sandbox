@@ -1,3 +1,4 @@
+// Modified for IronSandbox (2026-12-17) — GPLv3-only
 //! Individual command payload behavior for the Simulation.
 //!
 //! Contains `apply_command()` and its helper methods: production, superweapon
@@ -2033,12 +2034,19 @@ impl Simulation {
                     .entities
                     .get(*entity_id)
                     .is_some_and(|entity| entity.lifecycle.object_alive())
-                    || !production::player_repair_type_admits(
+                    || !(production::player_repair_type_admits(
                         &self.substrate.entities,
                         &self.interner,
                         rules,
                         *entity_id,
-                    )
+                    ) || crate::sim::cheats::trainer_heavy_defense_admits_repair(
+                        &self.session,
+                        &self.debug_tools,
+                        &self.houses,
+                        &self.substrate.entities,
+                        &self.interner,
+                        *entity_id,
+                    ))
                 {
                     return Err(CommandRefusal::Other);
                 }

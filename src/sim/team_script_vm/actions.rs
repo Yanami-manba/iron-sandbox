@@ -397,7 +397,7 @@ impl SimTeamActions for Simulation {
             },
         );
         if action.action_id as u32 > 0x40
-            && !(rules.ares() && action.action_id == 68)
+            && !(rules.ares() && matches!(action.action_id, 67 | 68))
             && !(rules.phobos() && phobos_attack::is_phobos_script_action(action.action_id))
         {
             return false;

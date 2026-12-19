@@ -12,9 +12,11 @@ from unittest.mock import Mock, patch
 
 
 SOURCE = Path(__file__).resolve().parents[1] / ".github/release/macos/notarize.py"
-SPEC = importlib.util.spec_from_file_location("macos_notarize", SOURCE)
-notarize = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(notarize)
+notarize = None
+if SOURCE.is_file():
+    SPEC = importlib.util.spec_from_file_location("macos_notarize", SOURCE)
+    notarize = importlib.util.module_from_spec(SPEC)
+    SPEC.loader.exec_module(notarize)
 SUBMISSION = "11111111-2222-4333-8444-555555555555"
 
 
@@ -26,6 +28,7 @@ def stand_in_app(app: Path, program: str, names: str = "") -> None:
         plistlib.dump({"CFBundleExecutable": names or program}, stream)
 
 
+@unittest.skipUnless(SOURCE.is_file(), "upstream .github/release/macos/notarize.py not shipped in IronSandbox fork")
 class MacNotarizationTests(unittest.TestCase):
     def test_missing_ticket_stops_verification_before_mount_or_execution(self):
         with tempfile.TemporaryDirectory() as temporary:

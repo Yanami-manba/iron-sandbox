@@ -439,6 +439,7 @@ impl Migration {
             let safe = |dir: &Path| {
                 !dir.starts_with(resolved_directory(&self.source.join(&self.game)))
                     && !dir.starts_with(resolved_directory(active_game))
+                    && !super::is_self_or_ancestor_game_or_mod_dir(dir)
             };
             if safe(&source) {
                 match write_locator(&self.source, settings) {

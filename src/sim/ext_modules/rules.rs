@@ -254,8 +254,14 @@ impl PreparedExtModules {
         let mut modules = Vec::new();
         if let Some(bytes) = mod_module {
             // A controller mod's module gets memory for each "mod AI" seat
-            // of the room (RFC 0001 15.2, 6i).
-            let seats = if policy.controller { mod_ai_seats } else { 0 };
+            // of the room (RFC 0001 15.2, 6i), capped at `Limits::MAX_SEATS`
+            // so >8-AI saves serialize the exact clamped seat count that
+            // `restore_ext_modules` validates.
+            let seats = if policy.controller {
+                mod_ai_seats.min(vera20k_wasm_ext::Limits::MAX_SEATS)
+            } else {
+                0
+            };
             modules.push(PreparedModule {
                 source: ModuleSource::Mod,
                 name: None,

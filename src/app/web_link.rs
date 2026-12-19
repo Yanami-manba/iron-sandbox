@@ -1,46 +1,22 @@
-//! Web pages the game opens in the player's own browser: the updater's
-//! download pages and, from the online lobby's player card, a player's
-//! profile on vera20k.org. Also a folder in the system's file manager: the
-//! Mods page's Open Mods Folder.
+// Modified for IronSandbox (2026-12-18) — GPLv3-only
+//! Web pages the game opens in the player's own browser and folders in the
+//! system's file manager. Online ranked profile links are disabled in this
+//! offline single-player fork.
 
-/// VERA20k's website: the download page, the online login page's news, and
-/// the players' profiles.
-pub const WEBSITE: &str = "https://vera20k.org/";
+/// IronSandbox project homepage.
+pub const WEBSITE: &str = "https://github.com/Yanami-manba/iron-sandbox/";
 
-/// Where every text sends a player for a newer VERA20k: the website, which
-/// links the stable releases. The texts that name it in their own words say
-/// vera20k.org.
-pub const DOWNLOAD_PAGE: &str = WEBSITE;
+/// Where update texts point for IronSandbox releases.
+pub const DOWNLOAD_PAGE: &str = "https://github.com/Yanami-manba/iron-sandbox/releases";
 
-/// The player's ranked profile on the website, for a lobby player name
-/// ([`crate::ui::wol_account::valid_name`], so the path needs no escapes),
-/// in the game's language ([`crate::i18n::selected_language`]).
+/// Ranked lobby profile URLs are disabled in IronSandbox (offline single-player
+/// derivative with no player profile web service).
 pub fn profile_url(name: &str) -> Option<String> {
     profile_url_in(&crate::i18n::selected_language(), name)
 }
 
-/// vera20k.org's languages besides English, by VERA's language tag, with the
-/// prefix their pages live under (the website's `LOCALES`, site-locales.mjs).
-const WEBSITE_LANGUAGES: [(&str, &str); 9] = [
-    ("zh-CN", "zh/"),
-    ("de", "de/"),
-    ("es", "es/"),
-    ("pt-BR", "pt-br/"),
-    ("sv", "sv/"),
-    ("tr", "tr/"),
-    ("ru", "ru/"),
-    ("ar", "ar/"),
-    ("th", "th/"),
-];
-
-/// The profile in `language`: under the website's prefix for it, and in
-/// English, at the root, for a language the website lacks.
-fn profile_url_in(language: &str, name: &str) -> Option<String> {
-    let prefix = WEBSITE_LANGUAGES
-        .iter()
-        .find(|(tag, _)| tag.eq_ignore_ascii_case(language))
-        .map_or("", |(_, prefix)| prefix);
-    crate::ui::wol_account::valid_name(name).then(|| format!("{WEBSITE}{prefix}players/{name}"))
+fn profile_url_in(_language: &str, _name: &str) -> Option<String> {
+    None
 }
 
 /// Show `folder` in the system's file manager. False where none could be
@@ -94,19 +70,34 @@ fn open_with_system(target: &str) -> bool {
 }
 
 /// Open `url` in the player's browser: the system's opener on the desktop, a
-/// new tab in the browser build.
+/// new tab in the browser build. Hard-blocks upstream VERA20K domains.
 pub fn open_in_browser(url: &str) {
+    let trimmed = url.trim();
+    let valid_safe_https = trimmed
+        .get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"))
+        && trimmed.is_ascii()
+        && !trimmed[8..].chars().any(|c| matches!(c, '@' | '\\'))
+        && !trimmed[8..]
+            .split(['/', '?', '#'])
+            .next()
+            .unwrap_or("")
+            .is_empty();
+    if !valid_safe_https || crate::app::lobby_http::is_blocked_upstream_host(trimmed) {
+        log::warn!("IronSandbox blocked browser navigation to disallowed/upstream URL: {url}");
+        return;
+    }
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-    open_with_system(url);
+    open_with_system(trimmed);
     #[cfg(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown"))]
     if web_sys::window()
-        .and_then(|window| window.open_with_url_and_target(url, "_blank").ok())
+        .and_then(|window| window.open_with_url_and_target(trimmed, "_blank").ok())
         .is_none()
     {
-        log::warn!("Cannot open {url}");
+        log::warn!("Cannot open {trimmed}");
     }
     #[cfg(all(not(feature = "wasm"), target_arch = "wasm32", target_os = "unknown"))]
-    log::warn!("Cannot open {url}");
+    log::warn!("Cannot open {trimmed}");
 }
 
 #[cfg(all(test, tests_app_leaf))]
@@ -114,18 +105,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_game_opens_the_profile_in_its_language_where_the_website_has_it() {
-        assert_eq!(
-            profile_url_in("zh-CN", "Tanya").as_deref(),
-            Some("https://vera20k.org/zh/players/Tanya")
-        );
-        assert_eq!(
-            profile_url_in("pt-BR", "Tanya").as_deref(),
-            Some("https://vera20k.org/pt-br/players/Tanya")
-        );
-        assert_eq!(
-            profile_url_in("fr", "Tanya").as_deref(),
-            Some("https://vera20k.org/players/Tanya")
-        );
+    fn offline_fork_disables_online_profile_urls() {
+        assert_eq!(profile_url_in("zh-CN", "Tanya"), None);
+        assert_eq!(profile_url_in("pt-BR", "Tanya"), None);
+        assert_eq!(profile_url_in("fr", "Tanya"), None);
+        assert_eq!(profile_url_in("en", "Tanya"), None);
     }
 }

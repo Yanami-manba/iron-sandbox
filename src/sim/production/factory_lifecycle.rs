@@ -1,3 +1,4 @@
+// Modified for IronSandbox (2026-12-17) — GPLv3-only
 //! Complete mutations of factory-held Techno identity and its accounting.
 //!
 //! The registry owns queue/charge kernels. This world-facing owner completes
@@ -478,6 +479,7 @@ pub(super) fn start_active_production(
     // selected delivery/placement coordinate on this same stable identity.
     let stable_id =
         sim.construct_resolved_object_limbo_at_height(obj, owner_id, 0, 0, 0, 0, rules, effects)?;
+    sim.trainer_apply_initial_vet_level(stable_id);
     // FactoryClass::StartProduction4C9DD3..4C9DED (gamemd): quote the actual
     // constructed Techno's owner once for both debt and its retained +300.
     // Resume and queue append never construct here or replace this quote.
@@ -617,7 +619,11 @@ pub(crate) fn settle_abandoned(
         && let Some(house) = houses.get_mut(&owner_id)
         && !house.is_controlled_by_human(session.rule_policy())
     {
-        match UnitChoiceKind::of(category, naval, rules.npatch()) {
+        let split_naval = rules.npatch()
+            || (category == ObjectCategory::Vehicle
+                && naval
+                && house.ai_unit_choices().get(UnitChoiceKind::NavalUnit) != -1);
+        match UnitChoiceKind::of(category, naval, split_naval) {
             Some(kind) => house.ai_unit_choices_mut().clear(kind),
             None => {
                 house.prune_ai_building_queue();
@@ -1819,13 +1825,16 @@ pub fn step_factories(
 ) {
     let frame = session.binary_frame();
     let mut instant_requests = Vec::new();
-    if let Some(owner) = trainer_owner(debug_tools)
-        && debug_flags_for(session, debug_tools, &*houses, owner).instant_build
-    {
-        instant_requests.push(super::InstantBuildRequest {
-            owner,
-            kinds: super::factory::ALL_FACTORY_KINDS,
-        });
+    if let Some(owner) = trainer_owner(debug_tools) {
+        let flags = debug_flags_for(session, debug_tools, &*houses, owner);
+        if flags.instant_build || flags.build_speed_mode == 4 {
+            let kinds = match flags.build_speed_scope {
+                1 => super::factory::BUILDING_FACTORY_KINDS,
+                2 => super::factory::UNIT_FACTORY_KINDS,
+                _ => super::factory::ALL_FACTORY_KINDS,
+            };
+            instant_requests.push(super::InstantBuildRequest { owner, kinds });
+        }
     }
     for (index, kinds) in ext_modules.instant_production() {
         let Some(owner) = houses.order().get(index).copied() else {

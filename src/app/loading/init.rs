@@ -2315,9 +2315,16 @@ pub(crate) fn load_map_initial_with_assets(
         // generation. Offline loads transfer outgoing writes; network loads
         // keep the cold registry installed above. Retain this exact Rules/AI
         // result and its E/P receipt; the later load must not read them again.
-        let mode_rules =
+        let mut mode_rules =
             crate::rules::retail_sources::select_mode_ini(asset_manager, mode_rules_file)
                 .map_err(anyhow::Error::msg)?;
+        if full_init_entry_mode == crate::app::match_runtime::session::SessionMode::Skirmish {
+            mode_rules = crate::app::rmg_prep::overlay_offline_skirmish_client_inis(
+                asset_manager,
+                ares,
+                mode_rules,
+            );
+        }
         let owner = native_rules.as_deref_mut().ok_or_else(|| {
             anyhow::anyhow!("generated map requires the process-resident Rules owner")
         })?;
@@ -2927,11 +2934,20 @@ fn load_map_first_step(
                     materialization != FreshMapMaterialization::AcceptedGenerated,
                     "generated map lost its early Full_Init Rules receipt"
                 );
-                let mode_override_ini = crate::rules::retail_sources::select_mode_ini(
+                let mut mode_override_ini = crate::rules::retail_sources::select_mode_ini(
                     asset_manager,
                     skirmish_launch_session.map(|launch| launch.mode.override_file.as_str()),
                 )
                 .map_err(anyhow::Error::msg)?;
+                if full_init_entry_mode == crate::app::match_runtime::session::SessionMode::Skirmish
+                    && bootstrap_rule_profile.uses_multiplayer_rules()
+                {
+                    mode_override_ini = crate::app::rmg_prep::overlay_offline_skirmish_client_inis(
+                        asset_manager,
+                        native_rules_owner.reads_ares_way(),
+                        mode_override_ini,
+                    );
+                }
                 let campaign_named_ini = select_campaign_named_ini_for_full_init(
                     asset_manager,
                     campaign.as_ref(),

@@ -1,3 +1,4 @@
+// Modified for IronSandbox (2026-12-17) — GPLv3-only
 //! Firing a superweapon: `HouseClass::Fire_SW @ 0x004FAE50`, which the
 //! SPECIAL_PLACE event (`EventClass::Execute 0x004C78D6`) calls for a
 //! player's click and the computer's launchers call directly;
@@ -157,6 +158,12 @@ impl Simulation {
         // stock Fire_SW statements below run, in the stock order.
         let ares = rules.ares_form();
         let automatic = target_source != super::SuperWeaponTargetSource::Manual;
+        // Offline trainer `友方AI`/`敌方AI: 禁用` (`sw_ally_rate`/`sw_enemy_rate`
+        // = 0): no non-human house (stock AI, Brutal VERA Commander, scripted
+        // triggers) can launch a superweapon, whatever path calls this.
+        if super::sw_cooldown_rate_for(self, owner) == super::SwCooldownRate::Disabled {
+            return false;
+        }
         #[cfg(any(test, feature = "test-support"))]
         super::ai_fire::observe(super::ai_fire::AiFireEvent::Fire(sw_type_id, cell));
         let Some(sw) = rules.super_weapon(self.interner.resolve(sw_type_id)) else {
@@ -245,24 +252,9 @@ impl Simulation {
         }
         if ares
             && target_source != super::SuperWeaponTargetSource::SelectedAutomatic
-            && super::targeting::check(
-                &self.substrate.occupancy,
-                &self.substrate.entities,
-                &self.interner,
-                &self.session,
-                &self.fog,
-                &self.house_alliances,
-                &self.houses,
-                self.map.resolved_terrain.as_ref(),
-                &self.power_states,
-                &self.super_weapons,
-                rules,
-                owner,
-                sw,
-                cell,
-                automatic,
-            )
-            .is_err()
+            && self
+                .super_weapon_target_check(rules, owner, sw_type_id, cell, automatic)
+                .is_err()
         {
             return false;
         }
@@ -403,6 +395,14 @@ impl Simulation {
             && (paid_source.is_some() || paid_final.is_some() || sw.money_amount != 0);
         // Explicit extension only: all admission precedes paired-Super writes.
         // Stock zero-cost Fire_SW retains its native refused-click tail.
+        let storm_cap = super::effective_concurrent_storm_cap(self, rules);
+        let dominator_cap = super::effective_concurrent_dominator_cap(self, rules);
+        let toggling_active_charge_drain_off = sw.use_charge_drain
+            && self
+                .super_weapons
+                .get(&owner)
+                .and_then(|supers| supers.get(&sw_type_id))
+                .is_some_and(|instance| instance.charge_drain_state() == 2);
         if guarded
             && (!(if paid_source.is_some() || paid_final.is_some() {
                 super::targeting::on_map(
@@ -426,14 +426,16 @@ impl Simulation {
                 sw_type_id,
                 sw,
                 ares,
-                rules.general.lightning_storm_max_concurrent,
-            ) || !super::money::admit(
-                &mut self.sound_events,
-                &self.houses,
-                owner,
-                payment.0,
-                payment.1,
-            ))
+                storm_cap,
+                dominator_cap,
+            ) || (!toggling_active_charge_drain_off
+                && !super::money::admit(
+                    &mut self.sound_events,
+                    &self.houses,
+                    owner,
+                    payment.0,
+                    payment.1,
+                )))
         {
             return false;
         }
@@ -450,13 +452,22 @@ impl Simulation {
             let Some(pre) = super_instance(&mut self.super_weapons, owner, pre_type) else {
                 return false;
             };
-            let cell = pre.chrono_cell();
+            let chrono_source = pre.chrono_cell();
+            let is_ai_or_auto = automatic
+                || !self
+                    .houses
+                    .get(&owner)
+                    .is_some_and(|h| h.is_controlled_by_human(self.session.rule_policy()));
+            if is_ai_or_auto && (chrono_source.0 as u16, chrono_source.1 as u16) == cell {
+                return false;
+            }
             super_instance(&mut self.super_weapons, owner, sw_type_id)
                 .expect("retained fired Super")
-                .chrono_cell = cell;
+                .chrono_cell = chrono_source;
         }
         let click_payment = ((ares || rules.phobos()) && paid_source.is_none()).then_some(payment);
         let selecting_paid_source = paid_source.is_some();
+        let ignore_range = super::sw_offline_range_designator_bypass_for(self, owner, automatic);
         let called_launch = click_fire(
             self,
             rules,
@@ -469,6 +480,8 @@ impl Simulation {
             frame_effects,
             click_payment,
             selecting_paid_source,
+            guarded,
+            ignore_range,
         );
         if !called_launch && guarded {
             return false;
@@ -480,27 +493,54 @@ impl Simulation {
             instance.paid_selection = Some(ticket);
         }
         if let Some((pre_type, pre_sw)) = paired {
-            if paid_final.is_some() {
-                let frame = self.session.binary_frame();
+            // A paid source's selection is retired by its final whatever the
+            // final then spends. `Some(true)` records that the selection
+            // itself spent the source's readiness (not a banked charge), so
+            // that readiness pays for this final and the stockpile stays.
+            let selection_spent_ready = if paid_final.is_some() {
                 let source = super_instance(&mut self.super_weapons, owner, pre_type)
                     .expect("retained paired source");
                 source.paid_selection = None;
-                source.finish_click_fire(pre_sw, frame);
+                source.paid_selection_spent_ready.take()
+            } else {
+                None
+            };
+            // Trainer stockpile first (paid or not): a banked charge pays for
+            // the paired launch and the background recharge keeps running.
+            // Only when none was consumed does the launch spend readiness and
+            // restart the recharge, so banked charges never yield free finals.
+            let consumed_stockpile = selection_spent_ready != Some(true)
+                && super_instance(&mut self.super_weapons, owner, pre_type)
+                    .is_some_and(|pre| pre.consume_stored_charge_for_paired_launch());
+            if paid_final.is_some() && !consumed_stockpile {
+                let frame = self.session.binary_frame();
+                super_instance(&mut self.super_weapons, owner, pre_type)
+                    .expect("retained paired source")
+                    .finish_click_fire(pre_sw, frame);
             }
-            // `0x004FAEA6..0x004FAEC1`.
-            super_instance(&mut self.super_weapons, owner, pre_type)
-                .expect("retained paired Super")
-                .is_ready = false;
-            Self::release_super_anim(
-                &mut self.substrate,
-                &mut self.super_weapons,
-                owner,
-                pre_type,
-            );
-            let frame = self.session.binary_frame();
-            super_instance(&mut self.super_weapons, owner, pre_type)
-                .expect("retained paired Super")
-                .stop_preclick(pre_sw, frame);
+            if consumed_stockpile {
+                Self::release_super_anim(
+                    &mut self.substrate,
+                    &mut self.super_weapons,
+                    owner,
+                    pre_type,
+                );
+            } else {
+                // `0x004FAEA6..0x004FAEC1`.
+                super_instance(&mut self.super_weapons, owner, pre_type)
+                    .expect("retained paired Super")
+                    .is_ready = false;
+                Self::release_super_anim(
+                    &mut self.substrate,
+                    &mut self.super_weapons,
+                    owner,
+                    pre_type,
+                );
+                let frame = self.session.binary_frame();
+                super_instance(&mut self.super_weapons, owner, pre_type)
+                    .expect("retained paired Super")
+                    .stop_preclick(pre_sw, frame);
+            }
         }
         if ares && called_launch && paid_source.is_none() && paid_final.is_none() {
             Self::retire_paid_selections(
@@ -540,6 +580,17 @@ impl Simulation {
                 cell,
             );
         }
+        if called_launch && !sw.pre_click {
+            let is_player_house = crate::sim::cheats::trainer_owner(&self.debug_tools)
+                == Some(owner)
+                || self
+                    .houses
+                    .get(&owner)
+                    .is_some_and(|h| h.is_controlled_by_human(self.session.rule_policy()));
+            if is_player_house {
+                self.trainer_note_superweapon_fired();
+            }
+        }
         called_launch
     }
 }
@@ -565,6 +616,8 @@ fn click_fire(
     frame_effects: &mut FrameEffects<'_>,
     payment: Option<(InternedId, &SuperWeaponType)>,
     selecting_paid_source: bool,
+    admitted_by_caller: bool,
+    ignore_range: bool,
 ) -> bool {
     let ares = rules.ares_form();
     if sw.use_charge_drain {
@@ -606,8 +659,22 @@ fn click_fire(
                 human,
             );
             sim.apply_call_follow_ups(rules, frame_effects);
+            return true;
         }
         if called_launch {
+            if !was_draining
+                && let Some((pay_id, pay_sw)) = payment
+                && pay_sw.money_amount != 0
+                && !super::money::transact(
+                    &mut sim.sound_events,
+                    &mut sim.houses,
+                    owner,
+                    pay_id,
+                    pay_sw,
+                )
+            {
+                return false;
+            }
             let launched_by = launch(
                 sim,
                 rules,
@@ -617,6 +684,7 @@ fn click_fire(
                 cell,
                 overlay_registry,
                 frame_effects,
+                ignore_range,
             );
             // Wasm module `SuperWeaponLaunched` (RFC 0001 appendix 4.3).
             if launched_by.is_some() {
@@ -675,8 +743,33 @@ fn click_fire(
         }
         return called_launch;
     }
-    // Paid launches passed this same owner before the outer transaction writes.
-    let needs_native_admission = !ares || sw.money_amount == 0;
+    // When a same-frame formation salvo fires across multiple ready silos,
+    // the previously promoted ready silo sits at 0 remaining frames until the
+    // next tick; promote its readiness right before admission. Likewise, if
+    // another silo in `building_charges` is already ready while `charge_owner`
+    // is still recharging, focus that ready silo before launching so the
+    // correct silo fires and resets without granting a duplicate free shot.
+    let frame_i32 = sim.session.binary_frame() as i32;
+    if let Some(instance) = sim.super_weapons.instance_mut(&owner, &sw_type_id)
+        && !instance.is_ready
+        && instance.stored_charges() == 0
+    {
+        if instance.has_promoted_ready_building_charge(frame_i32) {
+            instance.set_ready_for_promoted_salvo();
+        } else if instance.is_active
+            && !instance.is_suspended
+            && instance.charge_start_tick != -1
+            && let Some(ready_bid) = instance.first_ready_building_charge_id()
+        {
+            instance.focus_ready_building_for_fire(ready_bid, frame_i32);
+        }
+    }
+    // A guarded (paid/money) Fire_SW already ran this same admission before
+    // its outer transaction writes; running it twice would repeat refusal
+    // feedback and re-test state the outer pass already wrote.
+    let needs_native_admission = !admitted_by_caller;
+    let storm_cap = super::effective_concurrent_storm_cap(sim, rules);
+    let dominator_cap = super::effective_concurrent_dominator_cap(sim, rules);
     if needs_native_admission
         && !click_fire_admission(
             &mut sim.sound_events,
@@ -687,7 +780,8 @@ fn click_fire(
             sw_type_id,
             sw,
             ares,
-            rules.general.lightning_storm_max_concurrent,
+            storm_cap,
+            dominator_cap,
         )
     {
         return false;
@@ -724,6 +818,13 @@ fn click_fire(
             return false;
         }
     }
+    // Sample `was_ready` AFTER focusing `preferred_building` so a paired
+    // `selecting_paid_source` launch reflects the focused provider's readiness.
+    let was_ready = sim
+        .super_weapons
+        .get(&owner)
+        .and_then(|supers| supers.get(&sw_type_id))
+        .is_some_and(|instance| instance.is_ready);
     let launched_by = launch(
         sim,
         rules,
@@ -733,6 +834,7 @@ fn click_fire(
         cell,
         overlay_registry,
         frame_effects,
+        ignore_range,
     );
     // Wasm module `SuperWeaponLaunched` (RFC 0001 appendix 4.3), after
     // SuperClass::Launch (`0x006CC390`).
@@ -825,7 +927,14 @@ fn click_fire(
     if let Some(instance) = sim.super_weapons.instance_mut(&owner, &sw_type_id) {
         if selecting_paid_source {
             // Selection neither consumes a one-time grant nor starts recharge.
-            instance.is_ready = false;
+            // When banked stockpile charges exist, reserve them to pay for the
+            // paired launch without clobbering an already-ready primary timer.
+            if instance.stored_charges() > 0 {
+                instance.paid_selection_spent_ready = Some(false);
+            } else {
+                instance.paid_selection_spent_ready = Some(was_ready);
+                instance.is_ready = false;
+            }
             return true;
         }
         instance.finish_click_fire(sw, frame);
@@ -845,13 +954,14 @@ fn click_fire_admission(
     sw: &SuperWeaponType,
     ares: bool,
     lightning_capacity: i32,
+    dominator_capacity: i32,
 ) -> bool {
-    if sw.use_charge_drain {
-        return false;
-    }
     let Some(instance) = super_instance(&mut *super_weapons, owner, sw_type_id) else {
         return false;
     };
+    if sw.use_charge_drain {
+        return instance.charge_drain_state() == 2 || instance.can_fire(sw);
+    }
     if !instance.click_fire_admits() && !sw.post_click {
         return false;
     }
@@ -881,10 +991,11 @@ fn click_fire_admission(
             psychic_dominator,
             owner,
             sw_type_id,
+            dominator_capacity,
         );
     }
     if sw.kind == SuperWeaponKind::PsychicDominator
-        && super::psychic_dominator::active(psychic_dominator)
+        && psychic_dominator.count_active() >= dominator_capacity
     {
         sounds.emit(SimSoundEvent::PsychicDominatorRefused { owner });
         return false;
@@ -901,6 +1012,27 @@ enum LaunchRoute {
     Ares,
 }
 
+fn sandbox_multi_silo(sim: &Simulation, owner: InternedId, sw_type_id: InternedId) -> bool {
+    if sim.session.execution_topology().is_lockstep() {
+        return false;
+    }
+    sim.debug_session_context() == crate::sim::cheats::DebugSessionContext::Offline
+        || crate::sim::cheats::trainer_allows_superweapon(
+            &sim.session,
+            &sim.debug_tools,
+            &sim.houses,
+            owner,
+            sw_type_id,
+        )
+        || sim
+            .super_weapons
+            .get(&owner)
+            .and_then(|supers| supers.get(&sw_type_id))
+            .is_some_and(|instance| {
+                instance.stored_charges() > 0 || instance.charge_owner().is_some()
+            })
+}
+
 /// `SuperClass::Launch @ 0x006CC390`: the case of the type's `Type=`
 /// (`+0xB4`, jump table `0x006CDE44`). Stock Launch returns nothing; the
 /// returned route distinguishes an effect that fired from an accepted
@@ -914,6 +1046,7 @@ fn launch(
     (rx, ry): (u16, u16),
     overlay_registry: Option<&OverlayTypeRegistry>,
     frame_effects: &mut FrameEffects<'_>,
+    ignore_range: bool,
 ) -> Option<LaunchRoute> {
     use super::paradrop::ParaDropKind;
     let ares = rules.ares_form();
@@ -970,6 +1103,7 @@ fn launch(
                 frame_effects,
             ),
             SuperWeaponKind::MultiMissile => {
+                let sandbox_multi_silo = sandbox_multi_silo(sim, owner, sw_type_id);
                 if let Some(launch) = super::nuke::begin_ares_launch(
                     &mut sim.substrate,
                     &mut sim.interner,
@@ -995,6 +1129,8 @@ fn launch(
                     sw_type_id,
                     sw,
                     (rx, ry),
+                    sandbox_multi_silo,
+                    ignore_range,
                 ) {
                     if launch.needs_drain {
                         sim.apply_call_follow_ups(rules, frame_effects);
@@ -1042,6 +1178,7 @@ fn launch(
                 true
             }
             SuperWeaponKind::PsychicDominator => {
+                let dominator_cap = super::effective_concurrent_dominator_cap(sim, rules);
                 super::psychic_dominator::ares_launch(
                     &sim.session,
                     &mut sim.lighting_sources,
@@ -1053,6 +1190,7 @@ fn launch(
                     sw_type_id,
                     sw,
                     (rx, ry),
+                    dominator_cap,
                 );
                 true
             }
@@ -1069,27 +1207,31 @@ fn launch(
                 sim.apply_call_follow_ups(rules, frame_effects);
                 true
             }
-            SuperWeaponKind::LightningStorm => super::lightning_storm::ares_launch(
-                sim.playfield_bounds(),
-                sim.playfield_size_height(),
-                &sim.interner,
-                &mut sim.session,
-                &mut sim.scenario_rng,
-                &sim.house_alliances,
-                &mut sim.sound_events,
-                &mut sim.lighting_sources,
-                &mut sim.houses,
-                sim.map.resolved_terrain.as_ref(),
-                &mut sim.power_states,
-                &sim.super_weapons,
-                &mut sim.lightning_storm,
-                &sim.psychic_dominator,
-                rules,
-                owner,
-                sw_type_id,
-                sw,
-                (rx, ry),
-            ),
+            SuperWeaponKind::LightningStorm => {
+                let storm_cap = super::effective_concurrent_storm_cap(sim, rules);
+                super::lightning_storm::ares_launch(
+                    sim.playfield_bounds(),
+                    sim.playfield_size_height(),
+                    &sim.interner,
+                    &mut sim.session,
+                    &mut sim.scenario_rng,
+                    &sim.house_alliances,
+                    &mut sim.sound_events,
+                    &mut sim.lighting_sources,
+                    &mut sim.houses,
+                    sim.map.resolved_terrain.as_ref(),
+                    &mut sim.power_states,
+                    &sim.super_weapons,
+                    &mut sim.lightning_storm,
+                    &sim.psychic_dominator,
+                    rules,
+                    owner,
+                    sw_type_id,
+                    sw,
+                    (rx, ry),
+                    storm_cap,
+                )
+            }
             SuperWeaponKind::ParaDrop | SuperWeaponKind::AmerParaDrop => {
                 let activated = super::paradrop::ares_launch(
                     sim.playfield_bounds(),
@@ -1256,13 +1398,7 @@ fn launch(
         }
         SuperWeaponKind::MultiMissile => {
             // 6CDD44 reaches local cleanup without launching a missile.
-            let trainer_bypass_silo = crate::sim::cheats::trainer_allows_superweapon(
-                &sim.session,
-                &sim.debug_tools,
-                &sim.houses,
-                owner,
-                sw_type_id,
-            );
+            let sandbox_multi_silo = sandbox_multi_silo(sim, owner, sw_type_id);
             let launched = super::nuke::launch(
                 &mut sim.substrate,
                 &mut sim.interner,
@@ -1287,14 +1423,15 @@ fn launch(
                 sw_type_id,
                 sw,
                 (rx, ry),
-                trainer_bypass_silo,
+                sandbox_multi_silo,
             );
             // The one-time payload's Fire (`0x006CDA72..0x006CDC85`).
             sim.apply_call_follow_ups(rules, &mut FrameEffects::empty());
             return launched.then_some(LaunchRoute::Engine);
         }
         SuperWeaponKind::LightningStorm => {
-            super::lightning_storm::launch(
+            let storm_cap = super::effective_concurrent_storm_cap(sim, rules);
+            super::lightning_storm::launch_with_cap(
                 sim.playfield_bounds(),
                 sim.playfield_size_height(),
                 &sim.interner,
@@ -1313,6 +1450,7 @@ fn launch(
                 owner,
                 sw_type_id,
                 (rx, ry),
+                storm_cap,
             );
         }
         SuperWeaponKind::IronCurtain => {
@@ -1513,6 +1651,7 @@ fn launch(
             );
         }
         SuperWeaponKind::PsychicDominator => {
+            let dominator_cap = super::effective_concurrent_dominator_cap(sim, rules);
             super::psychic_dominator::launch(
                 sim.object_placement_scope_depth(),
                 &mut sim.substrate,
@@ -1541,6 +1680,7 @@ fn launch(
                 owner,
                 sw_type_id,
                 (rx, ry),
+                dominator_cap,
             );
         }
         SuperWeaponKind::SpyPlane => {
@@ -1583,6 +1723,7 @@ fn launch(
                 owner,
                 sw,
                 (rx, ry),
+                ignore_range,
             ) else {
                 return None;
             };
@@ -1764,6 +1905,7 @@ fn launch(
                 sw,
                 (rx, ry),
                 overlay_registry.is_some(),
+                ignore_range,
             ) {
                 while super::emp_pulse::step_launch(
                     &mut sim.substrate,

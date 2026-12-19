@@ -247,6 +247,24 @@ impl Language {
 }
 
 /// `vera20k.<tag>.<suffix>` from the first of `dirs` that has it, else the
+/// Maximum byte size accepted for an external language or companion file (16 MiB).
+const MAX_I18N_FILE_BYTES: usize = 16 * 1024 * 1024;
+
+fn read_bounded_i18n_bytes(path: &Path) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let file = std::fs::File::open(path)?;
+    let mut bytes = Vec::new();
+    file.take((MAX_I18N_FILE_BYTES as u64).saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_I18N_FILE_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("file exceeds {MAX_I18N_FILE_BYTES}-byte i18n limit"),
+        ));
+    }
+    Ok(bytes)
+}
+
 /// copy compiled into VERA.
 fn companion(
     tag: &str,
@@ -256,7 +274,7 @@ fn companion(
 ) -> Option<Arc<[u8]>> {
     let file = format!("vera20k.{tag}.{suffix}");
     dirs.iter()
-        .find_map(|dir| std::fs::read(dir.join(&file)).ok())
+        .find_map(|dir| read_bounded_i18n_bytes(&dir.join(&file)).ok())
         .map(Arc::from)
         .or_else(|| {
             shipped
@@ -579,7 +597,7 @@ fn languages_from(installed_dir: Option<&Path>, settings_dir: Option<&Path>) -> 
 
 /// A language file's text, or `None` and a warning in the log.
 fn read_language_file(path: &Path) -> Option<String> {
-    match std::fs::read(path).map(String::from_utf8) {
+    match read_bounded_i18n_bytes(path).map(String::from_utf8) {
         Ok(Ok(text)) => Some(text),
         Ok(Err(_)) => {
             log::warn!("{} is not UTF-8 text; skipped", path.display());

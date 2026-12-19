@@ -11,8 +11,8 @@
 //! and are rejected: a module declares each section in one place.
 
 pub use vera20k_wasm_ext_abi::sections::{
-    ACTIONS, DELIVERY, Delivery, MAX_NOTIFY_NAMES, MAX_VARS, NOTIFY, VARS, VarDecl, VarScope,
-    Visibility, notify_collision, notify_id,
+    ACTIONS, DELIVERY, Delivery, MAX_ACTIONS, MAX_NOTIFY_NAMES, MAX_VARS, NOTIFY, VARS, VarDecl,
+    VarScope, Visibility, notify_collision, notify_id,
 };
 
 /// What a module's custom sections declare.
@@ -202,11 +202,15 @@ fn parse_actions(data: &[u8]) -> Result<Vec<(String, i32)>, String> {
     let mut reader = Reader { data, at: 0 };
     reader.format()?;
     let count = u32::from_le_bytes(reader.array()?);
-    let mut actions: Vec<(String, i32)> = Vec::new();
+    if count as usize > MAX_ACTIONS {
+        return Err(format!("declares {count} actions, limit {MAX_ACTIONS}"));
+    }
+    let mut actions: Vec<(String, i32)> = Vec::with_capacity(count as usize);
+    let mut seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     for _ in 0..count {
         let name = reader.name()?;
         let key = i32::from_le_bytes(reader.array()?);
-        if actions.iter().any(|(n, _)| n.eq_ignore_ascii_case(&name)) {
+        if !seen.insert(name.to_ascii_lowercase()) {
             return Err(format!("duplicate name {name}"));
         }
         actions.push((name, key));

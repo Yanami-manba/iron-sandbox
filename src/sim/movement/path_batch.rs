@@ -487,6 +487,33 @@ pub(crate) mod group_pace;
 #[path = "vehicle_files.rs"]
 mod vehicle_files;
 
+/// Live-entity threshold above which deterministic blocked-unit exponential
+/// backoff activates in [`PathBatch`]. Below this threshold small skirmishes
+/// and unit fixtures run completely unmodified.
+const JAM_BACKOFF_ENTITY_THRESHOLD: usize = 128;
+/// Base cooldown (in ticks) for consecutive jammed/surrounded repath backoff
+/// (`JAM_BACKOFF_BASE_TICKS << streak.min(4)`, capped at `JAM_BACKOFF_MAX_TICKS`).
+const JAM_BACKOFF_BASE_TICKS: u32 = 6;
+/// Maximum exponential backoff cooldown (in ticks) for a boxed-in/jammed unit.
+const JAM_BACKOFF_MAX_TICKS: u32 = 96;
+
+/// Per-unit deterministic exponential backoff state for blocked/surrounded units
+/// that cannot leave their current cell toward their current goal cell.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+struct JamBackoff {
+    cell: (u16, u16),
+    goal_cell: (u16, u16),
+    streak: u8,
+    next_allowed_frame: u32,
+}
+
+impl JamBackoff {
+    fn next_cooldown(id: u64, streak: u8) -> u32 {
+        let base = (JAM_BACKOFF_BASE_TICKS << u32::from(streak.min(4))).min(JAM_BACKOFF_MAX_TICKS);
+        base.saturating_add((id as u32) & 7)
+    }
+}
+
 /// The path searches waiting for the next frame, and this frame's answers.
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct PathBatch {
@@ -499,6 +526,10 @@ pub struct PathBatch {
     /// answer, the order must survive across ticks and save/load.
     #[serde(default)]
     files: BTreeMap<u64, vehicle_files::Entry>,
+    /// Deterministic exponential backoff for surrounded/jammed units in
+    /// high-load battles so boxed-in units do not spam A* every tick.
+    #[serde(default)]
+    jam_backoff: BTreeMap<u64, JamBackoff>,
     /// Foots whose request waited this frame, and which request each repeats.
     pending: Vec<(u64, WaitingRequest)>,
     /// The urgency of each code-2 re-path the last pass left out, which the
@@ -582,6 +613,10 @@ impl std::hash::Hash for PathBatch {
         if !self.arrivals.is_empty() {
             b"formation-arrivals".hash(hasher);
             self.arrivals.hash(hasher);
+        }
+        if !self.jam_backoff.is_empty() {
+            b"jam-backoff".hash(hasher);
+            self.jam_backoff.hash(hasher);
         }
     }
 }
@@ -859,6 +894,179 @@ fn no_queue_destination(actor: &GameEntity) -> Option<DriveCoord> {
         LocomotorKind::Drive | LocomotorKind::Ship => super::track_path::track_destination(actor),
         _ => None,
     }
+}
+
+/// Resolve a Foot's current `(cell, goal_cell)` pair for jam-backoff tracking.
+fn foot_cell_and_goal(
+    foot: &GameEntity,
+    request: WaitingRequest,
+    terrain: Option<&ResolvedTerrainGrid>,
+) -> Option<((u16, u16), (u16, u16))> {
+    let destination = match request {
+        WaitingRequest::Code2Ladder { .. } => code2_ladder_destination(foot),
+        WaitingRequest::NoQueue
+        | WaitingRequest::RetryRecursion
+        | WaitingRequest::StraightReentry { .. } => no_queue_destination(foot),
+    }?;
+    let (start, goal) = super::movement_tick::core_search_cells(foot, destination, terrain);
+    Some((start, goal))
+}
+
+/// High-load per-pass pathfinding caps used when `entities >= 256` and
+/// `waiting >= 32` so mass traffic jams do not burn 50,000+ A* expansions/tick.
+const HIGH_LOAD_ENTITY_CAP_THRESHOLD: usize = 256;
+const HIGH_LOAD_WAITING_THRESHOLD: usize = 32;
+const HIGH_LOAD_SEARCHES_PER_PASS: usize = 48;
+const HIGH_LOAD_REPATH_BOUNDS: RepathBounds = RepathBounds {
+    limit: 1024,
+    limit_from: 4,
+    pass: [4096, 8192],
+};
+
+/// True when a ground Foot's 3-cell forward cone toward `goal_cell` is
+/// completely plugged by impassable terrain or friendly/allied blockers.
+fn is_forward_cone_blocked_by_friendlies(
+    foot: &GameEntity,
+    goal_cell: (u16, u16),
+    entities: &EntityStore,
+    occupancy: &OccupancyGrid,
+    grid: &PathGrid,
+    interner: &StringInterner,
+    alliances: &HouseAlliances,
+) -> bool {
+    if foot.on_bridge() {
+        return false;
+    }
+    let rx = i32::from(foot.position.rx());
+    let ry = i32::from(foot.position.ry());
+    let dx = (i32::from(goal_cell.0) - rx).signum();
+    let dy = (i32::from(goal_cell.1) - ry).signum();
+    if dx == 0 && dy == 0 {
+        return false;
+    }
+    // Primary step toward goal plus its two flanking 45-degree neighbors.
+    let offsets: [(i32, i32); 3] = if dx != 0 && dy != 0 {
+        [(dx, dy), (dx, 0), (0, dy)]
+    } else if dx != 0 {
+        [(dx, 0), (dx, -1), (dx, 1)]
+    } else {
+        [(0, dy), (-1, dy), (1, dy)]
+    };
+    let owner = foot.owner();
+    let is_infantry = foot.category() == EntityCategory::Infantry;
+    let w = i32::from(grid.width());
+    let h = i32::from(grid.height());
+    for (ox, oy) in offsets {
+        let nx = rx + ox;
+        let ny = ry + oy;
+        if nx < 0 || ny < 0 || nx >= w || ny >= h {
+            continue;
+        }
+        let (ux, uy) = (nx as u16, ny as u16);
+        if !grid.is_walkable(ux, uy) {
+            continue;
+        }
+        let blocked = occupancy.get(ux, uy).is_some_and(|occ| {
+            occ.iter_layer(super::locomotor::MovementLayer::Ground)
+                .any(|member| {
+                    let Some((_, other)) =
+                        entities.get_with_slot_hint(member.slot, member.entity_id)
+                    else {
+                        return false;
+                    };
+                    let blocks_category = if is_infantry {
+                        matches!(
+                            other.category(),
+                            EntityCategory::Unit | EntityCategory::Structure | EntityCategory::Infantry
+                        )
+                    } else {
+                        matches!(
+                            other.category(),
+                            EntityCategory::Unit | EntityCategory::Structure
+                        )
+                    };
+                    blocks_category
+                        && combat_weapon::is_ally_by_object(
+                            Some(alliances),
+                            interner,
+                            owner,
+                            other.owner(),
+                        )
+                })
+        });
+        if !blocked {
+            return false;
+        }
+    }
+    true
+}
+
+/// True when a ground-layer vehicle (`Drive` / `Mech`) is completely boxed in
+/// on all 8 adjacent cells by impassable terrain or friendly/allied vehicles
+/// and structures. Such a unit cannot step out of its cell on this tick, so
+/// running a multi-thousand-node A* search is strictly wasted work.
+fn is_surrounded_ground_vehicle(
+    foot: &GameEntity,
+    entities: &EntityStore,
+    occupancy: &OccupancyGrid,
+    grid: &PathGrid,
+    interner: &StringInterner,
+    alliances: &HouseAlliances,
+) -> bool {
+    if foot.category() != EntityCategory::Unit || foot.on_bridge() {
+        return false;
+    }
+    let Some(loco) = foot.locomotor.as_ref() else {
+        return false;
+    };
+    if !matches!(loco.active_kind(), LocomotorKind::Drive | LocomotorKind::Mech) {
+        return false;
+    }
+    let rx = foot.position.rx();
+    let ry = foot.position.ry();
+    let owner = foot.owner();
+    let w = grid.width();
+    let h = grid.height();
+    for dy in -1i32..=1 {
+        for dx in -1i32..=1 {
+            if dx == 0 && dy == 0 {
+                continue;
+            }
+            let nx = i32::from(rx) + dx;
+            let ny = i32::from(ry) + dy;
+            if nx < 0 || ny < 0 || nx >= i32::from(w) || ny >= i32::from(h) {
+                continue;
+            }
+            let (ux, uy) = (nx as u16, ny as u16);
+            if !grid.is_walkable(ux, uy) {
+                continue;
+            }
+            let blocked_by_friendly = occupancy
+                .get(ux, uy)
+                .is_some_and(|occ| {
+                    occ.iter_layer(super::locomotor::MovementLayer::Ground).any(|member| {
+                        let Some((_, other)) =
+                            entities.get_with_slot_hint(member.slot, member.entity_id)
+                        else {
+                            return false;
+                        };
+                        matches!(
+                            other.category(),
+                            EntityCategory::Unit | EntityCategory::Structure
+                        ) && combat_weapon::is_ally_by_object(
+                            Some(alliances),
+                            interner,
+                            owner,
+                            other.owner(),
+                        )
+                    })
+                });
+            if !blocked_by_friendly {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 /// Whether `foot`'s `request` heads for the cell the Foot stands in: its
@@ -1301,6 +1509,7 @@ impl Simulation {
             &self.interner,
             &self.houses,
             self.map.path_grid.as_deref(),
+            Some(&self.debug_tools),
             frame,
             rules,
         );
@@ -1351,14 +1560,120 @@ impl Simulation {
             }
         });
         let waiting = pending.len();
+        let high_load_jam = self.substrate.entities.len() >= JAM_BACKOFF_ENTITY_THRESHOLD;
+        let mass_jam_cap = self.substrate.entities.len() >= HIGH_LOAD_ENTITY_CAP_THRESHOLD
+            && waiting >= HIGH_LOAD_WAITING_THRESHOLD;
+        let terrain_ref = self.map.resolved_terrain.as_ref();
+        if !batch.jam_backoff.is_empty() {
+            batch.jam_backoff.retain(|&id, entry| {
+                if frame >= entry.next_allowed_frame.saturating_add(JAM_BACKOFF_MAX_TICKS) {
+                    return false;
+                }
+                self.substrate.entities.get(id).is_some_and(|actor| {
+                    (actor.position.rx(), actor.position.ry()) == entry.cell
+                })
+            });
+        }
         let mut repath_turns: [Vec<(u64, WaitingRequest)>; 2] = Default::default();
         let mut others = Vec::new();
+        let mut backoff_arms: Vec<(u64, i32)> = Vec::new();
+        let grid_ref = self.map.path_grid.as_deref();
         for entry in pending.drain(..) {
-            match entry.1.repath_turn() {
+            let (id, request) = entry;
+            if high_load_jam
+                && let Some(actor) = self.substrate.entities.get(id)
+                && let Some((cell, goal_cell)) = foot_cell_and_goal(actor, request, terrain_ref)
+            {
+                if let Some(&existing) = batch.jam_backoff.get(&id)
+                    && existing.cell == cell
+                    && existing.goal_cell == goal_cell
+                    && frame < existing.next_allowed_frame
+                {
+                    let remaining = existing.next_allowed_frame.saturating_sub(frame).max(1) as i32;
+                    backoff_arms.push((id, remaining));
+                    continue;
+                }
+                let prev_streak = batch
+                    .jam_backoff
+                    .get(&id)
+                    .filter(|e| e.cell == cell && e.goal_cell == goal_cell)
+                    .map_or(0, |e| e.streak);
+                let surrounded_all = grid_ref.is_some_and(|grid| {
+                    is_surrounded_ground_vehicle(
+                        actor,
+                        &self.substrate.entities,
+                        &self.substrate.occupancy,
+                        grid,
+                        &self.interner,
+                        &self.house_alliances,
+                    )
+                });
+                let cone_blocked = !surrounded_all
+                    && prev_streak < 4
+                    && mass_jam_cap
+                    && matches!(
+                        request,
+                        WaitingRequest::Code2Ladder { .. } | WaitingRequest::NoQueue
+                    )
+                    && grid_ref.is_some_and(|grid| {
+                        is_forward_cone_blocked_by_friendlies(
+                            actor,
+                            goal_cell,
+                            &self.substrate.entities,
+                            &self.substrate.occupancy,
+                            grid,
+                            &self.interner,
+                            &self.house_alliances,
+                        )
+                    });
+                if surrounded_all || cone_blocked {
+                    let streak = prev_streak.saturating_add(1).min(6);
+                    let cooldown = JamBackoff::next_cooldown(id, streak);
+                    batch.jam_backoff.insert(
+                        id,
+                        JamBackoff {
+                            cell,
+                            goal_cell,
+                            streak,
+                            next_allowed_frame: frame.saturating_add(cooldown),
+                        },
+                    );
+                    backoff_arms.push((id, cooldown as i32));
+                    continue;
+                }
+                if prev_streak >= 4 {
+                    batch.jam_backoff.remove(&id);
+                }
+            }
+            match request.repath_turn() {
                 Some(turn) => repath_turns[turn].push(entry),
                 None => others.push(entry),
             }
         }
+        for (id, cooldown) in backoff_arms {
+            if let Some(foot) = self.substrate.entities.get_mut(id) {
+                foot.navigation
+                    .path_runtime_mut()
+                    .start_movement(frame, cooldown);
+            }
+        }
+        let per_turn_limit = if mass_jam_cap {
+            HIGH_LOAD_SEARCHES_PER_PASS
+        } else {
+            SEARCHES_PER_PASS
+        };
+        let effective_bounds = if mass_jam_cap {
+            RepathBounds {
+                limit: bounds.limit.min(HIGH_LOAD_REPATH_BOUNDS.limit),
+                limit_from: bounds.limit_from.min(HIGH_LOAD_REPATH_BOUNDS.limit_from),
+                pass: [
+                    bounds.pass[0].min(HIGH_LOAD_REPATH_BOUNDS.pass[0]),
+                    bounds.pass[1].min(HIGH_LOAD_REPATH_BOUNDS.pass[1]),
+                ],
+            }
+        } else {
+            bounds
+        };
         // The code-2 re-paths this pass leaves out keep their urgencies.
         let mut turn = Vec::new();
         let mut repaths = [0; 2];
@@ -1367,7 +1682,7 @@ impl Simulation {
             .zip(&mut batch.next_repath)
             .zip(repath_turns)
         {
-            let (taken, left_out) = take_turn(taken, next, SEARCHES_PER_PASS);
+            let (taken, left_out) = take_turn(taken, next, per_turn_limit);
             batch
                 .left_out_code2
                 .extend(left_out.iter().filter_map(code2_urgency));
@@ -1375,19 +1690,25 @@ impl Simulation {
             turn.extend(taken);
         }
         // The recursions it leaves out stay recursions.
-        let (others, left_out) = take_turn(others, &mut batch.next_turn, SEARCHES_PER_PASS);
+        let (others, left_out) = take_turn(others, &mut batch.next_turn, per_turn_limit);
         batch.left_out_recursions = left_out
             .into_iter()
             .filter(|&(_, request)| request.is_recursion())
             .collect();
         turn.extend(others);
         let searched = turn.len();
+        if turn.is_empty() {
+            batch
+                .stats
+                .finish(started.elapsed(), waiting, 0, 0, 0, 0, [0; 2], 0);
+            return None;
+        }
         let (turns, expanded, repaths_made, largest_search, beside) =
             match path_grid_snapshot(&self.map.path_grid) {
                 Some(grid)
                     if self.map.overlay_grid.is_some() && self.map.resolved_terrain.is_some() =>
                 {
-                    self.search_batch(&turn, repaths, bounds, rules, &grid, beside)
+                    self.search_batch(&turn, repaths, effective_bounds, rules, &grid, beside)
                 }
                 _ => (Vec::new(), 0, [0; 2], 0, None),
             };
@@ -1398,6 +1719,65 @@ impl Simulation {
         for (id, request) in turn {
             match turns.next().unwrap_or(Turn::Searched(None)) {
                 Turn::Searched(answer) => {
+                    let succeeded = answer
+                        .as_ref()
+                        .is_some_and(|route| route.found.as_ref().is_ok_and(|s| !s.is_empty()));
+                    let failed = answer.as_ref().is_some_and(|route| route.found.is_err());
+                    if high_load_jam {
+                        if failed {
+                            if let Some(foot) = self.substrate.entities.get(id)
+                                && let Some((cell, goal_cell)) =
+                                    foot_cell_and_goal(foot, request, self.map.resolved_terrain.as_ref())
+                            {
+                                let prev_streak = batch
+                                    .jam_backoff
+                                    .get(&id)
+                                    .filter(|e| e.cell == cell && e.goal_cell == goal_cell)
+                                    .map_or(0, |e| e.streak);
+                                let streak = prev_streak.saturating_add(1).min(6);
+                                let cooldown = JamBackoff::next_cooldown(id, streak);
+                                batch.jam_backoff.insert(
+                                    id,
+                                    JamBackoff {
+                                        cell,
+                                        goal_cell,
+                                        streak,
+                                        next_allowed_frame: frame.saturating_add(cooldown),
+                                    },
+                                );
+                            }
+                        } else if succeeded {
+                            if matches!(request, WaitingRequest::Code2Ladder { .. })
+                                && waiting >= 32
+                                && let Some(foot) = self.substrate.entities.get(id)
+                                && let Some((cell, goal_cell)) =
+                                    foot_cell_and_goal(foot, request, self.map.resolved_terrain.as_ref())
+                            {
+                                let prev = batch
+                                    .jam_backoff
+                                    .get(&id)
+                                    .filter(|e| e.cell == cell && e.goal_cell == goal_cell)
+                                    .copied();
+                                let streak = prev.map_or(0, |e| e.streak.saturating_add(1).min(5));
+                                let cooldown = if prev.is_some() {
+                                    JamBackoff::next_cooldown(id, streak)
+                                } else {
+                                    0
+                                };
+                                batch.jam_backoff.insert(
+                                    id,
+                                    JamBackoff {
+                                        cell,
+                                        goal_cell,
+                                        streak,
+                                        next_allowed_frame: frame.saturating_add(cooldown),
+                                    },
+                                );
+                            } else {
+                                batch.jam_backoff.remove(&id);
+                            }
+                        }
+                    }
                     if request == WaitingRequest::NoQueue
                         && let Some(route) = &answer
                         && let Some(files) = route.files
@@ -1431,10 +1811,39 @@ impl Simulation {
                 // frames its ladder asks urgency 1; see the module docs.
                 Turn::Capped => {
                     capped += 1;
+                    let mut backoff_cooldown = None;
+                    if high_load_jam
+                        && let Some(foot) = self.substrate.entities.get(id)
+                        && let Some((cell, goal_cell)) =
+                            foot_cell_and_goal(foot, request, self.map.resolved_terrain.as_ref())
+                    {
+                        let prev_streak = batch
+                            .jam_backoff
+                            .get(&id)
+                            .filter(|e| e.cell == cell && e.goal_cell == goal_cell)
+                            .map_or(0, |e| e.streak);
+                        let streak = prev_streak.saturating_add(1).min(6);
+                        let cooldown = JamBackoff::next_cooldown(id, streak);
+                        batch.jam_backoff.insert(
+                            id,
+                            JamBackoff {
+                                cell,
+                                goal_cell,
+                                streak,
+                                next_allowed_frame: frame.saturating_add(cooldown),
+                            },
+                        );
+                        backoff_cooldown = Some(cooldown as i32);
+                    }
                     if let Some(foot) = self.substrate.entities.get_mut(id) {
                         foot.navigation
                             .path_runtime_mut()
                             .start_blocked(frame, rules.general.blockage_path_delay_ticks);
+                        if let Some(cooldown) = backoff_cooldown {
+                            foot.navigation
+                                .path_runtime_mut()
+                                .start_movement(frame, cooldown);
+                        }
                     }
                 }
                 // No slot: the Foot's requests this frame register again,
@@ -1446,6 +1855,14 @@ impl Simulation {
                         && !std::mem::replace(&mut cut[index], true)
                     {
                         batch.next_repath[index] = id;
+                    }
+                    if mass_jam_cap
+                        && let Some(foot) = self.substrate.entities.get_mut(id)
+                    {
+                        let stagger = 4 + ((id as i32) & 7);
+                        foot.navigation
+                            .path_runtime_mut()
+                            .start_movement(frame, stagger);
                     }
                 }
             }

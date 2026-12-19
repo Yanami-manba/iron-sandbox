@@ -339,6 +339,7 @@ impl Simulation {
                 constructor,
             ) {
                 Ok(_) => {}
+                Err(AnimSpawnError::Throttled) => {}
                 Err(error) => log::warn!("trailer animation not spawned: {error}"),
             }
             let Some(reread) = self.anim(id).map(AnimGates::of) else {

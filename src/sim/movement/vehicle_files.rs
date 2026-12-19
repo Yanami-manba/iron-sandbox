@@ -226,6 +226,8 @@ impl PathBatch {
         entities: &EntityStore,
         occupancy: &super::OccupancyGrid,
         speeds: crate::sim::movement::SpeedRules<'_>,
+        debug_tools: Option<&crate::sim::world::gated::DebugTools>,
+        frame: u32,
     ) -> i32 {
         use crate::sim::movement::{ground_pose, locomotor::MovementLayer};
         if self.files.is_empty() || budget <= 7 {
@@ -275,7 +277,13 @@ impl PathBatch {
                 if gap < 0 || ((u - x) * dy - (v - y) * dx).abs() > 100 {
                     continue;
                 }
-                return following_budget(budget, speeds.owner_current_speed(leader), gap);
+                let leader_speed = crate::sim::movement::foot_speed::apply_trainer_refit_speed(
+                    speeds.owner_current_speed(leader),
+                    debug_tools,
+                    peer.entity_id,
+                    frame,
+                );
+                return following_budget(budget, leader_speed, gap);
             }
         }
         budget

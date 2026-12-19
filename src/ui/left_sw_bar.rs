@@ -217,8 +217,8 @@ pub fn compute_layout(inputs: &LeftSwBarInputs<'_>) -> LeftSwBarLayout {
     // Collapsed edge pill on the tactical viewport's left margin.
     let panel_x = (inputs.safe_left_x.max(0.0) + 4.0 * ui_scale).round();
     if !inputs.expanded {
-        let pill_w = (124.0 * ui_scale).max(inputs.min_pill_width).round();
-        let pill_h = (26.0 * ui_scale).round();
+        let pill_w = (48.0 * ui_scale).max(inputs.min_pill_width).round();
+        let pill_h = (22.0 * ui_scale).round();
         let pill_y = (safe_top + (safe_h - pill_h) * 0.5)
             .clamp(safe_top, (safe_bottom - pill_h).max(safe_top));
         return LeftSwBarLayout {

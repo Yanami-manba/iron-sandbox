@@ -4,7 +4,7 @@
 
 This document covers the design, INI syntax, Phobos and stock trigger integration, and phased implementation plan (`Phase 0 – Phase 6`, steps `B01–B20`) for VERA20k's native Behavior and Rule Engine. It solves two problems: letting mods compose timed effects, event triggers, recorders, and parameter overrides through INI rules, and extending trigger hosts beyond single objects to the world, houses, map regions, and object groups.
 
-In current `main`, the related code sits in two places: Phobos `AttachEffect` lives in [rules/attach_effect.rs](../../src/rules/attach_effect.rs) (`1,644` lines), [sim/attach_effect.rs](../../src/sim/attach_effect.rs) (`6,087` lines), and [game_entity/attach_effect.rs](../../src/sim/game_entity/attach_effect.rs) (`1,095` lines), referenced by `59` files across `src/` (`43` production files); stock and Ares map triggers live in [trigger_runtime.rs](../../src/sim/trigger_runtime.rs) (`6,508` lines). Rules and constraints come from [AGENTS.md](../../AGENTS.md), [Networking.md](Networking.md), [wasm.md](wasm.md), [capabilities.md](capabilities.md), and [architecture_guards.rs](../../src/architecture_guards/mod.rs).
+In current `main`, the related code sits in two places: Phobos `AttachEffect` lives in [rules/attach_effect.rs](../../src/rules/attach_effect.rs) (`1,644` lines), [sim/attach_effect.rs](../../src/sim/attach_effect.rs) (`6,087` lines), and [game_entity/attach_effect.rs](../../src/sim/game_entity/attach_effect.rs) (`1,095` lines), referenced by `59` files across `src/` (`43` production files); stock and Ares map triggers live in [trigger_runtime.rs](../../src/sim/trigger_runtime.rs) (`6,508` lines). Rules and constraints come from [CONTRIBUTING.md](../../CONTRIBUTING.md), [Networking.md](Networking.md), [wasm.md](wasm.md), [capabilities.md](capabilities.md), and [architecture_guards.rs](../../src/architecture_guards/mod.rs).
 
 ---
 
@@ -625,6 +625,6 @@ Measured via [sim-bench.rs](../../src/bin/sim-bench.rs) with fixed seeds:
 
 ### 7.3 Development Workflow
 
-1. Branch small slices from fetched `origin/main`, following [AGENTS.md](../../AGENTS.md): write 1–3 failing regression tests before implementing each slice.
+1. Branch small slices from fetched `origin/main`, following [CONTRIBUTING.md](../../CONTRIBUTING.md): write 1–3 failing regression tests before implementing each slice.
 2. Run Cargo only via `python -m tools.cargo_run -- <args>`, and register new test modules with `python -m tools.group_tests tag` in [Cargo.toml](../../src/Cargo.toml).
 3. Verify [snapshot-layout.rs](../../src/bin/snapshot-layout.rs) on snapshot edits, run `--release` `sim-bench` before/after on hot-path edits, and run retail checks with `VERA20K_REQUIRE_RETAIL_INI=1` and `VERA20K_REQUIRE_RETAIL_ASSETS=1` with zero `SKIPPED`.

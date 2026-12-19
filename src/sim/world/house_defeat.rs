@@ -706,6 +706,13 @@ fn house_holds_nothing(
         base_units,
         build_refinery_2,
         |category| {
+            // Fast-path O(1) short-circuit: a house with zero owned entities of
+            // `category` cannot have any live or parasitized member in the Foot
+            // registry, skipping the full O(N) Foot-registry walk for empty/script
+            // houses on every tick.
+            if entities.owned_ids(owner, category).is_empty() {
+                return false;
+            }
             // Native scans Unit/Infantry/Aircraft arrays without mutations.
             // The existing Foot registry has the same candidate set; its
             // different inter-class order cannot change this pure boolean.
@@ -774,7 +781,9 @@ fn mplayer_defeated(
     if session.rule_policy().permits_paranoid_reactions()
         && rules.general.paranoid
         && houses.get(&owner).is_some_and(|house| {
-            house.current_iq() == rules.general.max_iq_levels && !house.is_human()
+            house.current_iq() == rules.general.max_iq_levels
+                && !house.is_human()
+                && !house.is_paranoid_exempt()
         })
     {
         computer_paranoid(

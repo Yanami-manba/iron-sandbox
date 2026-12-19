@@ -85,7 +85,6 @@ PYTHON_TOOL_EXACT_PATHS = frozenset({
 
 PYTHON_TOOL_PREFIXES = (
     'tools/',
-    '.agents/skills/',
 )
 
 # Files that affect whole-crate behavior rather than one narrow test group.

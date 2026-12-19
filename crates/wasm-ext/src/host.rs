@@ -43,6 +43,9 @@ pub(crate) struct Ctx {
     pub client_init: bool,
     /// Client modules: `client_random`'s xorshift64 state, never 0.
     pub rng: u64,
+    /// Desktop Wasmtime runtime resource ceiling (defense-in-depth alongside load checks).
+    #[cfg(not(any(target_os = "wasi", target_os = "horizon", target_arch = "wasm32")))]
+    pub store_limits: wasmtime::StoreLimits,
 }
 
 // SAFETY: `host` and `client` are non-null only inside a module call, which
@@ -54,7 +57,9 @@ unsafe impl Send for Ctx {}
 unsafe impl Sync for Ctx {}
 
 impl Ctx {
-    pub fn new(sections: Arc<Sections>) -> Self {
+    pub fn new(sections: Arc<Sections>, memory_bytes: usize) -> Self {
+        #[cfg(any(target_os = "wasi", target_os = "horizon", target_arch = "wasm32"))]
+        let _ = memory_bytes;
         Self {
             host: None,
             client: None,
@@ -64,6 +69,14 @@ impl Ctx {
             budget: 0,
             client_init: false,
             rng: 1,
+            #[cfg(not(any(target_os = "wasi", target_os = "horizon", target_arch = "wasm32")))]
+            store_limits: wasmtime::StoreLimitsBuilder::new()
+                .memory_size(memory_bytes)
+                .table_elements(crate::module::MAX_TABLE_ELEMENTS as usize)
+                .tables(crate::module::MAX_TABLES)
+                .memories(1)
+                .instances(1)
+                .build(),
         }
     }
 }

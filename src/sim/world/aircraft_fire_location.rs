@@ -14,6 +14,7 @@ use crate::sim::cell_rect::PlayfieldBounds;
 use crate::sim::combat::combat_weapon;
 use crate::sim::components::{DriveCoord, NavTargetRef};
 use crate::sim::entity_store::EntityStore;
+use crate::sim::houses::Houses;
 use crate::sim::intern::StringInterner;
 use crate::sim::movement::{ground_pose, target_cell_coord};
 use crate::sim::occupancy::OccupancyGrid;
@@ -184,10 +185,88 @@ pub(crate) fn aircraft_find_fire_location(
     target: Option<NavTargetRef>,
     rules: &RuleSet,
 ) -> Option<NavTargetRef> {
+    aircraft_find_fire_location_inner(
+        playfield_bounds,
+        occupancy,
+        entities,
+        voxel_anims,
+        interner,
+        terrain_objects,
+        session,
+        rng,
+        fog,
+        terrain,
+        None,
+        id,
+        target,
+        rules,
+    )
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "world owner slices for single-player AI shroud and airborne hover firing-slot search"
+)]
+pub(crate) fn aircraft_find_fire_location_for_attack(
+    playfield_bounds: Option<PlayfieldBounds>,
+    occupancy: &OccupancyGrid,
+    entities: &EntityStore,
+    voxel_anims: &VoxelAnimStore,
+    interner: &StringInterner,
+    terrain_objects: &TerrainObjectStore,
+    session: &ScenarioSession,
+    rng: &mut SimRng,
+    fog: &FogState,
+    terrain: Option<&crate::map::resolved_terrain::ResolvedTerrainGrid>,
+    houses: &Houses,
+    id: u64,
+    target: Option<NavTargetRef>,
+    rules: &RuleSet,
+) -> Option<NavTargetRef> {
+    aircraft_find_fire_location_inner(
+        playfield_bounds,
+        occupancy,
+        entities,
+        voxel_anims,
+        interner,
+        terrain_objects,
+        session,
+        rng,
+        fog,
+        terrain,
+        Some(houses),
+        id,
+        target,
+        rules,
+    )
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "shared fire-location search across direct oracle calls and live attack dispatch"
+)]
+fn aircraft_find_fire_location_inner(
+    playfield_bounds: Option<PlayfieldBounds>,
+    occupancy: &OccupancyGrid,
+    entities: &EntityStore,
+    voxel_anims: &VoxelAnimStore,
+    interner: &StringInterner,
+    terrain_objects: &TerrainObjectStore,
+    session: &ScenarioSession,
+    rng: &mut SimRng,
+    fog: &FogState,
+    terrain: Option<&crate::map::resolved_terrain::ResolvedTerrainGrid>,
+    houses: Option<&Houses>,
+    id: u64,
+    target: Option<NavTargetRef>,
+    rules: &RuleSet,
+) -> Option<NavTargetRef> {
     let target = target?;
     let entity = entities.get(id)?;
     let object = interner.object_type(entity.type_ref(), rules)?;
-    if combat_weapon::aircraft_strafes(rules, object, entity.veterancy.rank()) {
+    if object.missile_spawn
+        || combat_weapon::aircraft_strafes(rules, object, entity.veterancy.rank())
+    {
         return Some(target);
     }
     let range = combat_weapon::weapon_range(entity, object, 0, entities, rules, interner);
@@ -208,9 +287,49 @@ pub(crate) fn aircraft_find_fire_location(
         .and_then(|d| fire_location_center(entities, voxel_anims, terrain_objects, terrain, d))
         .filter(|c| *c != (DriveCoord { x: 0, y: 0, z: 0 }))
         .unwrap_or_else(|| ground_pose::object_get_coords(entity, terrain));
-    let check_shroud = session.uses_local_player_shroud() && !entity.is_mission_only();
+    let policy = session.rule_policy();
+    let sp_owner_house = houses
+        .filter(|_| !session.execution_topology().is_lockstep())
+        .and_then(|h| h.get(&entity.owner()));
+    let sp_attack_mode = sp_owner_house.is_some();
+    let owner_checks_shroud = sp_owner_house.is_none_or(|h| h.is_controlled_by_human(policy));
+    let check_shroud =
+        owner_checks_shroud && session.uses_local_player_shroud() && !entity.is_mission_only();
+    let shroud_blocks = |cell: (i16, i16)| -> bool {
+        if !check_shroud {
+            return false;
+        }
+        let resolved = terrain.map_or(cell, |t| t.native_cell_coord(t.native_cell_identity(cell)));
+        !session.current_house().is_some_and(|viewer| {
+            fog.is_ground_open(viewer, resolved.0 as u16, resolved.1 as u16)
+        })
+    };
+    let pick_selected = |best: (i16, i16), previous: Option<(i16, i16)>, rng: &mut SimRng| {
+        let selected = if rng.next_range_i32_inclusive(0, 99) < 50 {
+            best
+        } else {
+            previous.unwrap_or(best)
+        };
+        let resolved = terrain.map_or(selected, |t| {
+            t.native_cell_coord(t.native_cell_identity(selected))
+        });
+        NavTargetRef::cell(resolved.0 as u16, resolved.1 as u16)
+    };
     let mut claims = None;
-    let mut radius = range.wrapping_sub(256);
+    let eff_range = if !sp_attack_mode {
+        range
+    } else if range == -512 {
+        32 * 256
+    } else if range <= 0 {
+        0
+    } else {
+        range.min(256 * 256)
+    };
+    let mut radius = if sp_attack_mode {
+        eff_range.saturating_sub(256)
+    } else {
+        range.wrapping_sub(256)
+    };
     while radius > 256 {
         let mut best: Option<((i16, i16), i32)> = None;
         let mut previous = None;
@@ -228,16 +347,10 @@ pub(crate) fn aircraft_find_fire_location(
             ) {
                 continue;
             }
-            if check_shroud {
-                let resolved =
-                    terrain.map_or(cell, |t| t.native_cell_coord(t.native_cell_identity(cell)));
-                if !session.current_house().is_some_and(|viewer| {
-                    fog.is_ground_open(viewer, resolved.0 as u16, resolved.1 as u16)
-                }) {
-                    continue;
-                }
+            if shroud_blocks(cell) {
+                continue;
             }
-            if !aircraft_cell_free_for_landing(
+            if !aircraft_cell_free_for_landing_or_sky_attack(
                 playfield_bounds,
                 occupancy,
                 entities,
@@ -246,6 +359,7 @@ pub(crate) fn aircraft_find_fire_location(
                 id,
                 cell,
                 true,
+                sp_attack_mode,
                 rules,
                 &mut claims,
             ) {
@@ -261,17 +375,59 @@ pub(crate) fn aircraft_find_fire_location(
             }
         }
         if let Some((best, _)) = best {
-            let selected = if rng.next_range_i32_inclusive(0, 99) < 50 {
-                best
-            } else {
-                previous.unwrap_or(best)
-            };
-            let resolved = terrain.map_or(selected, |t| {
-                t.native_cell_coord(t.native_cell_identity(selected))
-            });
-            return Some(NavTargetRef::cell(resolved.0 as u16, resolved.1 as u16));
+            return Some(pick_selected(best, previous, rng));
         }
         radius -= 256;
+    }
+
+    // Single-player dense air-swarm (17+ aircraft saturating all 16 ring points) or
+    // ultra-short weapon range (`eff_range <= 512`) fallback: ignore aircraft reservation
+    // collisions while still enforcing playfield bounds and human unexplored shroud.
+    if sp_attack_mode && eff_range > 0 {
+        let search_unclaimed_ring = |ring_radius: i32| -> Option<((i16, i16), Option<(i16, i16)>)> {
+            let mut best: Option<((i16, i16), i32)> = None;
+            let mut previous = None;
+            for direction in 0..16 {
+                let xy = crate::util::native_trig::facing_step_world_xy(
+                    [center.x, center.y],
+                    direction << 12,
+                    ring_radius,
+                );
+                let cell = ((xy[0] / 256) as i16, (xy[1] / 256) as i16);
+                if !crate::sim::cell_rect::cell_is_in_playfield_height_aware(
+                    (i32::from(cell.0), i32::from(cell.1)),
+                    playfield_bounds,
+                    terrain,
+                ) {
+                    continue;
+                }
+                if shroud_blocks(cell) {
+                    continue;
+                }
+                let distance = crate::util::native_x87::distance_3d_leptons(
+                    [xy[0], xy[1], 0],
+                    [reference.x, reference.y, 0],
+                );
+                if best.is_none_or(|(_, old)| distance < old) {
+                    previous = best.map(|(cell, _)| cell);
+                    best = Some((cell, distance));
+                }
+            }
+            best.map(|(b, _)| (b, previous))
+        };
+
+        let mut fb_radius = eff_range.saturating_sub(256);
+        while fb_radius > 256 {
+            if let Some((best, previous)) = search_unclaimed_ring(fb_radius) {
+                return Some(pick_selected(best, previous, rng));
+            }
+            fb_radius -= 256;
+        }
+        if eff_range <= 512
+            && let Some((best, previous)) = search_unclaimed_ring((eff_range / 2).max(1))
+        {
+            return Some(pick_selected(best, previous, rng));
+        }
     }
     None
 }
@@ -294,6 +450,38 @@ pub(super) fn aircraft_cell_free_for_landing(
     id: u64,
     cell: (i16, i16),
     include_self: bool,
+    rules: &RuleSet,
+    claims: &mut Option<LandingCellClaims>,
+) -> bool {
+    aircraft_cell_free_for_landing_or_sky_attack(
+        playfield_bounds,
+        occupancy,
+        entities,
+        interner,
+        terrain,
+        id,
+        cell,
+        include_self,
+        false,
+        rules,
+        claims,
+    )
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "shared landing vs airborne hover firing-slot check"
+)]
+fn aircraft_cell_free_for_landing_or_sky_attack(
+    playfield_bounds: Option<PlayfieldBounds>,
+    occupancy: &OccupancyGrid,
+    entities: &EntityStore,
+    interner: &StringInterner,
+    terrain: Option<&crate::map::resolved_terrain::ResolvedTerrainGrid>,
+    id: u64,
+    cell: (i16, i16),
+    include_self: bool,
+    aircraft_only: bool,
     rules: &RuleSet,
     claims: &mut Option<LandingCellClaims>,
 ) -> bool {
@@ -341,7 +529,8 @@ pub(super) fn aircraft_cell_free_for_landing(
     };
     let identity = terrain.map(|t| t.native_cell_identity(cell));
     let own = (!include_self).then_some(id);
-    let claims = claims.get_or_insert_with(|| landing_cell_claims(entities, terrain, skip, own));
+    let claims = claims
+        .get_or_insert_with(|| landing_cell_claims(entities, terrain, skip, own, aircraft_only));
     if claims.occupied.contains(cell) {
         return false;
     }
@@ -355,6 +544,9 @@ pub(super) fn aircraft_cell_free_for_landing(
 /// Do not use occupancy: air, limbo and Cell NavCom are distinct here.
 /// `carried` is a Carryall's Unit NavCom (`0x00419BF1`), `own` the
 /// aircraft itself when the call excludes it (`0x00419C05`).
+/// When `aircraft_only` is true (single-player airborne hover firing-slot search),
+/// only live `EntityCategory::Aircraft` positions and `Aircraft` Cell NavCom
+/// reservations count, so ground tanks and infantry never block sky firing cells.
 ///
 /// The pass is rebuilt per search and is not shared between them: an
 /// object moves and re-nav-comes inside a frame, so a set kept across
@@ -365,6 +557,7 @@ fn landing_cell_claims(
     resolved_terrain: Option<&crate::map::resolved_terrain::ResolvedTerrainGrid>,
     carried: Option<u64>,
     own: Option<u64>,
+    aircraft_only: bool,
 ) -> LandingCellClaims {
     let terrain = resolved_terrain;
     let mut occupied = Vec::new();
@@ -375,16 +568,21 @@ fn landing_cell_claims(
     let mut reserved_dummy = false;
     let mut reserved_cells = Vec::new();
     for other in entities.values() {
+        let category_matches = if aircraft_only {
+            other.category() == EntityCategory::Aircraft
+        } else {
+            matches!(
+                other.category(),
+                EntityCategory::Unit | EntityCategory::Infantry | EntityCategory::Aircraft
+            )
+        };
         if carried == Some(other.stable_id())
             || own == Some(other.stable_id())
             //419C13..419C22 reads InLimbo+81 and Marked+74, not Alive+90.
             // A fatal ship receiver unmarks its retained, living hull.
             || !other.lifecycle.cell_marked()
             || other.lifecycle.in_limbo()
-            || !matches!(
-                other.category(),
-                EntityCategory::Unit | EntityCategory::Infantry | EntityCategory::Aircraft
-            )
+            || !category_matches
         {
             continue;
         }

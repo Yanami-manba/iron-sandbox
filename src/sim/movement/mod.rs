@@ -79,7 +79,7 @@ pub use foot_path::coord_cell;
 pub(crate) use track_fresh::{ProcessMovementArgs};
 pub use track_fresh::BlockingObject;
 mod foot_range_stop;
-mod foot_speed;
+pub(crate) mod foot_speed;
 pub mod ground_pose;
 pub mod infantry_action;
 pub use vera20k_sim_world::sim::movement::infantry_entry;

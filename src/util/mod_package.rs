@@ -1031,10 +1031,18 @@ mod native {
                     fs::create_dir(&target)?;
                     snapshot(&source, &target, depth + 1, stop, originals)?;
                     fs::set_permissions(&target, metadata.permissions())?;
-                } else if fs::hard_link(&source, &target).is_err() {
-                    // In-place edits follow a hard link, but not a copied file.
+                } else if metadata.permissions().readonly() || fs::hard_link(&source, &target).is_err() {
+                    // Never hard-link read-only source files (clearing readonly on a hard
+                    // link would mutate the player's source file); copy into TempDir instead.
                     originals.push((source.clone(), metadata.modified()?));
                     fs::copy(&source, &target)?;
+                    if let Ok(meta) = fs::metadata(&target) {
+                        let mut perms = meta.permissions();
+                        if perms.readonly() {
+                            perms.set_readonly(false);
+                            let _ = fs::set_permissions(&target, perms);
+                        }
+                    }
                 }
             }
             Ok(())
@@ -1067,6 +1075,16 @@ mod native {
                     files += overlay(&entry.path(), &destination, stop)?;
                 } else {
                     if existing.is_some() {
+                        // Clear read-only attribute inside our private TempDir staging copy
+                        // so Windows `remove_file` does not fail with PermissionDenied when
+                        // importing/overlaying read-only Mod media (never touches source files).
+                        if let Ok(meta) = fs::symlink_metadata(&destination) {
+                            let mut perms = meta.permissions();
+                            if perms.readonly() {
+                                perms.set_readonly(false);
+                                let _ = fs::set_permissions(&destination, perms);
+                            }
+                        }
                         fs::remove_file(&destination)?;
                     }
                     rename_new(&entry.path(), &destination)?;

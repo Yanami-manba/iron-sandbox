@@ -1,3 +1,4 @@
+// Modified for IronSandbox (2026-12-17) — GPLv3-only
 //! `Simulation` house state and ownership: self-heal grants, house add and
 //! remove, derived house assessment, build-const lists and owner changes with
 //! their docking and mission consequences.
@@ -219,8 +220,18 @@ pub(crate) fn house_added_to_game(
     if let Some(house) = houses.get_mut(&owner) {
         house.add_to_game_tracking(entity);
         if category == EntityCategory::Structure {
-            let drain = power_system::building_power_drain(entity, rules, interner);
-            power_states.house_mut(owner).add_building_drain(drain);
+            let raw_drain = power_system::building_power_drain(entity, rules, interner);
+            let state = power_states.house_mut(owner);
+            let drain = if let Some(obj) = interner.object_type(entity.type_ref(), rules) {
+                power_system::scale_building_drain_for_preset_ext(
+                    raw_drain,
+                    obj,
+                    state.offline_preset_ext(),
+                )
+            } else {
+                raw_drain
+            };
+            state.add_building_drain(drain);
         }
     }
     // Phobos Add/Remove_Tracking hooks (0x00502A80 / 0x005025F0) set
@@ -418,8 +429,20 @@ impl Simulation {
                 ),
             )
         };
+        let dynamic_zero_power_map_fallback = !rules.ares_form()
+            && crate::sim::cheats::trainer_is_dynamic_ai_house(&self.debug_tools, owner)
+            && {
+                let h = &self.houses[&owner];
+                let country = self.interner.resolve(h.house_type_id());
+                !crate::sim::cheats::dynamic_ai_has_positive_early_power_plant(
+                    rules,
+                    country,
+                    h.side_index(),
+                )
+            };
         let debug_full_power =
-            debug_flags_for(&self.session, &self.debug_tools, &self.houses, owner).infinite_power;
+            debug_flags_for(&self.session, &self.debug_tools, &self.houses, owner).infinite_power
+                || dynamic_zero_power_map_fallback;
         let state = self.power_states.house_mut(owner);
         state.set_debug_full_power(debug_full_power);
         if unit_power_recheck {
@@ -1477,6 +1500,7 @@ impl Simulation {
             UninitContext::new(rules).with_effects(effects),
         );
         self.substrate.entities.change_owner(stable_id, new_owner);
+        self.trainer_on_entity_owner_changed(stable_id);
         phobos_attach_effects_on_owner_change(
             &mut self.substrate.entities,
             &self.session,

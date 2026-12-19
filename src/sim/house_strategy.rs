@@ -108,8 +108,13 @@ pub(crate) fn update_strategy(
         return;
     }
     let delay = building_strategy(sim, rules, owner, registry, frame_effects);
+    let massive_stagger = if sim.houses.order().len() > 16 {
+        (sim.houses.index_of(owner).unwrap_or(0) % 32) as i32
+    } else {
+        0
+    };
     if let Some(house) = sim.houses.get_mut(&owner) {
-        house.restart_strategy_timer(frame, delay);
+        house.restart_strategy_timer(frame, delay.saturating_add(massive_stagger));
     }
 }
 
@@ -297,6 +302,11 @@ fn building_strategy(
             owner,
         );
     let build_need = policy.runs_ai_strategy()
+        && !crate::sim::cheats::trainer_uses_campaign_quantitative_economy(
+            &sim.debug_tools,
+            &sim.session,
+            owner,
+        )
         && !sim
             .houses
             .get(&owner)

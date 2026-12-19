@@ -1,3 +1,4 @@
+// Modified for IronSandbox (2026-12-17) — GPLv3-only
 //! Native-shaped CellRect passability and occupancy validators, and the
 //! shared cell leaf `CellClass::CheckCellPassability @ 0x004834A0`
 //! ([`check_cell_passability`]) that the passability rectangle and every
@@ -437,48 +438,132 @@ pub(crate) fn scan_cell_rect(rect: CellRect, mut visit: impl FnMut(i32, i32) -> 
 ///
 /// One bit per House id. Native allocates a 32-bit word per cell, and the
 /// retail game never holds more than thirty-two Houses; VERA's offline
-/// Skirmish seats up to one hundred twenty players beside Neutral and Special, so the
-/// word widens to 128 bits ([`crate::skirmish_launch::SKIRMISH_MAX_SLOT_COUNT`]).
+/// 256-bit House reservation word (`[u64; 4]`) supporting up to 256 Houses
+/// (`0..=255`) with zero heap allocation.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct ReservationBits([u64; 4]);
+
+impl ReservationBits {
+    const ZERO: Self = Self([0; 4]);
+
+    #[inline]
+    const fn is_zero(self) -> bool {
+        (self.0[0] | self.0[1] | self.0[2] | self.0[3]) == 0
+    }
+
+    #[inline]
+    const fn single(bit: u32) -> Self {
+        let mut words = [0u64; 4];
+        words[((bit >> 6) & 3) as usize] = 1u64 << (bit & 63);
+        Self(words)
+    }
+
+    #[inline]
+    const fn intersects(self, other: Self) -> bool {
+        ((self.0[0] & other.0[0])
+            | (self.0[1] & other.0[1])
+            | (self.0[2] & other.0[2])
+            | (self.0[3] & other.0[3]))
+            != 0
+    }
+
+    #[inline]
+    fn or_assign(&mut self, other: Self) {
+        self.0[0] |= other.0[0];
+        self.0[1] |= other.0[1];
+        self.0[2] |= other.0[2];
+        self.0[3] |= other.0[3];
+    }
+
+    #[inline]
+    fn and_not_assign(&mut self, other: Self) {
+        self.0[0] &= !other.0[0];
+        self.0[1] &= !other.0[1];
+        self.0[2] &= !other.0[2];
+        self.0[3] &= !other.0[3];
+    }
+
+    #[inline]
+    const fn low_u128(self) -> u128 {
+        (self.0[0] as u128) | ((self.0[1] as u128) << 64)
+    }
+
+    #[inline]
+    const fn high_u128(self) -> u128 {
+        (self.0[2] as u128) | ((self.0[3] as u128) << 64)
+    }
+
+    #[inline]
+    const fn from_u128_pair(low: u128, high: u128) -> Self {
+        Self([
+            low as u64,
+            (low >> 64) as u64,
+            high as u64,
+            (high >> 64) as u64,
+        ])
+    }
+
+    #[inline]
+    fn or_u32_group(&mut self, group: u32, word: u32) {
+        let word_idx = ((group >> 1) & 3) as usize;
+        let shift = (group & 1) * 32;
+        self.0[word_idx] |= u64::from(word) << shift;
+    }
+
+    #[inline]
+    const fn u32_group(self, group: u32) -> u32 {
+        let word_idx = ((group >> 1) & 3) as usize;
+        let shift = (group & 1) * 32;
+        (self.0[word_idx] >> shift) as u32
+    }
+}
+
+/// Sparse cell reservation flags matching `CellClass+0xDC` (`ReservedFlags`).
+/// Skirmish seats up to 240 players beside Neutral and Special, so the word
+/// widens to 256 bits (`[u64; 4]`, [`crate::skirmish_launch::SKIRMISH_MAX_SLOT_COUNT`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct CellReservationGrid {
     #[serde(with = "saved_reservations")]
-    masks: BTreeMap<(u16, u16), u128>,
+    masks: BTreeMap<(u16, u16), ReservationBits>,
     /// Native save iterates allocated CellClass pointers only. The process-global
     /// fallback CellClass is reconstructed cleared during load/Resize.
     #[serde(skip)]
-    dummy_mask: u128,
+    dummy_mask: ReservationBits,
 }
 
 // Saves have always held a map from (u16, u16) to a 32-bit reservation word.
 // A real cell uses at most ten coordinate bits. The top two bits of the saved
-// x select the group of 32 houses; group zero keeps the original key and word.
-// This changes neither the save layout nor the bytes for an ordinary game.
+// x select groups 0..3 (houses 0..127), and the top bit of y selects the upper
+// bank of groups 4..7 (houses 128..255).
 mod saved_reservations {
     use std::collections::BTreeMap;
 
     use serde::{Deserialize, Deserializer, Serializer, ser::SerializeMap};
 
-    const GROUP_SHIFT: u32 = u16::BITS - 2;
-    const _: () = assert!(crate::map::cell_index::MAX_CELL_SIDE <= 1 << GROUP_SHIFT);
+    use super::ReservationBits;
 
-    fn words(cells: &BTreeMap<(u16, u16), u128>) -> impl Iterator<Item = ((u16, u16), u32)> + '_ {
-        cells.iter().flat_map(|(&(x, y), &mask)| {
-            let mut remaining = mask;
-            std::iter::from_fn(move || {
-                if remaining == 0 {
+    const GROUP_X_SHIFT: u32 = u16::BITS - 2;
+    const GROUP_Y_SHIFT: u32 = u16::BITS - 1;
+    const _: () = assert!(crate::map::cell_index::MAX_CELL_SIDE <= 1 << GROUP_X_SHIFT);
+
+    fn words(
+        cells: &BTreeMap<(u16, u16), ReservationBits>,
+    ) -> impl Iterator<Item = ((u16, u16), u32)> + '_ {
+        cells.iter().flat_map(|(&(x, y), &bits)| {
+            (0..8_u32).filter_map(move |group| {
+                let word = bits.u32_group(group);
+                if word == 0 {
                     return None;
                 }
-                let group = remaining.trailing_zeros() / u32::BITS;
-                let shift = group * u32::BITS;
-                let word = (remaining >> shift) as u32;
-                remaining &= !(u128::from(u32::MAX) << shift);
-                Some(((x | ((group as u16) << GROUP_SHIFT), y), word))
+                let gx = (group & 3) as u16;
+                let gy = ((group >> 2) & 1) as u16;
+                Some(((x | (gx << GROUP_X_SHIFT), y | (gy << GROUP_Y_SHIFT)), word))
             })
         })
     }
 
     pub(super) fn serialize<S: Serializer>(
-        cells: &BTreeMap<(u16, u16), u128>,
+        cells: &BTreeMap<(u16, u16), ReservationBits>,
         serializer: S,
     ) -> Result<S::Ok, S::Error> {
         let mut map = serializer.serialize_map(Some(words(cells).count()))?;
@@ -490,18 +575,21 @@ mod saved_reservations {
 
     pub(super) fn deserialize<'de, D: Deserializer<'de>>(
         deserializer: D,
-    ) -> Result<BTreeMap<(u16, u16), u128>, D::Error> {
-        let mut cells = BTreeMap::new();
-        for ((saved_x, y), word) in BTreeMap::<(u16, u16), u32>::deserialize(deserializer)? {
+    ) -> Result<BTreeMap<(u16, u16), ReservationBits>, D::Error> {
+        let mut cells: BTreeMap<(u16, u16), ReservationBits> = BTreeMap::new();
+        for ((saved_x, saved_y), word) in BTreeMap::<(u16, u16), u32>::deserialize(deserializer)? {
             let x = saved_x & (u16::MAX >> 2);
-            let group = u32::from(saved_x >> GROUP_SHIFT);
+            let y = saved_y & (u16::MAX >> 1);
+            let gx = u32::from(saved_x >> GROUP_X_SHIFT);
+            let gy = u32::from(saved_y >> GROUP_Y_SHIFT);
+            let group = gx | (gy << 2);
             if x >= crate::map::cell_index::MAX_CELL_SIDE
                 || y >= crate::map::cell_index::MAX_CELL_SIDE
             {
                 return Err(serde::de::Error::custom("invalid reservation cell"));
             }
             if word != 0 {
-                *cells.entry((x, y)).or_default() |= u128::from(word) << (group * u32::BITS);
+                cells.entry((x, y)).or_default().or_u32_group(group, word);
             }
         }
         Ok(cells)
@@ -573,15 +661,15 @@ impl CellReservationGrid {
         reservation_arg: i32,
     ) {
         let mask = reservation_mask(reservation_arg);
-        if mask == 0 {
+        if mask.is_zero() {
             return;
         }
         match resolve_reservation_cell(terrain, x, y) {
             ReservationCellSelection::Real(rx, ry) => {
-                *self.masks.entry((rx, ry)).or_default() |= mask;
+                self.masks.entry((rx, ry)).or_default().or_assign(mask);
             }
             ReservationCellSelection::SharedDummy(_)
-            | ReservationCellSelection::DetachedDummy { .. } => self.dummy_mask |= mask,
+            | ReservationCellSelection::DetachedDummy { .. } => self.dummy_mask.or_assign(mask),
         }
     }
 
@@ -593,41 +681,54 @@ impl CellReservationGrid {
         reservation_arg: i32,
     ) {
         let mask = reservation_mask(reservation_arg);
-        if mask == 0 {
+        if mask.is_zero() {
             return;
         }
         match resolve_reservation_cell(terrain, x, y) {
             ReservationCellSelection::Real(rx, ry) => {
                 let cell = (rx, ry);
                 if let Some(bits) = self.masks.get_mut(&cell) {
-                    *bits &= !mask;
-                    if *bits == 0 {
+                    bits.and_not_assign(mask);
+                    if bits.is_zero() {
                         self.masks.remove(&cell);
                     }
                 }
             }
             ReservationCellSelection::SharedDummy(_)
-            | ReservationCellSelection::DetachedDummy { .. } => self.dummy_mask &= !mask,
+            | ReservationCellSelection::DetachedDummy { .. } => {
+                self.dummy_mask.and_not_assign(mask);
+            }
         }
     }
 
     pub fn raw_mask(&self, terrain: Option<&ResolvedTerrainGrid>, x: i32, y: i32) -> u128 {
-        self.raw_mask_for_selection(&resolve_reservation_cell(terrain, x, y))
+        self.raw_bits_for_selection(&resolve_reservation_cell(terrain, x, y))
+            .low_u128()
     }
 
-    fn raw_mask_for_selection(&self, cell: &ReservationCellSelection) -> u128 {
+    pub fn raw_mask_words(&self, terrain: Option<&ResolvedTerrainGrid>, x: i32, y: i32) -> [u64; 4] {
+        self.raw_bits_for_selection(&resolve_reservation_cell(terrain, x, y)).0
+    }
+
+    fn raw_bits_for_selection(&self, cell: &ReservationCellSelection) -> ReservationBits {
         match cell {
-            ReservationCellSelection::Real(rx, ry) => {
-                self.masks.get(&(*rx, *ry)).copied().unwrap_or(0)
-            }
+            ReservationCellSelection::Real(rx, ry) => self
+                .masks
+                .get(&(*rx, *ry))
+                .copied()
+                .unwrap_or(ReservationBits::ZERO),
             ReservationCellSelection::SharedDummy(_)
             | ReservationCellSelection::DetachedDummy { .. } => self.dummy_mask,
         }
     }
 
-    pub(crate) fn raw_mask_for_cell_ref(&self, cell: &CellRef<'_>) -> u128 {
+    fn raw_bits_for_cell_ref(&self, cell: &CellRef<'_>) -> ReservationBits {
         match cell {
-            CellRef::Real(cell) => self.masks.get(&(cell.rx, cell.ry)).copied().unwrap_or(0),
+            CellRef::Real(cell) => self
+                .masks
+                .get(&(cell.rx, cell.ry))
+                .copied()
+                .unwrap_or(ReservationBits::ZERO),
             CellRef::Dummy { .. } => self.dummy_mask,
         }
     }
@@ -640,7 +741,10 @@ impl CellReservationGrid {
         reservation_arg: i32,
     ) -> bool {
         let mask = reservation_mask(reservation_arg);
-        mask != 0 && self.raw_mask(terrain, x, y) & mask != 0
+        !mask.is_zero()
+            && self
+                .raw_bits_for_selection(&resolve_reservation_cell(terrain, x, y))
+                .intersects(mask)
     }
 
     pub(crate) fn reserve_rect(
@@ -678,11 +782,11 @@ impl CellReservationGrid {
         reservation_arg: i32,
     ) -> u32 {
         let mask = reservation_mask(reservation_arg);
-        if mask == 0 {
+        if mask.is_zero() {
             return u32::MAX;
         }
         let center = resolve_reservation_cell(terrain, x, y);
-        if self.raw_mask_for_selection(&center) & mask == 0 {
+        if !self.raw_bits_for_selection(&center).intersects(mask) {
             return u32::MAX;
         }
         let mut result = 0u32;
@@ -693,7 +797,7 @@ impl CellReservationGrid {
                 origin_x.wrapping_add(dx),
                 origin_y.wrapping_add(dy),
             );
-            if self.raw_mask_for_selection(&neighbor) & mask != 0 {
+            if self.raw_bits_for_selection(&neighbor).intersects(mask) {
                 result |= 1u32 << index;
             }
         }
@@ -701,15 +805,31 @@ impl CellReservationGrid {
     }
 
     pub(crate) fn entries(&self) -> impl ExactSizeIterator<Item = (u16, u16, u128)> + '_ {
-        self.masks.iter().map(|(&(rx, ry), &mask)| (rx, ry, mask))
+        self.masks
+            .iter()
+            .map(|(&(rx, ry), &mask)| (rx, ry, mask.low_u128()))
+    }
+
+    pub fn entries_full(&self) -> impl ExactSizeIterator<Item = (u16, u16, u128, u128)> + '_ {
+        self.masks
+            .iter()
+            .map(|(&(rx, ry), &mask)| (rx, ry, mask.low_u128(), mask.high_u128()))
     }
 
     pub fn dummy_mask(&self) -> u128 {
-        self.dummy_mask
+        self.dummy_mask.low_u128()
+    }
+
+    pub fn dummy_mask_high(&self) -> u128 {
+        self.dummy_mask.high_u128()
     }
 
     pub(crate) fn restore_saved_dummy_mask(&mut self, mask: u128) {
-        self.dummy_mask = mask;
+        self.dummy_mask = ReservationBits::from_u128_pair(mask, 0);
+    }
+
+    pub fn restore_saved_dummy_mask_pair(&mut self, low: u128, high: u128) {
+        self.dummy_mask = ReservationBits::from_u128_pair(low, high);
     }
 
     /// Reconstruct only the split `+0xDC` state of the fixed fallback
@@ -719,7 +839,7 @@ impl CellReservationGrid {
     /// `CellClass::Constructor @ 0x0047BBF0`, whose write at `0x0047BC76`
     /// clears `CellClass+0xDC`.
     pub(crate) fn reconstruct_dummy_for_map_resize(&mut self) {
-        self.dummy_mask = 0;
+        self.dummy_mask = ReservationBits::ZERO;
     }
 }
 
@@ -793,6 +913,104 @@ pub fn check_occupancy_rect(ctx: CellRectOccupancyContext<'_>) -> bool {
         })
 }
 
+/// Offline `build_on_ruins` variant of [`check_occupancy_rect`]: permits
+/// `TerrainObject`s, non-ore non-bridge overlays, and clearable ruin buildings
+/// (`is_clearable_ruin_entity`) inside an AI's candidate base rect while still
+/// enforcing reservations, ground zone, flat slope, live buildings, and bounds.
+pub(crate) fn check_occupancy_rect_allowing_ruins(
+    ctx: CellRectOccupancyContext<'_>,
+    entities: &crate::sim::entity_store::EntityStore,
+    interner: &crate::sim::intern::StringInterner,
+    houses: &crate::sim::houses::Houses,
+    rules: &crate::rules::ruleset::RuleSet,
+    allow_ore: bool,
+) -> bool {
+    let mask = reservation_mask(ctx.reservation_arg);
+    let overlay_reg = rules.overlay_registry();
+
+    if !scan_cell_rect(ctx.rect, |x, y| {
+        let cell = get_cellclass_in_query(ctx.resolved_terrain, x, y, ctx.native_cells);
+        let canonical = match &cell {
+            CellRef::Real(real) => Some((real.rx, real.ry)),
+            CellRef::Dummy { .. } => None,
+        };
+        let reserved = !mask.is_zero()
+            && ctx.reservations.is_some_and(|reservations| {
+                let raw_bits = match &cell {
+                    CellRef::Real(_) => reservations.raw_bits_for_cell_ref(&cell),
+                    CellRef::Dummy { .. } if ctx.resolved_terrain.is_some() => {
+                        reservations.raw_bits_for_cell_ref(&cell)
+                    }
+                    CellRef::Dummy { .. } => {
+                        reservations.raw_bits_for_selection(&resolve_reservation_cell(None, x, y))
+                    }
+                };
+                raw_bits.intersects(mask)
+            });
+        if reserved {
+            return false;
+        }
+        if match &cell {
+            CellRef::Real(real) => real.slope_type != 0,
+            CellRef::Dummy { cell } => cell.snapshot().slope_type != 0,
+        } {
+            return false;
+        }
+        let mut has_clearable_ruin_overlay = false;
+        if let Some((rx, ry)) = canonical {
+            if let Some(oid) = ctx.overlay_grid.and_then(|g| g.cell(rx, ry).overlay_id) {
+                let (is_bridge, is_water) = ctx.resolved_terrain.map_or((false, false), |t| {
+                    let q = crate::map::resolved_terrain::NativeCellQuery::canonical(t);
+                    let id = q.lookup((rx as i16, ry as i16));
+                    (
+                        q.flags(id) & (0x100 | 0x400) != 0,
+                        t.native_cell_is_water_set_tile(id),
+                    )
+                });
+                let is_ore = !allow_ore
+                    && overlay_reg
+                        .tiberium_type_for_overlay(&rules.tiberium_types, oid)
+                        .ok()
+                        .flatten()
+                        .is_some();
+                if is_bridge || is_ore || is_water {
+                    return false;
+                }
+                has_clearable_ruin_overlay = true;
+            }
+            if ctx.occupancy.is_some_and(|occ| {
+                occ.first_building_on_layer(rx, ry, MovementLayer::Ground)
+                    .is_some_and(|bid| {
+                        !crate::sim::cheats::is_clearable_ruin_entity(
+                            entities, interner, houses, rules, bid,
+                        )
+                    })
+            }) {
+                return false;
+            }
+        }
+        if !has_clearable_ruin_overlay
+            && matches!(&cell, CellRef::Real(real) if real.zone_type != zone_class::GROUND)
+        {
+            return false;
+        }
+        true
+    }) {
+        return false;
+    }
+
+    rect_playfield_corners(ctx.rect.x, ctx.rect.y, ctx.rect.width, ctx.rect.height)
+        .into_iter()
+        .all(|cell| {
+            cell_is_in_playfield_height_aware_in_query(
+                cell,
+                ctx.playfield_bounds,
+                ctx.resolved_terrain,
+                ctx.native_cells,
+            )
+        })
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum OccupancyBlocker {
     TerrainObject,
@@ -807,7 +1025,7 @@ fn occupancy_blocker_at(
     ctx: &CellRectOccupancyContext<'_>,
     x: i32,
     y: i32,
-    reservation_mask: u128,
+    reservation_mask: ReservationBits,
 ) -> Option<OccupancyBlocker> {
     // Native `CellRect::CheckOccupancy @ 0x00586780` resolves the never-null
     // CellClass first. All following columns therefore observe the lookup's
@@ -824,19 +1042,21 @@ fn occupancy_blocker_at(
     }) {
         return Some(OccupancyBlocker::TerrainObject);
     }
-    let reserved = reservation_mask != 0
+    let reserved = !reservation_mask.is_zero()
         && ctx.reservations.is_some_and(|reservations| {
-            let raw_mask = match &cell {
-                CellRef::Real(_) => reservations.raw_mask_for_cell_ref(&cell),
+            let raw_bits = match &cell {
+                CellRef::Real(_) => reservations.raw_bits_for_cell_ref(&cell),
                 CellRef::Dummy { .. } if ctx.resolved_terrain.is_some() => {
-                    reservations.raw_mask_for_cell_ref(&cell)
+                    reservations.raw_bits_for_cell_ref(&cell)
                 }
                 // Detached tests have no shared CellClass identity to stamp.
                 // Preserve CellReservationGrid's established canonical
                 // real-versus-fallback split without inventing dummy state.
-                CellRef::Dummy { .. } => reservations.raw_mask(None, x, y),
+                CellRef::Dummy { .. } => {
+                    reservations.raw_bits_for_selection(&resolve_reservation_cell(None, x, y))
+                }
             };
-            raw_mask & reservation_mask != 0
+            raw_bits.intersects(reservation_mask)
         });
     if reserved {
         return Some(OccupancyBlocker::Reservation);
@@ -980,17 +1200,16 @@ pub(crate) fn cell_allows_burrowing(
 
 
 
-/// One bit per House id, the low seven bits of a non-negative argument, where
-/// native takes the low five of its 32-bit word. `-1` reserves nothing; the
-/// other negative arguments are native's own sentinels and keep the native
+/// One bit per House id (0..=255), where native takes the low five of its
+/// 32-bit word. `-1` reserves nothing; other negative arguments keep the native
 /// five-bit alias (`-2` is bit 30), so they never reach a widened bit.
-fn reservation_mask(reservation_arg: i32) -> u128 {
-    // Players + Neutral/Special + reserved slots fill the 128-bit word.
-    const _: () = assert!(crate::skirmish_launch::SKIRMISH_HOUSE_SLOT_COUNT <= u128::BITS as usize);
+fn reservation_mask(reservation_arg: i32) -> ReservationBits {
+    // Players + Neutral/Special + reserved slots fill the 256-bit word.
+    const _: () = assert!(crate::skirmish_launch::SKIRMISH_HOUSE_SLOT_COUNT <= 256);
     match reservation_arg {
-        -1 => 0,
-        arg if arg < 0 => 1u128 << ((arg as u32) & 0x1F),
-        arg => 1u128 << (arg as u32 & 0x7F),
+        -1 => ReservationBits::ZERO,
+        arg if arg < 0 => ReservationBits::single((arg as u32) & 0x1F),
+        arg => ReservationBits::single((arg as u32) & 0xFF),
     }
 }
 

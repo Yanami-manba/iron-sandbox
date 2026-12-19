@@ -663,14 +663,17 @@ impl GpuContext {
             );
         }
 
-        // Configure the surface with our chosen format and the window's current size.
+        // Configure the surface with our chosen format and the window's current size,
+        // clamped to `[1, device.limits().max_texture_dimension_2d]` so ultra-wide
+        // multi-monitor high-DPI windows never trigger an uncaptured wgpu validation panic.
         let window_size: winit::dpi::PhysicalSize<u32> = window.inner_size();
+        let max_dim = device.limits().max_texture_dimension_2d.max(1);
         let (present_mode, desired_maximum_frame_latency) = present_settings(true);
         let config: wgpu::SurfaceConfiguration = wgpu::SurfaceConfiguration {
             usage: required_surface_usages,
             format: surface_format,
-            width: window_size.width.max(1), // wgpu panics on 0-sized surfaces
-            height: window_size.height.max(1),
+            width: window_size.width.clamp(1, max_dim), // wgpu panics on 0-sized or >max_dim surfaces
+            height: window_size.height.clamp(1, max_dim),
             // `App::sync_present_mode` applies the Options page's VSync box
             // once the profile is loaded.
             present_mode,
@@ -981,8 +984,9 @@ impl GpuContext {
         }
         // Configuring a surface needs its last frame presented.
         self.handoff.waiter().wait();
-        self.config.width = width;
-        self.config.height = height;
+        let max_dim = self.device.limits().max_texture_dimension_2d.max(1);
+        self.config.width = width.clamp(1, max_dim);
+        self.config.height = height.clamp(1, max_dim);
         if let Some(surface) = self
             .surface
             .get_mut()
@@ -1062,19 +1066,25 @@ impl GpuContext {
         let Some(surface) = surface.as_mut() else {
             return Ok(None);
         };
-        // A minimised window has no surface to acquire, but the whole-map
-        // viewer reads its picture from the frame this pass draws. Draw it
-        // offscreen so a hidden match keeps streaming to the dashboard.
-        #[cfg(feature = "telemetry-dashboard")]
+        // A minimised or hidden window has no valid swapchain extent on Windows Vulkan;
+        // skip surface acquire/reconfigure on normal builds (or draw offscreen for dashboard).
         if self.window.as_ref().is_some_and(|window| {
             window.is_minimized().unwrap_or(false) || !window.is_visible().unwrap_or(true)
         }) {
-            let mut slot = self
-                .offscreen_frame
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            let target = slot.get_or_insert_with(|| CaptureTarget::new(&self.device, &self.config));
-            return Ok(Some(target.frame()));
+            #[cfg(feature = "telemetry-dashboard")]
+            {
+                let mut slot = self
+                    .offscreen_frame
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                let target =
+                    slot.get_or_insert_with(|| CaptureTarget::new(&self.device, &self.config));
+                return Ok(Some(target.frame()));
+            }
+            #[cfg(not(feature = "telemetry-dashboard"))]
+            {
+                return Ok(None);
+            }
         }
         acquire_with_recovery(|recovery| {
             if let Some(recovery) = recovery {

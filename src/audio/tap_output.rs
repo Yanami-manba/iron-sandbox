@@ -191,6 +191,8 @@ impl Shared {
         let channels = supported.channels();
         let format = supported.sample_format();
         let rate = NonZero::new(sample_rate).ok_or_else(|| "zero sample rate".to_owned())?;
+        let _channels_nz =
+            NonZero::new(channels).ok_or_else(|| "zero audio channels".to_owned())?;
         let (mixer, mut source) =
             rodio::mixer::mixer(NonZero::new(MIX_CHANNELS).expect("two channels"), rate);
         let ring = Arc::new(PcmRing::new());

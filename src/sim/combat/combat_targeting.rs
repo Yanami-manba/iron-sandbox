@@ -1,3 +1,4 @@
+// Modified for IronSandbox (2026-12-17) — GPLv3-only
 //! Target acquisition and retaliation for the combat system.
 //!
 //! Handles two responsibilities:
@@ -156,6 +157,40 @@ pub(crate) fn greatest_threat_for_entity(
     fire_world: Option<super::greatest_threat::ScanWorld<'_>>,
     scan_coord: Option<[i32; 3]>,
 ) -> super::greatest_threat::ThreatScanOutcome {
+    greatest_threat_for_entity_with_trainer(
+        entities,
+        occupancy,
+        rules,
+        interner,
+        attacker_id,
+        fog,
+        terrain,
+        require_playfield_membership,
+        mask,
+        zone_grid,
+        los,
+        fire_world,
+        scan_coord,
+        None,
+    )
+}
+
+pub(crate) fn greatest_threat_for_entity_with_trainer(
+    entities: &EntityStore,
+    occupancy: &crate::sim::occupancy::OccupancyGrid,
+    rules: &RuleSet,
+    interner: &StringInterner,
+    attacker_id: u64,
+    fog: Option<&FogState>,
+    terrain: Option<&ResolvedTerrainGrid>,
+    require_playfield_membership: bool,
+    mask: ScanMission,
+    zone_grid: Option<&crate::sim::pathfinding::zone_map::ZoneGrid>,
+    los: super::line_of_fire::LineOfFireInputs<'_>,
+    fire_world: Option<super::greatest_threat::ScanWorld<'_>>,
+    scan_coord: Option<[i32; 3]>,
+    debug_tools: Option<&crate::sim::world::gated::DebugTools>,
+) -> super::greatest_threat::ThreatScanOutcome {
     let Some(entity) = entities.get(attacker_id) else {
         return super::greatest_threat::ThreatScanOutcome::default();
     };
@@ -167,7 +202,7 @@ pub(crate) fn greatest_threat_for_entity(
         scan_mission: mask,
         ..build_attacker_snapshot(entity, TargetKind::Entity(0), None)
     };
-    super::greatest_threat::greatest_threat(
+    super::greatest_threat::greatest_threat_with_trainer(
         entities,
         occupancy,
         rules,
@@ -181,6 +216,7 @@ pub(crate) fn greatest_threat_for_entity(
         los,
         fire_world,
         scan_coord,
+        debug_tools,
     )
 }
 

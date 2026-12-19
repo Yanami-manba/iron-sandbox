@@ -150,8 +150,8 @@ pub(crate) fn aircraft_find_nearest_friendly_airfield(
             None => {}
         }
     }
-    for other in entities.values() {
-        if other.stable_id() == id || other.lifecycle.in_limbo() || other.owner() != owner {
+    for other in entities.values_of_owners(|other_id, ent_owner| other_id != id && ent_owner == owner) {
+        if other.lifecycle.in_limbo() {
             continue;
         }
         let d = distance(other);

@@ -917,6 +917,12 @@ pub struct ResolvedTerrainGrid {
     /// Presentation and tactical picking bound a cell's projected height with it;
     /// [`Self::level_span`] checks it in debug builds.
     level_span: LevelSpan,
+    /// Maintained count of cells whose `land_type == LandType::Water`, updated on
+    /// every runtime land mutation so AI naval checks are O(1) without ever
+    /// going stale after ice breaking, overlays, deformation, or save loads.
+    water_cell_count: u32,
+    #[cfg(any(test, feature = "test-support"))]
+    water_count_unknown: bool,
     /// One live identity handle, normally bound to the process owner before
     /// scenario construction. Synthetic constructors own a fresh detached
     /// handle; derived clones share it.
@@ -930,6 +936,11 @@ pub struct ResolvedTerrainGrid {
     /// Transient memo of cells whose `recalculate_track_cell` is already clean
     /// for the current map/overlay/structure/navigation stamp.
     track_recalc_clean: TrackRecalcClean,
+    /// Transient memo of `(stamp, index, overlay)` keys for which an unadmitted
+    /// bridge `recalculate_track_cell` warning has already been logged, decoupled
+    /// from `track_recalc_clean` so warning deduplication never affects recalc or
+    /// navigation-cache semantics.
+    rejected_recalc_warned: TrackRecalcClean,
     /// `true` after [`Self::restore_user_loaded_land`] cleared every cell's
     /// `zone_type` (`Cell+0x4C`) to `zone_class::GROUND` to mirror native
     /// `CellClass::Load` (`0x00483A12`). Later full zone rebuilds must consume
@@ -1370,10 +1381,18 @@ impl ResolvedTerrainGrid {
             .map(|cell| cell.radar_left != [0, 0, 0] || cell.radar_right != [0, 0, 0])
             .collect();
         let damaged_radar_metadata = vec![None; cells.len()];
+        let water_land = LandType::Water.as_index();
+        let water_cell_count = cells
+            .iter()
+            .filter(|cell| cell.land_type == water_land)
+            .count() as u32;
         Self {
             width,
             height,
             level_span: LevelSpan::of_terrain(&cells),
+            water_cell_count,
+            #[cfg(any(test, feature = "test-support"))]
+            water_count_unknown: false,
             cells: terrain_cells::TerrainCells::new(cells),
             land_speed_costs: land_speed_cost_profiles(None),
             overlay_passability: Default::default(),
@@ -1381,6 +1400,7 @@ impl ResolvedTerrainGrid {
             shared_cell_dummy: SharedCellDummy::fresh(),
             mutation_epoch: 0,
             track_recalc_clean: TrackRecalcClean::default(),
+            rejected_recalc_warned: TrackRecalcClean::default(),
             zone_types_cleared_by_user_load: false,
             native_allocated: None,
             radar_color_valid: radar_color_valid.into(),
@@ -1404,6 +1424,27 @@ impl ResolvedTerrainGrid {
             deformation_enabled: false,
             bridge_recalc_catalog: None,
             allocation_caches: Default::default(),
+        }
+    }
+
+    /// O(1) check whether any cell in the grid currently has `LandType::Water`.
+    #[inline]
+    pub fn has_water_cells(&self) -> bool {
+        #[cfg(any(test, feature = "test-support"))]
+        if self.water_count_unknown {
+            let water = LandType::Water.as_index();
+            return self.cells.iter().any(|cell| cell.land_type == water);
+        }
+        self.water_cell_count > 0
+    }
+
+    #[inline]
+    pub(super) fn adjust_water_count(&mut self, old_land: u8, new_land: u8) {
+        let water = LandType::Water.as_index();
+        if old_land == water && new_land != water {
+            self.water_cell_count = self.water_cell_count.saturating_sub(1);
+        } else if old_land != water && new_land == water {
+            self.water_cell_count = self.water_cell_count.saturating_add(1);
         }
     }
 
@@ -1721,6 +1762,7 @@ impl ResolvedTerrainGrid {
     #[cfg(any(test, feature = "test-support"))]
     pub fn cell_mut_for_test(&mut self, rx: u16, ry: u16) -> Option<&mut ResolvedTerrainCell> {
         self.level_span = LevelSpan::FULL;
+        self.water_count_unknown = true;
         self.cell_mut(rx, ry)
     }
 
@@ -1731,6 +1773,7 @@ impl ResolvedTerrainGrid {
         &mut self,
     ) -> &mut crate::util::synced::ChunkedVec<ResolvedTerrainCell> {
         self.level_span = LevelSpan::FULL;
+        self.water_count_unknown = true;
         self.cells.all_mut()
     }
 
@@ -1815,6 +1858,25 @@ impl ResolvedTerrainGrid {
             .mark_clean(stamp, index, len, overlay);
     }
 
+    /// Record an unadmitted bridge `recalculate_track_cell` warning for
+    /// `(stamp, index, overlay)`. Returns `true` only on the first call for
+    /// that key so repeated footsteps on the same cell do not spam logs, and
+    /// automatically re-triggers if the terrain stamp or overlay changes.
+    pub fn record_rejected_recalc_warn(
+        &mut self,
+        stamp: TrackRecalcStamp,
+        index: usize,
+        overlay: FinalizedOverlayCell,
+    ) -> bool {
+        if self.rejected_recalc_warned.is_clean(stamp, index, overlay) {
+            return false;
+        }
+        let len = self.cells.len();
+        self.rejected_recalc_warned
+            .mark_clean(stamp, index, len, overlay);
+        true
+    }
+
     pub fn apply_dynamic_cell_state(
         &mut self,
         rx: u16,
@@ -1831,9 +1893,12 @@ impl ResolvedTerrainGrid {
         let same_entry = self.cells[index].final_tile_index == state.final_tile_index
             && self.cells[index].final_sub_tile == state.final_sub_tile
             && self.cells[index].variant == state.variant;
+        let old_land = self.cells[index].land_type;
         let before = (!same_entry && self.bridge_recalc_catalog.is_some())
             .then(|| self.cells[index].clone());
         state.apply(&mut self.cells[index]);
+        let new_land = self.cells[index].land_type;
+        self.adjust_water_count(old_land, new_land);
         self.set_cell_level(index, state.level);
         if let Some(base) = self.cells[index].retained_high_bridge_base_level() {
             self.level_span.widen(base);
@@ -1842,7 +1907,9 @@ impl ResolvedTerrainGrid {
             if let Some(before) = before {
                 if let Err(error) = self.refresh_saved_cell_presentation(index) {
                     // The restored level was in the span, which never narrows.
+                    let rollback_land = before.land_type;
                     self.cells[index] = before;
+                    self.adjust_water_count(new_land, rollback_land);
                     log::error!("terrain snapshot presentation unavailable at {rx},{ry}: {error}");
                     return false;
                 }

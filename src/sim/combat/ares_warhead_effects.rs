@@ -21,6 +21,7 @@
 //! EMP and AttachEffect: the cell lists plus the airborne FootClass objects,
 //! a flying aircraft at half its distance.
 
+use crate::map::resolved_terrain::ResolvedTerrainGrid;
 use crate::rules::{
     overlay_types::OverlayTypeRegistry, ruleset::RuleSet, warhead_type::WarheadType,
 };
@@ -28,12 +29,17 @@ use crate::sim::combat::world_receiver::{ReceiverRun, commit_entities};
 use crate::sim::combat::{DeathEffects, EntityDamageEvent, RAD_NO_ATTACKER, ReceiverCallFlags};
 use crate::sim::entity_store::EntityStore;
 use crate::sim::game_entity::ares_cell_spread_items;
+use crate::sim::house_diplomacy::HouseAlliances;
 use crate::sim::intern::InternedId;
+use crate::sim::intern::StringInterner;
 use crate::sim::projectile::ProjectileCoord;
+use crate::sim::scenario_session::ScenarioSession;
 use crate::sim::superweapon::invulnerability::{
     InvulnKind, ares_curtain_duration, ares_curtain_time_left, ares_write_curtain_timer,
 };
-use crate::sim::world::Simulation;
+use crate::sim::terrain_object::TerrainObjectStore;
+use crate::sim::vision::FogState;
+use crate::sim::world::{ObjectSubstrate, Simulation};
 
 impl Simulation {
     /// WarheadTypeExt::applyIronCurtain (installed 10052890) with a nonzero
@@ -179,6 +185,135 @@ impl Simulation {
             if let Some(victim) = self.substrate.entities.get_mut(target) {
                 ares_write_curtain_timer(victim, self.session.binary_frame(), Some(new), false);
             }
+        }
+    }
+}
+
+impl ObjectSubstrate {
+    /// After a warhead whose `AttachEffect.Cloakable=yes` grants a cloak, give
+    /// every Techno that holds the attached cloak but has no
+    /// [`crate::sim::cloak_disguise::CloakRuntime`] one
+    /// (`install_cloak_if_absent`): an object whose type has `Cloakable=no`
+    /// never received a runtime at Unlimbo, so the cloak AI would skip it
+    /// (e.g. a `Type=GenericWarhead` cloak support power with `SW.Damage=0`).
+    /// Only a cloak-granting warhead walks the store.
+    pub(crate) fn install_effect_cloaks(&mut self, frame: u32, warhead: &WarheadType) {
+        let grants_cloak = warhead.ares_rules().is_some_and(|ext| {
+            let ae = ext.attach_effect();
+            ae.duration() != 0 && ae.cloakable()
+        });
+        if !grants_cloak {
+            return;
+        }
+        let pending: Vec<u64> = self
+            .entities
+            .values()
+            .filter(|entity| {
+                entity.cloak().is_none() && (entity.cloak_attached() || entity.effect_cloakable())
+            })
+            .map(|entity| entity.stable_id())
+            .collect();
+        for target in pending {
+            self.install_cloak_if_absent(target, frame as i32);
+        }
+    }
+}
+
+/// Apply Ares zero-damage warhead aftermath timers (`Sonar.Duration`,
+/// `DisableWeapons.Duration`, `Flash.Duration`) when `damage == 0` skipped
+/// `MapClass::DamageArea` (`!area_damage_enters`) and the warhead permits
+/// zero-damage effects (`EffectsRequireDamage=no`, default `false`).
+pub(crate) fn apply_ares_zero_damage_aftermath_detonation(
+    substrate: &mut ObjectSubstrate,
+    interner: &StringInterner,
+    session: &ScenarioSession,
+    fog: &FogState,
+    alliances: &HouseAlliances,
+    terrain_objects: &TerrainObjectStore,
+    terrain: Option<&ResolvedTerrainGrid>,
+    coordinate: ProjectileCoord,
+    source_house: Option<InternedId>,
+    warhead: &WarheadType,
+    rules: &RuleSet,
+) {
+    let Some(settings) = warhead.ares_rules() else {
+        return;
+    };
+    if settings.effects_require_damage() {
+        return;
+    }
+    let sonar = settings.combat().sonar_duration();
+    let disable_weapons = settings.combat().disable_weapons_duration();
+    let flash = settings.combat().flash_duration();
+    if sonar <= 0 && disable_weapons <= 0 && flash <= 0 {
+        return;
+    }
+    let frame = session.binary_frame() as i32;
+    let targets = ares_cell_spread_items(
+        &substrate.occupancy,
+        &substrate.entities,
+        &substrate.voxel_anims,
+        interner,
+        terrain_objects,
+        terrain,
+        coordinate,
+        warhead.cell_spread_f64,
+        rules,
+    );
+    for target in targets {
+        let Some(victim) = substrate.entities.get(target) else {
+            continue;
+        };
+        if victim.lifecycle.in_limbo()
+            || !victim.lifecycle.object_alive()
+            || victim.health.current() <= 0
+        {
+            continue;
+        }
+        let allied = source_house.is_some_and(|source| {
+            crate::sim::combat::combat_weapon::is_ally_by_object(
+                Some(alliances),
+                interner,
+                source,
+                victim.owner(),
+            )
+        });
+        if !settings.can_affect_house(
+            source_house.is_some(),
+            source_house == Some(victim.owner()),
+            allied,
+            warhead.affects_allies,
+        ) {
+            continue;
+        }
+        let Some(object) = interner.object_type(victim.type_ref(), rules) else {
+            continue;
+        };
+        let verses = f64::from_bits(warhead.interaction(object.armor_id()).multiplier().bits());
+        if settings.effects_require_verses() && verses < 0.0001 {
+            continue;
+        }
+        if let Some(victim) = substrate.entities.get_mut(target) {
+            if sonar > 0 && victim.seldom.ares.sonar_timer.remaining(frame) < sonar {
+                victim.seldom.ares.sonar_timer.start(frame, sonar);
+            }
+            if disable_weapons > 0
+                && victim.seldom.ares.ares_disable_weapons.remaining(frame) < disable_weapons
+            {
+                victim
+                    .seldom
+                    .ares
+                    .ares_disable_weapons
+                    .start(frame, disable_weapons);
+            }
+        }
+        if flash > 0
+            && substrate
+                .entities
+                .flashing(target)
+                .is_some_and(|flashing| flash > flashing.frames())
+        {
+            Simulation::flash_object(interner, session, fog, alliances, substrate, target, flash);
         }
     }
 }

@@ -422,10 +422,10 @@ pub fn set_camera_position(
     input.pending_camera_scroll_mut().clear();
 }
 
-/// The wheel zoom's playable range, continuous between the ends. At 0.5 the
-/// battlefield shows twice the stock view on each axis; `constrain_zoom_to_texture`
-/// can raise the minimum so the view fits one A texture.
-pub const MIN_ZOOM: f32 = 0.5;
+/// The wheel zoom's playable range, continuous between the ends. Widened to 0.20
+/// for strategic wide-angle command in single-player; `constrain_zoom_to_texture`
+/// automatically enforces each GPU's safe maximum texture floor.
+pub const MIN_ZOOM: f32 = 0.20;
 /// The closest wheel zoom: a world pixel four frame pixels wide.
 pub const MAX_ZOOM: f32 = 4.0;
 /// Wheel notches that double (or halve) the zoom: 2^(1/4) per notch.

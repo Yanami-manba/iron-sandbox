@@ -1,3 +1,4 @@
+// Modified for IronSandbox (2026-12-17) — GPLv3-only
 use super::*;
 use crate::map::entities::EntityCategory;
 use crate::rules::locomotor_type::LocomotorKind;
@@ -78,6 +79,7 @@ fn paid_walk_matches_original_numeric_facing_and_boundary_vectors() {
             100,
             Some(&terrain),
             None,
+            100,
         );
         let proposed = crate::sim::movement::ground_pose::position_world_coord(&entity.position);
         let expected = &row["proposed"];
@@ -196,6 +198,7 @@ fn same_cell_paid_walk_scold_clear_matches_original_commit_tail() {
             100,
             None,
             None,
+            100,
         );
         let position = crate::sim::movement::ground_pose::position_world_coord(&actor.position);
         assert_eq!((position.x / 256, position.y / 256), (9, 10));

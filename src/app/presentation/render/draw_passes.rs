@@ -439,6 +439,26 @@ pub(super) fn dispatch_draw_passes<S>(
         encoder,
         data,
     );
+    let [tac_x, tac_y, tac_w, tac_h] = renderer.frame_to_composition(
+        screen,
+        crate::app::input::camera::tactical_viewport_px(
+            platform,
+            renderer,
+            screen,
+            match_state.match_presentation.sidebar_layout_spec(),
+            settings,
+        ),
+    );
+    let (has_frame_health, fast_plans) = prepare_fast_frame_batches(
+        renderer,
+        match_state
+            .match_presentation
+            .atlases()
+            .selection_overlay()
+            .is_some(),
+        data,
+        [tac_x, tac_y, tac_w, tac_h],
+    );
     let pool: &InstanceBufferPool = &renderer.instance_pool;
     let pose_cache = renderer.unit_frame.poses().borrow();
     let world_depth = renderer.depth_target.view().clone();
@@ -456,16 +476,6 @@ pub(super) fn dispatch_draw_passes<S>(
     //
     // The battlefield's rect is in the composition's pixels, the window's
     // (`docs/en/zoom-one-pass.md`); the frame's own without an Options zoom.
-    let [tac_x, tac_y, tac_w, tac_h] = renderer.frame_to_composition(
-        screen,
-        crate::app::input::camera::tactical_viewport_px(
-            platform,
-            renderer,
-            screen,
-            match_state.match_presentation.sidebar_layout_spec(),
-            settings,
-        ),
-    );
     let ground = GroundFrame {
         terrain: data.terrain,
         smudge: data.smudge,
@@ -568,31 +578,54 @@ pub(super) fn dispatch_draw_passes<S>(
             renderer
                 .terrain_draw_renderer
                 .note_external_passes(encoder, 1);
-            merge_passes::draw_native_object_pass(
-                encoder,
-                super::merge_passes::ObjectDrawPhase::Display,
-                view,
-                &world_depth,
-                &mut renderer.terrain_draw_renderer,
-                [tac_x, tac_y, tac_w, tac_h],
-                &renderer.batch_renderer,
-                pool.get("fogged_objects"),
-                data.fogged_objects,
-                match_state.match_presentation.atlases().overlay_atlas(),
-                match_state.match_presentation.atlases().unit_atlas(),
-                Some(&pose_cache),
-                match_state.match_presentation.atlases().sprite_atlas(),
-                match_state.match_presentation.atlases().palette_set(),
-                match_state
-                    .match_presentation
-                    .atlases()
-                    .building_zshape()
-                    .map_or(renderer.batch_renderer.default_zshape_bind_group(), |z| {
-                        &z.bind_group
-                    }),
-                None,
-                None,
-            );
+            let zshape = match_state
+                .match_presentation
+                .atlases()
+                .building_zshape()
+                .map_or(renderer.batch_renderer.default_zshape_bind_group(), |z| {
+                    &z.bind_group
+                });
+            if let Some(fast_plan) = fast_plans.fogged.as_ref() {
+                merge_passes::draw_fast_ordinary_plan(
+                    encoder,
+                    view,
+                    &world_depth,
+                    &mut renderer.terrain_draw_renderer,
+                    [tac_x, tac_y, tac_w, tac_h],
+                    &renderer.batch_renderer,
+                    pool.get_page("fast_fogged", 0),
+                    data.fogged_objects,
+                    fast_plan,
+                    match_state.match_presentation.atlases().overlay_atlas(),
+                    match_state.match_presentation.atlases().unit_atlas(),
+                    Some(&pose_cache),
+                    match_state.match_presentation.atlases().sprite_atlas(),
+                    match_state.match_presentation.atlases().palette_set(),
+                    zshape,
+                    None,
+                    None,
+                );
+            } else {
+                merge_passes::draw_native_object_pass(
+                    encoder,
+                    super::merge_passes::ObjectDrawPhase::Display,
+                    view,
+                    &world_depth,
+                    &mut renderer.terrain_draw_renderer,
+                    [tac_x, tac_y, tac_w, tac_h],
+                    &renderer.batch_renderer,
+                    pool.get("fogged_objects"),
+                    data.fogged_objects,
+                    match_state.match_presentation.atlases().overlay_atlas(),
+                    match_state.match_presentation.atlases().unit_atlas(),
+                    Some(&pose_cache),
+                    match_state.match_presentation.atlases().sprite_atlas(),
+                    match_state.match_presentation.atlases().palette_set(),
+                    zshape,
+                    None,
+                    None,
+                );
+            }
             pass = begin_main_load_pass(encoder, view, &world_depth);
             pass.set_scissor_rect(tac_x, tac_y, tac_w, tac_h);
         }
@@ -697,14 +730,18 @@ pub(super) fn dispatch_draw_passes<S>(
     // background before rally6D4648. These ranges draw only here; Display's
     // building branch6D916C requests the dynamic turret43DA80 instead. Anim
     // slots and voxel turrets keep their independent later Display positions.
-    for (phase, runs) in [
+    for (phase, runs, fast_plan, fast_key) in [
         (
             merge_passes::ObjectDrawPhase::StaticTree,
             &data.object_layers[2].static_tree_runs,
+            fast_plans.static_tree.as_ref(),
+            "fast_static_tree",
         ),
         (
             merge_passes::ObjectDrawPhase::BuildingBase,
             &data.object_layers[2].building_base_runs,
+            fast_plans.building_base.as_ref(),
+            "fast_building_base",
         ),
     ] {
         if runs.is_empty() {
@@ -714,31 +751,54 @@ pub(super) fn dispatch_draw_passes<S>(
         renderer
             .terrain_draw_renderer
             .note_external_passes(encoder, 1);
-        merge_passes::draw_native_object_pass(
-            encoder,
-            phase,
-            view,
-            &world_depth,
-            &mut renderer.terrain_draw_renderer,
-            [tac_x, tac_y, tac_w, tac_h],
-            &renderer.batch_renderer,
-            pool.get_page("object_layer", 2),
-            &data.object_layers[2],
-            match_state.match_presentation.atlases().overlay_atlas(),
-            match_state.match_presentation.atlases().unit_atlas(),
-            Some(&pose_cache),
-            match_state.match_presentation.atlases().sprite_atlas(),
-            match_state.match_presentation.atlases().palette_set(),
-            match_state
-                .match_presentation
-                .atlases()
-                .building_zshape()
-                .map_or(renderer.batch_renderer.default_zshape_bind_group(), |z| {
-                    &z.bind_group
-                }),
-            None,
-            None,
-        );
+        let zshape = match_state
+            .match_presentation
+            .atlases()
+            .building_zshape()
+            .map_or(renderer.batch_renderer.default_zshape_bind_group(), |z| {
+                &z.bind_group
+            });
+        if let Some(fast_plan) = fast_plan {
+            merge_passes::draw_fast_ordinary_plan(
+                encoder,
+                view,
+                &world_depth,
+                &mut renderer.terrain_draw_renderer,
+                [tac_x, tac_y, tac_w, tac_h],
+                &renderer.batch_renderer,
+                pool.get_page(fast_key, 0),
+                &data.object_layers[2],
+                fast_plan,
+                match_state.match_presentation.atlases().overlay_atlas(),
+                match_state.match_presentation.atlases().unit_atlas(),
+                Some(&pose_cache),
+                match_state.match_presentation.atlases().sprite_atlas(),
+                match_state.match_presentation.atlases().palette_set(),
+                zshape,
+                None,
+                None,
+            );
+        } else {
+            merge_passes::draw_native_object_pass(
+                encoder,
+                phase,
+                view,
+                &world_depth,
+                &mut renderer.terrain_draw_renderer,
+                [tac_x, tac_y, tac_w, tac_h],
+                &renderer.batch_renderer,
+                pool.get_page("object_layer", 2),
+                &data.object_layers[2],
+                match_state.match_presentation.atlases().overlay_atlas(),
+                match_state.match_presentation.atlases().unit_atlas(),
+                Some(&pose_cache),
+                match_state.match_presentation.atlases().sprite_atlas(),
+                match_state.match_presentation.atlases().palette_set(),
+                zshape,
+                None,
+                None,
+            );
+        }
         pass = begin_main_load_pass(encoder, view, &world_depth);
         pass.set_scissor_rect(tac_x, tac_y, tac_w, tac_h);
     }
@@ -781,39 +841,63 @@ pub(super) fn dispatch_draw_passes<S>(
         .terrain_draw_renderer
         .note_external_passes(encoder, 1);
     for layer in 0..=3 {
-        merge_passes::draw_native_object_pass(
-            encoder,
-            super::merge_passes::ObjectDrawPhase::Display,
-            view,
-            &world_depth,
-            &mut renderer.terrain_draw_renderer,
-            [tac_x, tac_y, tac_w, tac_h],
-            &renderer.batch_renderer,
-            pool.get_page("object_layer", layer),
-            &data.object_layers[layer],
-            match_state.match_presentation.atlases().overlay_atlas(),
-            match_state.match_presentation.atlases().unit_atlas(),
-            Some(&pose_cache),
-            match_state.match_presentation.atlases().sprite_atlas(),
-            match_state.match_presentation.atlases().palette_set(),
-            match_state
-                .match_presentation
-                .atlases()
-                .building_zshape()
-                .map_or(renderer.batch_renderer.default_zshape_bind_group(), |z| {
-                    &z.bind_group
-                }),
-            match_state
-                .match_presentation
-                .atlases()
-                .selection_overlay()
-                .zip(
-                    pool.get_page("object_extras", layer)
-                        .map(|(buffer, _)| buffer),
-                )
-                .map(|(overlay, buffer)| (overlay, buffer, Some(renderer.bit_font.atlas()))),
-            Some(&mut renderer.combat_light_renderer),
-        );
+        let zshape = match_state
+            .match_presentation
+            .atlases()
+            .building_zshape()
+            .map_or(renderer.batch_renderer.default_zshape_bind_group(), |z| {
+                &z.bind_group
+            });
+        let extras = match_state
+            .match_presentation
+            .atlases()
+            .selection_overlay()
+            .zip(
+                pool.get_page("object_extras", layer)
+                    .map(|(buffer, _)| buffer),
+            )
+            .map(|(overlay, buffer)| (overlay, buffer, Some(renderer.bit_font.atlas())));
+        if let Some(fast_plan) = fast_plans.layers[layer].as_ref() {
+            merge_passes::draw_fast_ordinary_plan(
+                encoder,
+                view,
+                &world_depth,
+                &mut renderer.terrain_draw_renderer,
+                [tac_x, tac_y, tac_w, tac_h],
+                &renderer.batch_renderer,
+                pool.get_page("fast_object_layer", layer),
+                &data.object_layers[layer],
+                fast_plan,
+                match_state.match_presentation.atlases().overlay_atlas(),
+                match_state.match_presentation.atlases().unit_atlas(),
+                Some(&pose_cache),
+                match_state.match_presentation.atlases().sprite_atlas(),
+                match_state.match_presentation.atlases().palette_set(),
+                zshape,
+                extras,
+                Some(&mut renderer.combat_light_renderer),
+            );
+        } else {
+            merge_passes::draw_native_object_pass(
+                encoder,
+                super::merge_passes::ObjectDrawPhase::Display,
+                view,
+                &world_depth,
+                &mut renderer.terrain_draw_renderer,
+                [tac_x, tac_y, tac_w, tac_h],
+                &renderer.batch_renderer,
+                pool.get_page("object_layer", layer),
+                &data.object_layers[layer],
+                match_state.match_presentation.atlases().overlay_atlas(),
+                match_state.match_presentation.atlases().unit_atlas(),
+                Some(&pose_cache),
+                match_state.match_presentation.atlases().sprite_atlas(),
+                match_state.match_presentation.atlases().palette_set(),
+                zshape,
+                extras,
+                Some(&mut renderer.combat_light_renderer),
+            );
+        }
         if layer == 2 {
             // Tactical6D9427 admits this BuildingClass::Array sweep only
             // after Ground2, before Air3/Top4 and the late Extras sweep.
@@ -848,39 +932,63 @@ pub(super) fn dispatch_draw_passes<S>(
 
     // The distinct retained Top4 follows the Layer3 families.
     let layer = 4;
-    merge_passes::draw_native_object_pass(
-        encoder,
-        super::merge_passes::ObjectDrawPhase::Display,
-        view,
-        &world_depth,
-        &mut renderer.terrain_draw_renderer,
-        [tac_x, tac_y, tac_w, tac_h],
-        &renderer.batch_renderer,
-        pool.get_page("object_layer", layer),
-        &data.object_layers[layer],
-        match_state.match_presentation.atlases().overlay_atlas(),
-        match_state.match_presentation.atlases().unit_atlas(),
-        Some(&pose_cache),
-        match_state.match_presentation.atlases().sprite_atlas(),
-        match_state.match_presentation.atlases().palette_set(),
-        match_state
-            .match_presentation
-            .atlases()
-            .building_zshape()
-            .map_or(renderer.batch_renderer.default_zshape_bind_group(), |z| {
-                &z.bind_group
-            }),
-        match_state
-            .match_presentation
-            .atlases()
-            .selection_overlay()
-            .zip(
-                pool.get_page("object_extras", layer)
-                    .map(|(buffer, _)| buffer),
-            )
-            .map(|(overlay, buffer)| (overlay, buffer, Some(renderer.bit_font.atlas()))),
-        Some(&mut renderer.combat_light_renderer),
-    );
+    let zshape = match_state
+        .match_presentation
+        .atlases()
+        .building_zshape()
+        .map_or(renderer.batch_renderer.default_zshape_bind_group(), |z| {
+            &z.bind_group
+        });
+    let extras = match_state
+        .match_presentation
+        .atlases()
+        .selection_overlay()
+        .zip(
+            pool.get_page("object_extras", layer)
+                .map(|(buffer, _)| buffer),
+        )
+        .map(|(overlay, buffer)| (overlay, buffer, Some(renderer.bit_font.atlas())));
+    if let Some(fast_plan) = fast_plans.layers[layer].as_ref() {
+        merge_passes::draw_fast_ordinary_plan(
+            encoder,
+            view,
+            &world_depth,
+            &mut renderer.terrain_draw_renderer,
+            [tac_x, tac_y, tac_w, tac_h],
+            &renderer.batch_renderer,
+            pool.get_page("fast_object_layer", layer),
+            &data.object_layers[layer],
+            fast_plan,
+            match_state.match_presentation.atlases().overlay_atlas(),
+            match_state.match_presentation.atlases().unit_atlas(),
+            Some(&pose_cache),
+            match_state.match_presentation.atlases().sprite_atlas(),
+            match_state.match_presentation.atlases().palette_set(),
+            zshape,
+            extras,
+            Some(&mut renderer.combat_light_renderer),
+        );
+    } else {
+        merge_passes::draw_native_object_pass(
+            encoder,
+            super::merge_passes::ObjectDrawPhase::Display,
+            view,
+            &world_depth,
+            &mut renderer.terrain_draw_renderer,
+            [tac_x, tac_y, tac_w, tac_h],
+            &renderer.batch_renderer,
+            pool.get_page("object_layer", layer),
+            &data.object_layers[layer],
+            match_state.match_presentation.atlases().overlay_atlas(),
+            match_state.match_presentation.atlases().unit_atlas(),
+            Some(&pose_cache),
+            match_state.match_presentation.atlases().sprite_atlas(),
+            match_state.match_presentation.atlases().palette_set(),
+            zshape,
+            extras,
+            Some(&mut renderer.combat_light_renderer),
+        );
+    }
 
     // --- Step 8: Debug overlays ---
     // Drawn above entities, below fog and UI, in a pass that opens only while
@@ -1165,32 +1273,42 @@ pub(super) fn dispatch_draw_passes<S>(
     // the Options zoom (`docs/en/zoom-one-pass.md`).
     drop(pass);
     let frame_depth = renderer.depth_target.view();
-    let health_cameras = data
-        .object_layers
-        .iter()
-        .any(|layer| !layer.frame_health.is_empty())
-        .then(|| {
-            renderer.batch_renderer.create_frame_world_cameras(
-                renderer.gpu.device(),
-                renderer.batch_renderer.camera_uniform().zoom,
-                (!match_state.sandbox_full_visibility())
-                    .then_some(match_state.match_presentation.atlases().shroud_buffer())
-                    .flatten(),
-            )
-        });
+    if has_frame_health {
+        let zoom = renderer.batch_renderer.camera_uniform().zoom;
+        renderer.batch_renderer.update_frame_world_cameras(
+            renderer.gpu.device(),
+            renderer.gpu.queue(),
+            zoom,
+            (!match_state.sandbox_full_visibility())
+                .then_some(match_state.match_presentation.atlases().shroud_buffer())
+                .flatten(),
+        );
+    }
     let mut pass = begin_main_load_pass(encoder, view, frame_depth);
     pass.set_scissor_rect(tac_x, tac_y, tac_w, tac_h);
-    if let Some(cameras) = &health_cameras {
-        for (layer, objects) in data.object_layers.iter().enumerate() {
-            super::object_extras::draw_frame_health(
+    if has_frame_health {
+        let cameras = renderer.batch_renderer.frame_world_cameras();
+        if renderer.terrain_draw_renderer.mass_battle_fast_render() {
+            super::object_extras::draw_frame_health_batched(
                 &mut pass,
                 &renderer.batch_renderer,
                 match_state.match_presentation.atlases().selection_overlay(),
-                pool.get_page("object_extras", layer)
-                    .map(|(buffer, _)| buffer),
-                objects,
-                [&cameras[0], &cameras[1]],
+                pool.get("frame_health_bg"),
+                pool.get("frame_health_fill"),
+                cameras,
             );
+        } else {
+            for (layer, objects) in data.object_layers.iter().enumerate() {
+                super::object_extras::draw_frame_health(
+                    &mut pass,
+                    &renderer.batch_renderer,
+                    match_state.match_presentation.atlases().selection_overlay(),
+                    pool.get_page("object_extras", layer)
+                        .map(|(buffer, _)| buffer),
+                    objects,
+                    cameras,
+                );
+            }
         }
     }
     // A zoomed match draws the battlefield's screen-fixed text, with its
@@ -2158,6 +2276,156 @@ pub(crate) fn draw_bridge_shadows(
         ),
         tactical,
     )
+}
+
+#[derive(Default)]
+struct FastFramePlans {
+    fogged: Option<merge_passes::FastOrdinaryPlan>,
+    static_tree: Option<merge_passes::FastOrdinaryPlan>,
+    building_base: Option<merge_passes::FastOrdinaryPlan>,
+    layers: [Option<merge_passes::FastOrdinaryPlan>; 5],
+}
+
+/// Compact zoomed frame-lattice health strips and `MassBattleFastRender`
+/// page-bucketed object passes into pooled GPU buffers before `pool` is
+/// borrowed immutably for the frame's render passes.
+fn prepare_fast_frame_batches(
+    renderer: &mut RendererState,
+    has_selection_overlay: bool,
+    data: &DrawPassData<'_>,
+    tactical: [u32; 4],
+) -> (bool, FastFramePlans) {
+    let fast_mass_battle = renderer.terrain_draw_renderer.mass_battle_fast_render();
+    let has_frame_health = data
+        .object_layers
+        .iter()
+        .any(|layer| !layer.frame_health.is_empty());
+    if fast_mass_battle && has_frame_health {
+        let mut bg = renderer.instance_pool.take_instance_scratch();
+        let mut fill = renderer.instance_pool.take_instance_scratch();
+        super::object_extras::collect_frame_health_instances(
+            data.object_layers,
+            &mut bg,
+            &mut fill,
+        );
+        renderer.instance_pool.upload_on_device(
+            renderer.gpu.device(),
+            renderer.gpu.queue(),
+            "frame_health_bg",
+            &bg,
+        );
+        renderer.instance_pool.upload_on_device(
+            renderer.gpu.device(),
+            renderer.gpu.queue(),
+            "frame_health_fill",
+            &fill,
+        );
+        renderer.instance_pool.return_instance_scratch(bg);
+        renderer.instance_pool.return_instance_scratch(fill);
+    }
+
+    let mut plans = FastFramePlans::default();
+    if fast_mass_battle {
+        let mut scratch = renderer.instance_pool.take_instance_scratch();
+        if !data.fogged_objects.runs.is_empty()
+            && let Some(plan) = merge_passes::build_fast_ordinary_plan(
+                merge_passes::ObjectDrawPhase::Display,
+                data.fogged_objects,
+                &renderer.terrain_draw_renderer,
+                tactical,
+                false,
+                None,
+                &mut scratch,
+            )
+        {
+            if plan.has_draws() {
+                renderer.instance_pool.upload_page_on_device(
+                    renderer.gpu.device(),
+                    renderer.gpu.queue(),
+                    "fast_fogged",
+                    0,
+                    &scratch,
+                );
+            }
+            plans.fogged = Some(plan);
+        }
+        if !data.object_layers[2].static_tree_runs.is_empty()
+            && let Some(plan) = merge_passes::build_fast_ordinary_plan(
+                merge_passes::ObjectDrawPhase::StaticTree,
+                &data.object_layers[2],
+                &renderer.terrain_draw_renderer,
+                tactical,
+                false,
+                None,
+                &mut scratch,
+            )
+        {
+            if plan.has_draws() {
+                renderer.instance_pool.upload_page_on_device(
+                    renderer.gpu.device(),
+                    renderer.gpu.queue(),
+                    "fast_static_tree",
+                    0,
+                    &scratch,
+                );
+            }
+            plans.static_tree = Some(plan);
+        }
+        if !data.object_layers[2].building_base_runs.is_empty()
+            && let Some(plan) = merge_passes::build_fast_ordinary_plan(
+                merge_passes::ObjectDrawPhase::BuildingBase,
+                &data.object_layers[2],
+                &renderer.terrain_draw_renderer,
+                tactical,
+                false,
+                None,
+                &mut scratch,
+            )
+        {
+            if plan.has_draws() {
+                renderer.instance_pool.upload_page_on_device(
+                    renderer.gpu.device(),
+                    renderer.gpu.queue(),
+                    "fast_building_base",
+                    0,
+                    &scratch,
+                );
+            }
+            plans.building_base = Some(plan);
+        }
+        for (layer, ground) in data.object_layers.iter().enumerate() {
+            if ground.runs.is_empty() {
+                continue;
+            }
+            let has_extras = has_selection_overlay
+                && renderer
+                    .instance_pool
+                    .get_page("object_extras", layer)
+                    .is_some();
+            if let Some(plan) = merge_passes::build_fast_ordinary_plan(
+                merge_passes::ObjectDrawPhase::Display,
+                ground,
+                &renderer.terrain_draw_renderer,
+                tactical,
+                has_extras,
+                Some(&renderer.combat_light_renderer),
+                &mut scratch,
+            ) {
+                if plan.has_draws() {
+                    renderer.instance_pool.upload_page_on_device(
+                        renderer.gpu.device(),
+                        renderer.gpu.queue(),
+                        "fast_object_layer",
+                        layer,
+                        &scratch,
+                    );
+                }
+                plans.layers[layer] = Some(plan);
+            }
+        }
+        renderer.instance_pool.return_instance_scratch(scratch);
+    }
+    (has_frame_health, plans)
 }
 
 #[cfg(all(test, tests_app_presentation_render))]

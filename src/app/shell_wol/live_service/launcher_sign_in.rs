@@ -290,6 +290,9 @@ impl LauncherSignIn {
 #[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
 fn exchange(lobby: &str, ticket: &str, edition: &str) -> Option<SignIn> {
     use std::io::Read;
+    if crate::app::lobby_http::is_blocked_upstream_host(lobby) {
+        return None;
+    }
     let agent: ureq::Agent = ureq::Agent::config_builder()
         // A lobby that is not https passed `lobby_base_url` only in a local test build.
         .https_only(lobby.starts_with("https://"))

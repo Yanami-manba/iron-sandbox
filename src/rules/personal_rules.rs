@@ -419,7 +419,7 @@ fn original_data_fixes(root: &IniFile) -> String {
 }
 
 /// The most of each superweapon building Superweapon Limit allows.
-pub const SUPERWEAPON_LIMIT_MAX: u8 = 20;
+pub const SUPERWEAPON_LIMIT_MAX: u8 = 250;
 
 /// A Superweapon Limit from VERA.INI, a network room or a Game Options slider
 /// as the game plays it: 0 (off) below 2, at most [`SUPERWEAPON_LIMIT_MAX`].
@@ -969,7 +969,11 @@ mod tests {
         );
         assert_eq!(
             scenario(99),
-            ([(20, true), (i32::MAX, false), (1, false)], true)
+            ([(99, true), (i32::MAX, false), (1, false)], true)
+        );
+        assert_eq!(
+            scenario(300),
+            ([(250, true), (i32::MAX, false), (1, false)], true)
         );
     }
 

@@ -27,7 +27,7 @@ COMMANDS = {
     MOTION: ['test', '--locked', '--lib', '-p', 'vera20k-sim-runtime', MOTION_CASE, '--', '--nocapture'],
     TEST: ['test', '--locked', '--lib', '-p', 'vera20k-sim-pathfinding',
            'sim::pathfinding::zone_map::history_hash_tests'],
-    GAME: ['build', '--locked', '--profile', 'fast', '-p', 'vera20k', '--bin', 'vera20k'],
+    GAME: ['build', '--locked', '--profile', 'fast', '-p', 'vera20k', '--bin', 'IronSandbox'],
 }
 EDITS = {
     MOTION: ('src/sim/movement/motion_query.rs', MOTION_HEAD,
@@ -92,7 +92,7 @@ def measure(root: Path, job: str, runner: Path, started: threading.Event) -> dic
             if not any(tag in line and ' ... ok' in line for line in lines):
                 raise RuntimeError(f'The edited test did not pass: {output[-1500:]}')
         else:
-            binary = subprocess.check_output([*command, '--resolve', 'vera20k', '--profile', 'fast'],
+            binary = subprocess.check_output([*command, '--resolve', 'IronSandbox', '--profile', 'fast'],
                                              cwd=root, env=env, text=True).strip()
             version = json.loads(subprocess.check_output([binary, '--version'], cwd=root))
             if not version['version'].endswith(tag):

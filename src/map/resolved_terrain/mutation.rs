@@ -118,7 +118,9 @@ impl ResolvedTerrainGrid {
             terrain_cell.speed_costs,
             terrain_cell.ground_walk_blocked,
         );
-        old_overlay_zone_type != terrain_cell.overlay_zone_type || old != new
+        let changed = old_overlay_zone_type != terrain_cell.overlay_zone_type || old != new;
+        self.adjust_water_count(old.2, new.2);
+        changed
     }
 
     /// RecalcZoneType (`0x00483C80`) of one cell whose terrain inputs are

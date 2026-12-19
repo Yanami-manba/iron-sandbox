@@ -1,3 +1,4 @@
+// Modified for IronSandbox (2026-12-17) — GPLv3-only
 //! The crate effect arms of `CellClass::PickupCrate @ 0x00481A00` other than
 //! Speed ([`super::speed`]): the radius multipliers (Armor `0x00482D56`,
 //! Firepower `0x00483125`), Veteran `0x00482972`, HealBase `0x00482B8F`,
@@ -293,6 +294,26 @@ impl CrateMultipliers {
     /// `Techno+0x160` itself in a game Ares doesn't play in.
     pub(crate) const fn crate_firepower(self) -> NativeF64Bits {
         self.firepower
+    }
+
+    /// Offline trainer fixed-tier Firepower crate buff: raises `firepower` to at least `target` (non-stacking).
+    pub(crate) fn apply_trainer_firepower_floor(&mut self, target: f64) -> bool {
+        let cur = f64::from_bits(self.firepower.bits());
+        if cur >= target {
+            return false;
+        }
+        self.firepower = NativeF64Bits::from_bits(target.to_bits());
+        true
+    }
+
+    /// Offline trainer fixed-tier Armor crate buff: raises `armor` to at least `target` (non-stacking).
+    pub(crate) fn apply_trainer_armor_floor(&mut self, target: f64) -> bool {
+        let cur = f64::from_bits(self.armor.bits());
+        if cur >= target {
+            return false;
+        }
+        self.armor = NativeF64Bits::from_bits(target.to_bits());
+        true
     }
 
     /// Install a fixture's armor multiplier.

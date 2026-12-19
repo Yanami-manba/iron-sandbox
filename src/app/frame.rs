@@ -595,6 +595,9 @@ impl App {
                 extra_debug_active,
                 spectator_map_view,
             );
+            if let Some(enabled) = panel.take_pending_mass_battle_fast_render() {
+                state.settings.set_mass_battle_fast_render(enabled);
+            }
         }
         #[cfg(feature = "debug-tools")]
         {
@@ -3432,7 +3435,8 @@ impl App {
                 // online, ThrottleFrame also draws while it waits
                 // (`tactical_composite`). Captures and the actor observer
                 // record every draw's composite.
-                let cadence = if verdict == Some(ProbeVerdict::DrawMotion) {
+                let motion_only = verdict == Some(ProbeVerdict::DrawMotion);
+                let cadence = if motion_only {
                     crate::app::presentation::tactical_composite::CompositeCadence::PerMainTick
                 } else if shell_capture.is_some()
                     || hidden_run.is_some()
@@ -3489,6 +3493,7 @@ impl App {
                         &mut encoder,
                         times,
                         cadence,
+                        motion_only,
                     );
                     state.renderer.depth_target.end_zoomed_frame();
                     let render_output = result?;
@@ -3547,6 +3552,7 @@ impl App {
                         &mut encoder,
                         times,
                         cadence,
+                        motion_only,
                     )?;
                     // A subscribed whole-map viewer reads the composed frame
                     // back for the dashboard. That frame is the map's own
@@ -4552,6 +4558,7 @@ fn render_game_with_surrender(
     encoder: &mut wgpu::CommandEncoder,
     times: render::GameRenderTimes,
     cadence: crate::app::presentation::tactical_composite::CompositeCadence,
+    motion_only: bool,
 ) -> anyhow::Result<render::GameRenderOutput> {
     let rules_source =
         crate::app::shell_rules::RulesSource::of(frontend.chrome.shell_route(), frontend.chrome.screen());
@@ -4585,6 +4592,7 @@ fn render_game_with_surrender(
         audio,
         settings,
         random,
+        motion_only,
     };
     render::render_game(
         &mut ctx,

@@ -14,9 +14,11 @@ import xml.etree.ElementTree as ET
 
 
 SOURCE = Path(__file__).resolve().parents[1] / ".github/release/windows/signing.py"
-SPEC = importlib.util.spec_from_file_location("windows_signing", SOURCE)
-signing = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(signing)
+signing = None
+if SOURCE.is_file():
+    SPEC = importlib.util.spec_from_file_location("windows_signing", SOURCE)
+    signing = importlib.util.module_from_spec(SPEC)
+    SPEC.loader.exec_module(signing)
 FINGERPRINT = "AB" * 32
 
 
@@ -67,6 +69,7 @@ def waiting_result(directory, data):
     return candidate, subprocess.CompletedProcess([], 2, b"", error.encode())
 
 
+@unittest.skipUnless(SOURCE.is_file(), "upstream .github/release/windows/signing.py not shipped in IronSandbox fork")
 class WindowsSigningTests(unittest.TestCase):
     def test_only_the_exact_signature_needed_failure_is_accepted(self):
         with tempfile.TemporaryDirectory() as temporary:

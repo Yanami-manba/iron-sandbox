@@ -185,9 +185,7 @@ impl PerfRecorder {
     }
 
     fn open() -> Option<File> {
-        let mut dir = crate::util::platform_dir::get()
-            .map(PathBuf::from)
-            .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+        let mut dir = crate::util::config::active_settings_dir_for_runtime();
         dir.push("perf");
         if let Err(error) = std::fs::create_dir_all(&dir) {
             log::warn!("perf: cannot create {}: {error}", dir.display());

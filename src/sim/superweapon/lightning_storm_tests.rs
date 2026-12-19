@@ -832,3 +832,46 @@ fn lightning_storm_max_concurrent_reads_and_clamps() {
         );
     }
 }
+
+/// When a storm cap decreases while extra slots remain occupied and slot 0 has
+/// naturally ended, `fire_super_weapon` must refuse admission instead of
+/// reusing vacant slot 0 above the reduced cap.
+#[test]
+fn reserve_slot_respects_reduced_cap_even_when_slot_zero_is_vacant() {
+    let (rules_cap3, mut sim, ids) = concurrency_world(3);
+    let (rules_cap2, _, _) = concurrency_world(2);
+    // Start storm #1 in slot 0 at frame 1000.
+    assert!(fire_storm(&mut sim, &rules_cap3, ids[0], (10, 10)));
+    // Advance clock to frame 1050 (without spawning clouds on slot 0) and start
+    // storms #2 and #3 in extra slots 1 and 2.
+    sim.session.set_binary_frame_for_test(1050);
+    assert!(fire_storm(&mut sim, &rules_cap3, ids[1], (25, 25)));
+    assert!(fire_storm(&mut sim, &rules_cap3, ids[0], (40, 40)));
+    assert_eq!(sim.lightning_storm.count_occupied(), 3);
+
+    // Expire slot 0 naturally at frame 1181 -> 1182 while extra slots 1 and 2
+    // (started at frame 1050, duration 180 -> expire at 1231) remain active.
+    process_frame(&mut sim, &rules_cap3, 1181);
+    process_frame(&mut sim, &rules_cap3, 1182);
+    assert!(
+        !sim.lightning_storm.globals_for_test().0,
+        "slot 0 must have naturally finished by frame 1182"
+    );
+    assert_eq!(sim.lightning_storm.count_occupied(), 2);
+
+    // Under reduced cap 2, slot 0 is vacant, yet 2 storms are already active:
+    // admission must be refused.
+    assert!(
+        !fire_storm(&mut sim, &rules_cap2, ids[1], (50, 50)),
+        "must refuse vacant slot 0 reuse when count_occupied (2) >= reduced cap (2)"
+    );
+    assert_eq!(sim.lightning_storm.count_occupied(), 2);
+
+    // Positive control: cap 3 still reuses vacant slot 0 cleanly.
+    assert!(
+        fire_storm(&mut sim, &rules_cap3, ids[1], (50, 50)),
+        "cap 3 must still reuse vacant slot 0 when count_occupied is 2"
+    );
+    assert_eq!(sim.lightning_storm.count_occupied(), 3);
+    assert_eq!(sim.lightning_storm.globals_for_test().5, (50, 50));
+}

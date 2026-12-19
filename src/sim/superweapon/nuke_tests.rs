@@ -613,3 +613,86 @@ fn retail_nuke_wait_and_flash_survive_save_and_load() {
     assert!(sim.projectiles.get(id).is_none(), "detonated");
     assert_eq!(sim.session.lighting().nuke_flash_for_test().0, 0);
 }
+
+#[test]
+fn phase3_r5_multi_silo_types_launch_selects_second_silo_type() {
+    let rules = RuleSet::from_ini(&crate::sim::arena_fixture::clear_ground_ini(
+        "[InfantryTypes]\n[VehicleTypes]\n[AircraftTypes]\n\
+         [BuildingTypes]\n0=SILO_A\n1=SILO_B\n\
+         [SuperWeaponTypes]\n0=NukeSpecial\n\
+         [NukeSpecial]\nType=MultiMissile\nRechargeTime=1\n\
+         [SILO_A]\nStrength=1000\nNukeSilo=yes\nSuperWeapon=NukeSpecial\nFoundation=1x1\n\
+         [SILO_B]\nStrength=1000\nNukeSilo=yes\nSuperWeapon=NukeSpecial\nFoundation=1x1\n",
+    ))
+    .unwrap();
+    let mut sim = Simulation::with_seed(41);
+    crate::sim::world::intern_rule_type_ids(&mut sim.interner, &rules);
+    sim.resolve_type_handles(&rules);
+    let owner = sim.interner.intern("Russians");
+    sim.houses.register(crate::sim::house_state::HouseState::new(
+        owner, 1, None, true, 0, 10,
+    ));
+    let silo_b = sim
+        .spawn_object_at_height("SILO_B", "Russians", 10, 10, 0, 0, &rules)
+        .unwrap();
+    let sw_type_id = sim.interner.intern("NukeSpecial");
+    let sw = rules.super_weapon("NukeSpecial").unwrap().clone();
+    let mut instance = super::SuperWeaponInstance::new(sw_type_id, owner, 0);
+    instance.is_active = true;
+    instance.is_ready = true;
+    instance.charge_start_tick = 0;
+    instance.charge_duration = 10;
+    sim.super_weapons
+        .map_mut_for_test()
+        .entry(owner)
+        .or_default()
+        .insert(sw_type_id, instance);
+
+    let launched = super::nuke::launch(
+        &mut sim.substrate,
+        &mut sim.interner,
+        &mut sim.terrain_objects,
+        &sim.ore_growth_config,
+        &mut sim.ore_growth_state,
+        &sim.session,
+        &sim.object_placement_scope,
+        &mut sim.scenario_rng,
+        &mut sim.native_unique_ids,
+        &mut sim.lifecycle_test_events,
+        &mut sim.sound_events,
+        &mut sim.projectiles,
+        &mut sim.waves,
+        &mut sim.houses,
+        &mut sim.map,
+        &mut sim.dirty_cells,
+        &sim.super_weapons,
+        &mut sim.alpha_shapes,
+        &rules,
+        owner,
+        sw_type_id,
+        &sw,
+        (22, 24),
+        true,
+    );
+    assert!(
+        launched,
+        "owning only the second silo type SILO_B must still launch NukeSpecial"
+    );
+    assert_eq!(
+        sim.substrate
+            .entities
+            .get(silo_b)
+            .unwrap()
+            .mission
+            .current()
+            .known(),
+        Some(crate::sim::mission::MissionType::Missile)
+    );
+    assert_eq!(
+        match &sim.substrate.entities.get(silo_b).unwrap().mission_leaf {
+            crate::sim::mission::MissionLeafState::Building(leaf) => leaf.own_nuke_target(),
+            _ => None,
+        },
+        Some((22, 24))
+    );
+}

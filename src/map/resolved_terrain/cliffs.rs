@@ -299,7 +299,10 @@ impl ResolvedTerrainGrid {
                             &mut changed_cells,
                         );
                     }
+                    let old_land = self.cells[cell_index].land_type;
                     recalc_dynamic_tile_attributes(&mut self.cells[cell_index], prototype);
+                    let new_land = self.cells[cell_index].land_type;
+                    self.adjust_water_count(old_land, new_land);
                     self.radar_color_valid[cell_index] = true;
                     self.damaged_radar_metadata[cell_index] = None;
                     if !changed_cells.contains(&(x, y)) {

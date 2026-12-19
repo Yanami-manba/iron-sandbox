@@ -1,3 +1,4 @@
+// Modified for IronSandbox (2026-12-17) — GPLv3-only
 //! Modifiers (RFC 0001 section 6c, appendix 7.2 and 7.3): timed changes a
 //! module puts on an object's modifiable property.
 //!
@@ -531,16 +532,17 @@ impl GameEntity {
     }
 
     /// The speed stage of GetCurrentSpeed: Phobos' AttachEffect product and
-    /// the module modifiers.
+    /// the module modifiers, plus offline trainer Overcap Veterancy (`Lv.3-5`) speed boost.
     pub fn effect_speed_multiplier(&self) -> f64 {
         self.with_module_modifiers(Stat::Speed, self.phobos_speed_multiplier())
+            * self.veterancy.overcap_speed_factor()
     }
 
     /// The module `SpeedMultiplier` alone, 1.0 without one: the factor Fly,
     /// Jumpjet and Rocket movement apply to their type speed, which no
     /// Phobos stage reaches (see the module documentation).
     pub(crate) fn module_speed_factor(&self) -> f64 {
-        self.with_module_modifiers(Stat::Speed, 1.0)
+        self.with_module_modifiers(Stat::Speed, 1.0) * self.veterancy.overcap_speed_factor()
     }
 
     /// A type speed in leptons per frame scaled by

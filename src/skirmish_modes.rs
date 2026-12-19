@@ -375,7 +375,10 @@ pub fn skirmish_modes_from_selected_ini(
             })
             .ok()
     });
-    if let Some(client) = assets.client_install() {
+    if let Some(client) = assets
+        .client_install()
+        .filter(|client| client.skirmish_authoritative())
+    {
         modes.retain_mut(|mode| {
             // The native mode supplies gameplay policy. The client list
             // tells us which of those modes can use its supplied maps.

@@ -578,7 +578,7 @@ impl NativeTiberiumClassState {
 }
 
 /// Persistent tiberium growth and spread state. Lives in ProductionState.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct OreGrowthState {
     /// Cells in the overlay storage (map_width * map_height).
     total_cells: usize,

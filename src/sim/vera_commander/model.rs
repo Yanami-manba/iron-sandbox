@@ -11,14 +11,37 @@
 
 use std::collections::BTreeMap;
 
-use crate::rules::armor::armor_index;
-use crate::rules::locomotor_type::MovementZone;
+use crate::rules::armor::{ArmorId, RETAIL_ARMOR_NAMES};
+use crate::rules::locomotor_type::{MovementZone, SpeedType};
 use crate::rules::object_type::{FactoryType, ObjectCategory, ObjectType};
 use crate::rules::ruleset::RuleSet;
 use crate::sim::intern::{InternedId, StringInterner};
 
 /// The retail armor classes.
 pub(crate) const ARMORS: usize = 11;
+
+/// Generic tactical role of an airborne or aircraft unit, inferred purely from
+/// rules, weapon, projectile, warhead, and locomotor attributes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) enum AirRole {
+    #[default]
+    None,
+    /// Fixed-wing support escort jet whose primary weapon (after `AirburstWeapon`
+    /// resolution) deals minimal direct damage (`<= 5` or `max_verses <= 0.10`),
+    /// has `0%` verses against structure armors, and applies an `AttachEffect`
+    /// or `EMP` status debuff.
+    DebuffSupportJet,
+    /// `JumpJet` or flying `SpeedType::Hover` unit whose primary weapon has
+    /// `damage <= 1` with `is_laser`, `EMP`, or `AttachEffect` freeze/debuff support.
+    HoverSupportSead,
+    /// Lethal `JumpJet` or flying `SpeedType::Hover` gunship / aerial vanguard.
+    HoverGunshipSead,
+    /// Lethal fixed-wing or heavy airship bomber (`cost >= 1800` or single-sortie
+    /// structure damage `>= 450`).
+    HeavyCoreBomber,
+    /// Standard lethal fixed-wing tactical strike fighter.
+    TacticalStrikeFighter,
+}
 
 /// What an object is to the commander.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -183,6 +206,14 @@ pub(crate) struct Profile {
     /// Longest standoff range against ground/building targets (including
     /// deployed artillery range).
     pub siege_range: i32,
+    /// Generic tactical air role for fixed-wing aircraft and hover/jumpjet fliers.
+    pub air_role: AirRole,
+    /// Non-airport-bound flying `JumpJet` or `SpeedType::Hover` platform eligible
+    /// for `< 35%` HP preservation retreat and SEAD vanguard operations.
+    pub hover_airborne: bool,
+    /// Bitmask of target armors (`0..ARMORS`) affected (`verses > 0%`) by this
+    /// unit's enemy-affecting debuff / EMP / freeze warheads.
+    pub debuff_armors: u16,
 }
 
 /// Damage per 1000 frames a mind controller is counted to deal: it takes
@@ -298,6 +329,64 @@ fn reach_of(weapon: &crate::rules::weapon_type::WeaponType, rules: &RuleSet) -> 
         .as_deref()
         .and_then(|name| rules.projectile(name))
         .map_or((false, true), |projectile| (projectile.aa, projectile.ag))
+}
+
+/// Read `warhead`'s multiplier against retail armor slot `armor` (`0..ARMORS`),
+/// honoring both Ares retained `ares_verses` (`WarheadType::interaction`) and stock
+/// `verses_f64`.
+#[inline]
+fn warhead_verse_at(warhead: &crate::rules::warhead_type::WarheadType, armor: usize) -> f64 {
+    f64::from_bits(
+        warhead
+            .interaction(ArmorId::from_index(armor))
+            .multiplier()
+            .bits(),
+    )
+}
+
+/// Map `object.armor` to its retail `0..ARMORS` slot (`none..special_2`), or
+/// classify custom Ares armor names into the matching category bucket so custom
+/// structure/vehicle/infantry armors never collapse onto `0` (`none`).
+fn effective_armor_slot(object: &ObjectType) -> usize {
+    if object.armor.trim().is_empty() {
+        return 0;
+    }
+    if let Some(idx) = RETAIL_ARMOR_NAMES
+        .iter()
+        .position(|candidate| candidate.eq_ignore_ascii_case(&object.armor))
+    {
+        return idx;
+    }
+    let lower = object.armor.to_ascii_lowercase();
+    match object.category {
+        ObjectCategory::Building => {
+            if lower.contains("concrete") {
+                8
+            } else if lower.contains("steel") || lower.contains("defense") {
+                7
+            } else {
+                6
+            }
+        }
+        ObjectCategory::Vehicle | ObjectCategory::Aircraft => {
+            if lower.contains("heavy") || lower.contains("capital") {
+                5
+            } else if lower.contains("medium") {
+                4
+            } else {
+                3
+            }
+        }
+        ObjectCategory::Infantry => {
+            if lower.contains("plate") || lower.contains("hero") {
+                2
+            } else if lower.contains("flak") || lower.contains("rock") {
+                1
+            } else {
+                0
+            }
+        }
+    }
 }
 
 impl Profile {
@@ -432,7 +521,7 @@ impl Profile {
             kind: Kind::Other,
             cost: object.cost.max(0),
             hp: object.strength.max(1),
-            armor: armor_index(&object.armor).index().min(ARMORS - 1),
+            armor: effective_armor_slot(object).min(ARMORS - 1),
             sight: object
                 .sight
                 .clamp(0, i32::from(crate::sim::vision::MAX_SIGHT_RANGE)),
@@ -453,7 +542,8 @@ impl Profile {
             underwater: object.underwater,
             flies: object.category == ObjectCategory::Aircraft
                 || object.considered_aircraft
-                || object.jumpjet,
+                || object.jumpjet
+                || object.movement_zone == MovementZone::Fly,
             naval: object.naval,
             // As `TechnoClass::SelectNavalTargetingWeapon` and the fire
             // error read them (`sim::combat`): 0 spares a submerged
@@ -522,7 +612,14 @@ impl Profile {
             drainable: object.category == ObjectCategory::Building && object.drainable,
             organic: object.organic,
             siege_range: 0,
+            air_role: AirRole::None,
+            hover_airborne: false,
+            debuff_armors: 0,
         };
+        profile.hover_airborne = profile.flies
+            && !profile.airport_bound
+            && object.category != ObjectCategory::Building
+            && (object.jumpjet || object.speed_type == SpeedType::Hover);
         // The weapon slot a deployed unit fires (`DeployFireWeapon=`).
         let deployed_slot = usize::try_from(object.deploy_fire_weapon).unwrap_or(1);
         // A gattling's weapons speed up as it keeps firing: its middle stage
@@ -546,6 +643,16 @@ impl Profile {
                 .enumerate()
                 .collect(),
         };
+        let mut max_struct_sortie_load: i64 = 0;
+        let mut saw_primary_weapon = false;
+        let mut primary_max_damage: i32 = 0;
+        let mut primary_max_verses: f64 = 0.0;
+        let mut primary_struct_verses_zero = true;
+        let mut primary_has_debuff = false;
+        let mut primary_is_laser_or_debuff = false;
+        let mut primary_vertical_bomb = false;
+        let mut has_non_camera_weapon = false;
+
         for (slot, weapon) in arms {
             let Some(weapon) = weapon.as_ref().and_then(|weapon| rules.weapon(weapon)) else {
                 continue;
@@ -556,8 +663,12 @@ impl Profile {
             if weapon.never_use {
                 continue;
             }
+            if !weapon.camera {
+                has_non_camera_weapon = true;
+            }
             profile.drains_buildings |= weapon.drain_weapon;
             let deployed = slot == deployed_slot;
+            let is_primary_slot = slot == 0 || slot == usize::MAX;
             // A spawner's own weapon only launches (`Spawner=`): what it
             // deals is its spawns' blows.
             let spawns = if weapon.spawner {
@@ -570,156 +681,325 @@ impl Profile {
             } else {
                 None
             };
-            let warhead_name = match &spawns {
-                Some(spawns) => Some(spawns.warhead.as_str()),
-                None => weapon.warhead.as_deref(),
+            let proj = if spawns.is_none() {
+                weapon
+                    .projectile
+                    .as_deref()
+                    .and_then(|name| rules.projectile(name))
+            } else {
+                None
             };
-            let Some(warhead) = warhead_name.and_then(|name| rules.warhead(name)) else {
-                continue;
-            };
-            let (aa, ag) = match &spawns {
-                Some(spawns) => (spawns.aa, spawns.ag),
-                None => reach_of(weapon, rules),
-            };
+            let airburst_child = proj
+                .and_then(|p| p.airburst_weapon.as_deref())
+                .and_then(|name| rules.weapon(name))
+                .filter(|child| !child.never_use);
+            let proj_cluster = i64::from(proj.map_or(1, |p| p.cluster.max(1)));
+            if is_primary_slot && !weapon.camera {
+                saw_primary_weapon = true;
+                primary_is_laser_or_debuff |= weapon.is_laser;
+                primary_vertical_bomb |= proj.is_some_and(|p| p.vertical || p.dropping);
+            }
+
             let rof = i64::from(weapon.rof.max(1));
-            let mut rate = match &spawns {
-                Some(spawns) => spawns.rate,
-                None => {
-                    i64::from(weapon.damage.max(0)) * i64::from(weapon.burst.max(1)) * 1000 / rof
-                }
-            };
-            if warhead.mind_control {
-                rate = rate.max(MIND_CONTROL_RATE);
-            }
-            if warhead.ivan_bomb {
-                // The bomb goes off `IvanTimedDelay=` frames after it is
-                // planted, one to a target.
-                let damage = &rules.combat_damage;
-                rate = i64::from(damage.ivan_damage.max(0)) * 1000
-                    / (i64::from(damage.ivan_timed_delay.max(0)) + rof);
-            }
-            if weapon.suicide {
-                // One blast in a fight of about `FIGHT_FRAMES`.
-                rate = i64::from(weapon.damage.max(0)) * 1000 / FIGHT_FRAMES;
-            }
-            if weapon.is_mag_beam {
-                // The beam holds one vehicle at a time; it hurts when it
-                // drops it.
-                rate = rate.min(MAG_BEAM_RATE);
-            }
-            if warhead.psychedelic {
-                // Its gas turns units on their own side for a while.
-                rate = rate.min(PSYCHEDELIC_RATE);
-            }
-            // One load: every shot of its ammunition.
-            let load = i64::from(weapon.damage.max(0))
-                * i64::from(weapon.burst.max(1))
-                * i64::from(object.ammo.max(1));
-            if profile.airport_bound {
-                // Strikes, flies home and reloads: about a third of its time
-                // over the target.
-                rate /= 3;
-            }
-            let parasite = warhead.parasite && !warhead.culling;
-            // It hunts vehicles if it latches on them: a Terror Drone, not a
-            // dog, whose bite hurts infantry only.
-            profile.parasite |= parasite
-                && rate > 0
-                && warhead
-                    .verses_f64
-                    .iter()
-                    .skip(3)
-                    .take(3)
-                    .any(|&verses| verses > 0.0);
-            // Splash hits the units around the one it aims at as well,
-            // falling off to `PercentAtMax=` at its edge; read in hundredths,
-            // so the weighing stays integer math.
-            let spread = (warhead.cell_spread_f64.clamp(0.0, 10.0) * 100.0).round() as i64;
-            let falloff = 100 + (warhead.percent_at_max_f64.clamp(0.0, 1.0) * 100.0).round() as i64;
-            let splash_infantry = (100 + spread * falloff / 100).min(SPLASH_INFANTRY_MAX);
-            let splash_vehicle = (100 + spread * falloff * 3 / 1000).min(SPLASH_VEHICLE_MAX);
             let range = if weapon.range_leptons < 0 {
                 64
             } else {
                 weapon.range_leptons / 256
             };
-            if weapon.damage < 0 {
-                // It mends what its warhead's verses let it.
-                let mend =
-                    i64::from(weapon.damage).abs() * i64::from(weapon.burst.max(1)) * 1000 / rof;
-                for (armor, verses) in warhead.verses_f64.iter().enumerate().take(ARMORS) {
-                    let percent = (verses * 100.0).round() as i64;
-                    let value = i32::try_from((mend * percent / 100).max(0)).unwrap_or(i32::MAX);
-                    profile.repair[armor] = profile.repair[armor].max(value);
-                }
-                profile.repair_range = profile.repair_range.max(range.max(1));
-            }
-            if rate > 0 {
-                profile.range = profile.range.max(range);
-                if ag {
-                    profile.ground_range = profile.ground_range.max(range);
-                }
-                // A shell of its own, not a spawn's or a bomb it plants.
-                if ag && warhead.wall && spawns.is_none() && !warhead.ivan_bomb && !weapon.suicide {
-                    profile.bridge_blow = profile.bridge_blow.max(weapon.damage);
-                }
-                if (profile.deploys || profile.simple_deployer) && deployed {
-                    profile.deployed_range = profile.deployed_range.max(range);
-                }
-            }
-            for (armor, verses) in warhead.verses_f64.iter().enumerate().take(ARMORS) {
-                // Percent, rounded: the one float this model reads.
-                let percent = (verses * 100.0).round() as i64;
-                let value = (rate * percent / 100).max(0);
-                // The infantry armors, then the vehicles'.
-                let splash = match armor {
-                    0..=2 => splash_infantry,
-                    3..=5 => splash_vehicle,
-                    _ => 100,
+
+            let mut components: Vec<(
+                &crate::rules::weapon_type::WeaponType,
+                &crate::rules::warhead_type::WarheadType,
+                bool,
+                bool,
+                i64,
+                bool,
+            )> = Vec::with_capacity(2);
+
+            let parent_warhead_name = match &spawns {
+                Some(spawns) => Some(spawns.warhead.as_str()),
+                None => weapon.warhead.as_deref(),
+            };
+            if let Some(warhead) = parent_warhead_name.and_then(|name| rules.warhead(name)) {
+                let (aa, ag) = match &spawns {
+                    Some(spawns) => (spawns.aa, spawns.ag),
+                    None => reach_of(weapon, rules),
                 };
-                let latched = if parasite && (3..=5).contains(&armor) {
-                    PARASITE_PERCENT
+                let mult = if spawns.is_none() && airburst_child.is_none() && profile.flies {
+                    proj_cluster
                 } else {
-                    100
+                    1
                 };
-                let ground =
-                    i32::try_from(value * splash / 100 * latched / 100).unwrap_or(i32::MAX);
-                let air = i32::try_from(value).unwrap_or(i32::MAX);
-                if ag {
-                    profile.vs_ground[armor] = profile.vs_ground[armor].max(ground);
-                    if !warhead.mind_control {
-                        profile.vs_plain[armor] = profile.vs_plain[armor].max(ground);
+                components.push((weapon, warhead, aa, ag, mult, false));
+            }
+            if let Some(child) = airburst_child
+                && let Some(child_wh) = child.warhead.as_deref().and_then(|n| rules.warhead(n))
+            {
+                let (parent_aa, parent_ag) = reach_of(weapon, rules);
+                let (child_aa, child_ag) = reach_of(child, rules);
+                let sub_mult = proj_cluster * i64::from(weapon.burst.max(1));
+                components.push((
+                    child,
+                    child_wh,
+                    child_aa || parent_aa,
+                    child_ag || parent_ag,
+                    sub_mult,
+                    true,
+                ));
+            }
+
+            for (sub_wpn, warhead, aa, ag, sub_mult, is_airburst_sub) in components {
+                let can_affect_enemies = warhead.affects_enemies
+                    && warhead.ares_rules().is_none_or(|a| {
+                        a.can_affect_house(true, false, false, warhead.affects_allies)
+                    });
+                let has_debuff = can_affect_enemies
+                    && !sub_wpn.camera
+                    && (warhead.paralyzes > 0
+                        || !sub_wpn.attach_effect.attach_types.is_empty()
+                        || !warhead.attach_effect.info.attach_types.is_empty()
+                        || warhead.ares_rules().is_some_and(|a| {
+                            a.duration() > 0
+                                || a.attach_effect().duration() != 0
+                                || a.combat().disable_weapons_duration() > 0
+                        }));
+                if has_debuff {
+                    profile.range = profile.range.max(range);
+                    if ag || (!aa && !ag) {
+                        profile.ground_range = profile.ground_range.max(range);
                     }
-                    if profile.airport_bound {
-                        let sortie = (load * percent / 100).max(0) * splash / 100;
-                        profile.sortie[armor] =
-                            profile.sortie[armor].max(i32::try_from(sortie).unwrap_or(i32::MAX));
+                    for armor in 0..ARMORS {
+                        if warhead_verse_at(warhead, armor) > 0.0 {
+                            profile.debuff_armors |= 1u16 << armor;
+                        }
                     }
                 }
-                if aa {
-                    profile.vs_air[armor] = profile.vs_air[armor].max(air);
+                if is_primary_slot && !sub_wpn.camera && can_affect_enemies {
+                    let sub_max_v = (0..ARMORS)
+                        .map(|armor| warhead_verse_at(warhead, armor))
+                        .fold(0.0_f64, f64::max);
+                    if sub_max_v > 0.0 {
+                        primary_max_damage = primary_max_damage.max(sub_wpn.damage.max(0));
+                        primary_max_verses = primary_max_verses.max(sub_max_v);
+                    }
+                    if (6..=8).any(|armor| warhead_verse_at(warhead, armor) > 0.001) {
+                        primary_struct_verses_zero = false;
+                    }
+                    primary_has_debuff |= has_debuff;
+                    primary_is_laser_or_debuff |= sub_wpn.is_laser || has_debuff;
                 }
-                if profile.deploys || profile.simple_deployer {
-                    let (vs, vs_air) = if deployed {
-                        (&mut profile.deployed_vs, &mut profile.deployed_vs_air)
-                    } else {
-                        (&mut profile.walking_vs, &mut profile.walking_vs_air)
-                    };
+
+                let blow_per_cycle = if is_airburst_sub {
+                    i64::from(sub_wpn.damage.max(0))
+                        * i64::from(sub_wpn.burst.max(1))
+                        * sub_mult
+                } else {
+                    i64::from(sub_wpn.damage.max(0))
+                        * i64::from(sub_wpn.burst.max(1))
+                        * sub_mult
+                };
+                let mut rate = if !is_airburst_sub && let Some(spawns) = &spawns {
+                    spawns.rate
+                } else if !can_affect_enemies {
+                    0
+                } else {
+                    blow_per_cycle * 1000 / rof
+                };
+                if warhead.mind_control {
+                    rate = rate.max(MIND_CONTROL_RATE);
+                }
+                if warhead.ivan_bomb {
+                    // The bomb goes off `IvanTimedDelay=` frames after it is
+                    // planted, one to a target.
+                    let damage = &rules.combat_damage;
+                    rate = i64::from(damage.ivan_damage.max(0)) * 1000
+                        / (i64::from(damage.ivan_timed_delay.max(0)) + rof);
+                }
+                if sub_wpn.suicide {
+                    // One blast in a fight of about `FIGHT_FRAMES`.
+                    rate = i64::from(sub_wpn.damage.max(0)) * 1000 / FIGHT_FRAMES;
+                }
+                if sub_wpn.is_mag_beam {
+                    // The beam holds one vehicle at a time; it hurts when it
+                    // drops it.
+                    rate = rate.min(MAG_BEAM_RATE);
+                }
+                if warhead.psychedelic {
+                    // Its gas turns units on their own side for a while.
+                    rate = rate.min(PSYCHEDELIC_RATE);
+                }
+                // One load: every shot of its ammunition.
+                let load = if can_affect_enemies {
+                    blow_per_cycle * i64::from(object.ammo.max(1))
+                } else {
+                    0
+                };
+                if profile.airport_bound {
+                    // Strikes, flies home and reloads: about a third of its time
+                    // over the target.
+                    rate /= 3;
+                }
+                let parasite = warhead.parasite && !warhead.culling;
+                // It hunts vehicles if it latches on them: a Terror Drone, not a
+                // dog, whose bite hurts infantry only.
+                profile.parasite |= parasite
+                    && rate > 0
+                    && (3..=5).any(|armor| warhead_verse_at(warhead, armor) > 0.0);
+                // Splash hits the units around the one it aims at as well,
+                // falling off to `PercentAtMax=` at its edge; read in hundredths,
+                // so the weighing stays integer math.
+                let spread = (warhead.cell_spread_f64.clamp(0.0, 10.0) * 100.0).round() as i64;
+                let falloff =
+                    100 + (warhead.percent_at_max_f64.clamp(0.0, 1.0) * 100.0).round() as i64;
+                let splash_infantry = (100 + spread * falloff / 100).min(SPLASH_INFANTRY_MAX);
+                let splash_vehicle = (100 + spread * falloff * 3 / 1000).min(SPLASH_VEHICLE_MAX);
+                if !is_airburst_sub && sub_wpn.damage < 0 {
+                    // It mends what its warhead's verses let it.
+                    let mend = i64::from(sub_wpn.damage).abs()
+                        * i64::from(sub_wpn.burst.max(1))
+                        * 1000
+                        / rof;
+                    for armor in 0..ARMORS {
+                        let verses = warhead_verse_at(warhead, armor);
+                        let percent = (verses * 100.0).round() as i64;
+                        let value =
+                            i32::try_from((mend * percent / 100).max(0)).unwrap_or(i32::MAX);
+                        profile.repair[armor] = profile.repair[armor].max(value);
+                    }
+                    profile.repair_range = profile.repair_range.max(range.max(1));
+                }
+                if rate > 0 {
+                    profile.range = profile.range.max(range);
                     if ag {
-                        vs[armor] = vs[armor].max(ground);
+                        profile.ground_range = profile.ground_range.max(range);
+                    }
+                    // A shell of its own, not a spawn's or a bomb it plants.
+                    if ag
+                        && warhead.wall
+                        && spawns.is_none()
+                        && !is_airburst_sub
+                        && !warhead.ivan_bomb
+                        && !sub_wpn.suicide
+                    {
+                        profile.bridge_blow = profile.bridge_blow.max(sub_wpn.damage);
+                    }
+                    if (profile.deploys || profile.simple_deployer) && deployed {
+                        profile.deployed_range = profile.deployed_range.max(range);
+                    }
+                }
+                for armor in 0..ARMORS {
+                    // Percent, rounded: the one float this model reads.
+                    let verses = warhead_verse_at(warhead, armor);
+                    let percent = (verses * 100.0).round() as i64;
+                    let value = (rate * percent / 100).max(0);
+                    // The infantry armors, then the vehicles'.
+                    let splash = match armor {
+                        0..=2 => splash_infantry,
+                        3..=5 => splash_vehicle,
+                        _ => 100,
+                    };
+                    let latched = if parasite && (3..=5).contains(&armor) {
+                        PARASITE_PERCENT
+                    } else {
+                        100
+                    };
+                    let ground =
+                        i32::try_from(value * splash / 100 * latched / 100).unwrap_or(i32::MAX);
+                    let air = i32::try_from(value).unwrap_or(i32::MAX);
+                    if ag {
+                        profile.vs_ground[armor] = profile.vs_ground[armor].max(ground);
+                        if !warhead.mind_control {
+                            profile.vs_plain[armor] = profile.vs_plain[armor].max(ground);
+                        }
+                        let single_load_dmg = (load * percent / 100).max(0) * splash / 100;
+                        if (6..=8).contains(&armor) {
+                            max_struct_sortie_load = max_struct_sortie_load.max(single_load_dmg);
+                        }
+                        if profile.airport_bound {
+                            profile.sortie[armor] = profile.sortie[armor]
+                                .max(i32::try_from(single_load_dmg).unwrap_or(i32::MAX));
+                        }
                     }
                     if aa {
-                        vs_air[armor] = vs_air[armor].max(air);
+                        profile.vs_air[armor] = profile.vs_air[armor].max(air);
+                    }
+                    if profile.deploys || profile.simple_deployer {
+                        let (vs, vs_air) = if deployed {
+                            (&mut profile.deployed_vs, &mut profile.deployed_vs_air)
+                        } else {
+                            (&mut profile.walking_vs, &mut profile.walking_vs_air)
+                        };
+                        if ag {
+                            vs[armor] = vs[armor].max(ground);
+                        }
+                        if aa {
+                            vs_air[armor] = vs_air[armor].max(air);
+                        }
                     }
                 }
             }
         }
         profile.siege_range = profile.ground_range.max(profile.deployed_range);
-        let armed = profile.hits_ground() || profile.hits_air();
+        let lethal_armed = profile.hits_ground() || profile.hits_air();
+        let is_carrier_transport = object.passengers > 0
+            && ((!lethal_armed && profile.debuff_armors == 0)
+                || (!object.can_attack_move() && !object.can_passive_acquire));
+        if profile.flies
+            && has_non_camera_weapon
+            && object.category != ObjectCategory::Building
+            && !crate::sim::commander_bridge::is_spawner_child_object(rules, object)
+            && !object.harvester
+            && !object.resource_gatherer
+            && !object.slaved
+            && !object.engineer
+            && !is_carrier_transport
+        {
+            let is_fixed_wing = object.category == ObjectCategory::Aircraft || profile.airport_bound;
+            if is_fixed_wing {
+                if saw_primary_weapon
+                    && (primary_max_verses <= 0.10 || primary_max_damage <= 5)
+                    && primary_has_debuff
+                    && primary_struct_verses_zero
+                    && max_struct_sortie_load == 0
+                {
+                    profile.air_role = AirRole::DebuffSupportJet;
+                } else if lethal_armed && (profile.cost >= 1800 || max_struct_sortie_load >= 450) {
+                    profile.air_role = AirRole::HeavyCoreBomber;
+                } else if lethal_armed {
+                    profile.air_role = AirRole::TacticalStrikeFighter;
+                }
+            } else if profile.hover_airborne
+                && saw_primary_weapon
+                && primary_max_damage <= 1
+                && primary_is_laser_or_debuff
+                && (!lethal_armed || max_struct_sortie_load <= 15)
+            {
+                profile.air_role = AirRole::HoverSupportSead;
+            } else if lethal_armed
+                && !profile.hits_air()
+                && (profile.cost >= 1800 || max_struct_sortie_load >= 450)
+                && (primary_vertical_bomb || profile.rate_vs_buildings() >= 2500)
+            {
+                profile.air_role = AirRole::HeavyCoreBomber;
+            } else if lethal_armed && profile.hover_airborne {
+                profile.air_role = AirRole::HoverGunshipSead;
+            }
+        }
+        let armed = lethal_armed
+            || matches!(
+                profile.air_role,
+                AirRole::DebuffSupportJet | AirRole::HoverSupportSead
+            );
         profile.kind = match object.category {
             ObjectCategory::Building if object.wall => Kind::Other,
             ObjectCategory::Building if object.is_base_defense && armed => Kind::Defense,
             ObjectCategory::Building => Kind::Building,
+            // Spawner children (`Spawned=yes`, `MissileSpawn=yes`, or any `Spawns=` target)
+            // are unconditionally excluded from regular army/utility roles regardless of any
+            // secondary flags (`Engineer=yes`, `DeploysInto=`, etc.).
+            _ if crate::sim::commander_bridge::is_spawner_child_object(rules, object) => {
+                Kind::Other
+            }
             // A Slave Miner's slaves (`Slaved=`) gather too.
             _ if object.harvester || object.resource_gatherer || object.slaved => Kind::Harvester,
             _ if object
@@ -731,7 +1011,6 @@ impl Profile {
                 Kind::Mcv
             }
             _ if object.engineer => Kind::Engineer,
-            _ if object.spawned || object.missile_spawn => Kind::Other,
             _ if !armed && object.passengers > 0 => Kind::Transport,
             // A carrier that fires only where it is told to, neither on its
             // way (`PreventAttackMove=`) nor at what comes near
@@ -824,6 +1103,50 @@ impl Profile {
     /// Damage per 1000 frames it deals buildings, concrete armor.
     pub(crate) fn rate_vs_buildings(&self) -> i64 {
         i64::from(self.vs_plain[8].max(self.vs_plain[7]))
+    }
+
+    /// Peak single-sortie damage against building armors (`wood=6, steel=7, concrete=8`).
+    pub(crate) fn max_building_sortie(&self) -> i64 {
+        self.sortie[6..9]
+            .iter()
+            .copied()
+            .map(i64::from)
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Peak single-sortie damage against armored vehicle armors (`light=3, medium=4, heavy=5`).
+    pub(crate) fn max_vehicle_sortie(&self) -> i64 {
+        self.sortie[3..6]
+            .iter()
+            .copied()
+            .map(i64::from)
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Whether this aircraft is a pure attribute-derived anti-building specialist bomber:
+    /// `HeavyCoreBomber` whose warhead deals at least 2x as much sortie damage against
+    /// building armors (`wood/steel/concrete`) as against armored vehicles (`light/medium/heavy`),
+    /// and strictly more against buildings than against infantry (`none/flak/plate`).
+    pub(crate) fn is_anti_building_specialist(&self) -> bool {
+        if self.air_role != AirRole::HeavyCoreBomber {
+            return false;
+        }
+        let bldg = self.max_building_sortie();
+        let veh = self.max_vehicle_sortie();
+        let inf = self.sortie[0..3]
+            .iter()
+            .copied()
+            .map(i64::from)
+            .max()
+            .unwrap_or(0);
+        bldg > 0 && bldg >= veh.saturating_mul(2) && bldg > inf
+    }
+
+    /// Whether its debuff/freeze/EMP warhead affects `armor` (`verses > 0%`).
+    pub(crate) fn debuff_affects(&self, armor: usize) -> bool {
+        armor < ARMORS && (self.debuff_armors & (1u16 << armor)) != 0
     }
 }
 
@@ -1172,87 +1495,129 @@ impl Force {
                 Some((i128::from(share.hp), profiles.part(their_part)?))
             })
             .collect();
+        let n_theirs = theirs.len();
         let all: i128 = theirs.iter().map(|&(hp, _)| hp).sum();
         if all <= 0 {
             return 0;
         }
-        // What each of its types deals each part of `other`, in hundredths
-        // of health per 1000 frames: `count` is in hundredths of an object.
-        let fire: Vec<Vec<i128>> = self
-            .parts
-            .iter()
-            .filter_map(|(&own_part, share)| {
-                let own = profiles.part(own_part)?;
-                let row: Vec<i128> = theirs
-                    .iter()
-                    .map(|&(_, their)| {
-                        i128::from(outranged_rate(own, their).max(0))
-                            * i128::from(share.count.max(0))
-                    })
-                    .collect();
-                row.iter().any(|&dealt| dealt > 0).then_some(row)
-            })
-            .collect();
-        let hit: Vec<bool> = (0..theirs.len())
-            .map(|part| fire.iter().any(|row| row[part] > 0))
-            .collect();
-        let reachable: i128 = theirs
-            .iter()
-            .zip(&hit)
-            .filter(|&(_, &hit)| hit)
-            .map(|(&(hp, _), _)| hp)
-            .sum();
+        // Flat row-major damage matrix (stride = `n_theirs`) and per-target
+        // column sums `total[part]`. Because `total[part]` depends only on the
+        // fixed rows and never changes while `part` stays alive, each row's
+        // best alive target only needs to be recomputed when its current target
+        // is destroyed — reducing O(|A| * |B|^2) + O(|A|) heap allocs to
+        // O(|A| * |B|) with bit-exact identical results.
+        let mut fire: Vec<i128> = Vec::with_capacity(self.parts.len() * n_theirs);
+        let mut total: Vec<i128> = vec![0; n_theirs];
+        let mut n_rows = 0usize;
+        for (&own_part, share) in &self.parts {
+            let Some(own) = profiles.part(own_part) else {
+                continue;
+            };
+            let count = i128::from(share.count.max(0));
+            if count == 0 {
+                continue;
+            }
+            let row_start = fire.len();
+            let mut any_pos = false;
+            for (part, &(_, their)) in theirs.iter().enumerate() {
+                let dealt = i128::from(outranged_rate(own, their).max(0)) * count;
+                if dealt > 0 {
+                    any_pos = true;
+                    total[part] += dealt;
+                }
+                fire.push(dealt);
+            }
+            if any_pos {
+                n_rows += 1;
+            } else {
+                fire.truncate(row_start);
+            }
+        }
+        let mut reachable: i128 = 0;
+        let mut alive_count: usize = 0;
+        let mut left: Vec<i128> = Vec::with_capacity(n_theirs);
+        for (part, &(hp, _)) in theirs.iter().enumerate() {
+            if total[part] > 0 {
+                reachable += hp;
+                alive_count += 1;
+                left.push(hp * 100 * FIRE_SCALE);
+            } else {
+                left.push(0);
+            }
+        }
         if reachable <= 0 {
             return 0;
         }
-        // Health left, in hundredths, times `FIRE_SCALE`: a phase's time is
-        // counted in 1000 / `FIRE_SCALE` frames, so its damage stays whole.
-        let mut left: Vec<i128> = theirs
-            .iter()
-            .zip(&hit)
-            .map(|(&(hp, _), &hit)| if hit { hp * 100 * FIRE_SCALE } else { 0 })
-            .collect();
-        let mut time: i128 = 0;
-        let mut aimed = vec![0_i128; theirs.len()];
-        // Each phase destroys at least one part.
-        while left.iter().any(|&health| health > 0) {
-            let alive = |part: usize| left[part] > 0;
-            // All of its fire on each part left.
-            let total: Vec<i128> = (0..theirs.len())
-                .map(|part| {
-                    if alive(part) {
-                        fire.iter().map(|row| row[part]).sum()
-                    } else {
-                        0
-                    }
-                })
-                .collect();
-            aimed.iter_mut().for_each(|dealt| *dealt = 0);
-            for row in &fire {
-                // The part where this type's share of the fire is largest.
-                let mut best: Option<usize> = None;
-                for part in (0..theirs.len()).filter(|&part| alive(part) && row[part] > 0) {
-                    if best
-                        .is_none_or(|chosen| row[part] * total[chosen] > row[chosen] * total[part])
+        let mut aimed: Vec<i128> = vec![0; n_theirs];
+        let mut cur_target: Vec<usize> = vec![usize::MAX; n_rows];
+        let pick_best = |row: &[i128], left: &[i128], total: &[i128]| -> usize {
+            let mut best: usize = usize::MAX;
+            for part in 0..n_theirs {
+                let dealt = row[part];
+                if left[part] > 0 && dealt > 0 {
+                    if best == usize::MAX
+                        || dealt * total[best] > row[best] * total[part]
                     {
-                        best = Some(part);
+                        best = part;
                     }
-                }
-                if let Some(part) = best {
-                    aimed[part] += row[part];
                 }
             }
-            let Some(step) = (0..theirs.len())
-                .filter(|&part| alive(part) && aimed[part] > 0)
-                .map(|part| (left[part] + aimed[part] - 1) / aimed[part])
-                .min()
-            else {
+            best
+        };
+        for r in 0..n_rows {
+            let row = &fire[r * n_theirs..(r + 1) * n_theirs];
+            let best = pick_best(row, &left, &total);
+            cur_target[r] = best;
+            if best != usize::MAX {
+                aimed[best] += row[best];
+            }
+        }
+        let mut time: i128 = 0;
+        // Each phase destroys at least one part.
+        while alive_count > 0 {
+            let mut step: i128 = i128::MAX;
+            for part in 0..n_theirs {
+                let l = left[part];
+                let a = aimed[part];
+                if l > 0 && a > 0 {
+                    let s = (l + a - 1) / a;
+                    if s < step {
+                        step = s;
+                    }
+                }
+            }
+            if step == i128::MAX {
                 break;
-            };
-            for part in 0..theirs.len() {
-                left[part] = (left[part] - aimed[part] * step).max(0);
+            }
+            let mut any_died = false;
+            for part in 0..n_theirs {
+                if left[part] > 0 && aimed[part] > 0 {
+                    let rem = left[part] - aimed[part] * step;
+                    if rem <= 0 {
+                        left[part] = 0;
+                        aimed[part] = 0;
+                        alive_count -= 1;
+                        any_died = true;
+                    } else {
+                        left[part] = rem;
+                    }
+                }
             }
             time += step;
+            if alive_count == 0 || !any_died {
+                break;
+            }
+            for r in 0..n_rows {
+                let prev = cur_target[r];
+                if prev != usize::MAX && left[prev] == 0 {
+                    let row = &fire[r * n_theirs..(r + 1) * n_theirs];
+                    let next = pick_best(row, &left, &total);
+                    cur_target[r] = next;
+                    if next != usize::MAX {
+                        aimed[next] += row[next];
+                    }
+                }
+            }
         }
         if time <= 0 {
             return 0;
@@ -1383,4 +1748,229 @@ pub(crate) fn toward(from: (u16, u16), to: (u16, u16), steps: i32) -> (u16, u16)
         (i32::from(from.0) + dx * steps / distance).clamp(0, i32::from(u16::MAX)) as u16,
         (i32::from(from.1) + dy * steps / distance).clamp(0, i32::from(u16::MAX)) as u16,
     )
+}
+
+#[cfg(all(test, tests_sim_commander))]
+mod spawner_child_classification_tests {
+    use super::*;
+    use crate::rules::ini_parser::IniFile;
+
+    #[test]
+    fn spawner_children_always_classify_as_other_even_with_engineer_or_mcv_flags() {
+        let ini = IniFile::from_str(
+            "[Countries]\n0=Americans\n\
+             [Sides]\nGDI=Americans\n\
+             [Americans]\nSide=GDI\n\
+             [BuildingTypes]\n0=GACNST\n\
+             [VehicleTypes]\n0=CARR\n1=CHILDE\n2=CHILDM\n3=HSEEK\n4=UNSEL\n\
+             [AircraftTypes]\n0=DRNE\n1=BOMB_BLDG\n2=JET_ARMOR\n\
+             [GACNST]\nConstructionYard=yes\nStrength=1500\n\
+             [CARR]\nSpawns=DRNE\nStrength=800\n\
+             [DRNE]\nEngineer=yes\nStrength=100\n\
+             [CHILDE]\nSpawned=yes\nEngineer=yes\nStrength=100\n\
+             [CHILDM]\nMissileSpawn=yes\nDeploysInto=GACNST\nStrength=100\n\
+             [HSEEK]\nHunterSeeker=yes\nSelectable=no\nStrength=250\nPrimary=BldgBombWpn\nLocomotor={4A582746-9839-11d1-B709-00A024DDAFD1}\n\
+             [UNSEL]\nSelectable=no\nStrength=200\nPrimary=ArmorJetWpn\n\
+             [BOMB_BLDG]\nCost=2000\nStrength=340\nAmmo=2\nAirportBound=yes\nPrimary=BldgBombWpn\n\
+             [JET_ARMOR]\nCost=1400\nStrength=260\nAmmo=1\nAirportBound=yes\nPrimary=ArmorJetWpn\n\
+             [BldgBombWpn]\nDamage=125\nROF=10\nRange=8\nProjectile=AirProj\nWarhead=BldgSpecWH\n\
+             [ArmorJetWpn]\nDamage=220\nROF=10\nRange=8\nProjectile=AirProj\nWarhead=ArmorSpecWH\n\
+             [AirProj]\nInviso=yes\n\
+             [BldgSpecWH]\nVerses=100%,100%,100%,40%,45%,40%,155%,210%,150%,100%,100%\n\
+             [ArmorSpecWH]\nVerses=30%,30%,30%,100%,100%,100%,75%,75%,75%,100%,100%\n",
+        );
+        let rules = RuleSet::from_ini(&ini).unwrap();
+        for id in ["DRNE", "CHILDE", "CHILDM", "HSEEK", "UNSEL"] {
+            let obj = rules.object(id).expect(id);
+            let prof = Profile::of(obj, &rules);
+            assert_eq!(
+                prof.kind,
+                Kind::Other,
+                "autonomous/spawner/unselectable unit {id} must classify as Kind::Other"
+            );
+            assert_eq!(prof.air_role, AirRole::None);
+        }
+        let bldg_bomber = Profile::of(rules.object("BOMB_BLDG").unwrap(), &rules);
+        assert_eq!(bldg_bomber.air_role, AirRole::HeavyCoreBomber);
+        assert!(
+            bldg_bomber.is_anti_building_specialist(),
+            "bomber with 210% vs steel and 40%-45% vs vehicles must be classified as anti-building specialist"
+        );
+        let armor_jet = Profile::of(rules.object("JET_ARMOR").unwrap(), &rules);
+        assert!(
+            !armor_jet.is_anti_building_specialist(),
+            "anti-armor fighter must NOT be restricted as an anti-building specialist"
+        );
+    }
+
+    /// Reference O(|A| * |B|^2) implementation of `focused_rate_vs` used to prove
+    /// bit-exact equivalence of the flat incremental implementation across diverse
+    /// multi-type forces.
+    fn reference_focused_rate_vs(attacker: &Force, defender: &Force, profiles: &Profiles) -> i64 {
+        let theirs: Vec<(i128, &Profile)> = defender
+            .parts
+            .iter()
+            .filter(|(_, share)| share.hp > 0)
+            .filter_map(|(&their_part, share)| {
+                Some((i128::from(share.hp), profiles.part(their_part)?))
+            })
+            .collect();
+        let all: i128 = theirs.iter().map(|&(hp, _)| hp).sum();
+        if all <= 0 {
+            return 0;
+        }
+        let fire: Vec<Vec<i128>> = attacker
+            .parts
+            .iter()
+            .filter_map(|(&own_part, share)| {
+                let own = profiles.part(own_part)?;
+                let row: Vec<i128> = theirs
+                    .iter()
+                    .map(|&(_, their)| {
+                        i128::from(outranged_rate(own, their).max(0))
+                            * i128::from(share.count.max(0))
+                    })
+                    .collect();
+                row.iter().any(|&dealt| dealt > 0).then_some(row)
+            })
+            .collect();
+        let hit: Vec<bool> = (0..theirs.len())
+            .map(|part| fire.iter().any(|row| row[part] > 0))
+            .collect();
+        let reachable: i128 = theirs
+            .iter()
+            .zip(&hit)
+            .filter(|&(_, &hit)| hit)
+            .map(|(&(hp, _), _)| hp)
+            .sum();
+        if reachable <= 0 {
+            return 0;
+        }
+        let mut left: Vec<i128> = theirs
+            .iter()
+            .zip(&hit)
+            .map(|(&(hp, _), &hit)| if hit { hp * 100 * FIRE_SCALE } else { 0 })
+            .collect();
+        let mut time: i128 = 0;
+        let mut aimed = vec![0_i128; theirs.len()];
+        while left.iter().any(|&health| health > 0) {
+            let alive = |part: usize| left[part] > 0;
+            let total: Vec<i128> = (0..theirs.len())
+                .map(|part| {
+                    if alive(part) {
+                        fire.iter().map(|row| row[part]).sum()
+                    } else {
+                        0
+                    }
+                })
+                .collect();
+            aimed.iter_mut().for_each(|dealt| *dealt = 0);
+            for row in &fire {
+                let mut best: Option<usize> = None;
+                for part in (0..theirs.len()).filter(|&part| alive(part) && row[part] > 0) {
+                    if best
+                        .is_none_or(|chosen| row[part] * total[chosen] > row[chosen] * total[part])
+                    {
+                        best = Some(part);
+                    }
+                }
+                if let Some(part) = best {
+                    aimed[part] += row[part];
+                }
+            }
+            let Some(step) = (0..theirs.len())
+                .filter(|&part| alive(part) && aimed[part] > 0)
+                .map(|part| (left[part] + aimed[part] - 1) / aimed[part])
+                .min()
+            else {
+                break;
+            };
+            for part in 0..theirs.len() {
+                left[part] = (left[part] - aimed[part] * step).max(0);
+            }
+            time += step;
+        }
+        if time <= 0 {
+            return 0;
+        }
+        let rate = (reachable * FIRE_SCALE * reachable + time * all / 2) / (time * all);
+        i64::try_from(rate).unwrap_or(i64::MAX)
+    }
+
+    #[test]
+    fn incremental_focused_rate_vs_is_bit_exact_across_diverse_forces() {
+        let mut ini_str = String::from(
+            "[Countries]\n0=Americans\n[Sides]\nGDI=Americans\n[Americans]\nSide=GDI\n\
+             [Warheads]\n0=WH0\n1=WH1\n2=WH2\n3=WH3\n\
+             [WH0]\nVerses=100%,90%,80%,30%,25%,20%,50%,40%,30%,100%,100%\n\
+             [WH1]\nVerses=20%,20%,20%,100%,100%,90%,80%,75%,70%,100%,100%\n\
+             [WH2]\nVerses=60%,60%,60%,60%,60%,60%,100%,100%,100%,100%,100%\n\
+             [WH3]\nVerses=0%,0%,0%,100%,100%,100%,0%,0%,0%,100%,100%\n\
+             [Projectiles]\n0=P_AG\n1=P_AA\n2=P_BOTH\n\
+             [P_AG]\nInviso=yes\nAG=yes\nAA=no\n\
+             [P_AA]\nInviso=yes\nAG=no\nAA=yes\n\
+             [P_BOTH]\nInviso=yes\nAG=yes\nAA=yes\n\
+             [VehicleTypes]\n",
+        );
+        let armors = ["none", "flak", "plate", "light", "medium", "heavy", "wood", "steel"];
+        for i in 0..24 {
+            ini_str.push_str(&format!("{i}=U{i}\n"));
+        }
+        for i in 0..24 {
+            let wh = format!("WH{}", i % 4);
+            let proj = match i % 5 {
+                0 => "P_AA",
+                1 => "P_BOTH",
+                _ => "P_AG",
+            };
+            let dmg = 20 + (i * 17) % 150;
+            let rof = 15 + (i * 11) % 60;
+            let range = 4 + (i % 8);
+            let hp = 100 + (i * 73) % 700;
+            let armor = armors[i % armors.len()];
+            let flies = if i % 6 == 0 {
+                "Locomotor={92612C46-F71F-11d1-AC9F-006008055BB5}\n"
+            } else {
+                ""
+            };
+            ini_str.push_str(&format!(
+                "[W{i}]\nDamage={dmg}\nROF={rof}\nRange={range}\nProjectile={proj}\nWarhead={wh}\n\
+                 [U{i}]\nStrength={hp}\nCost={}\nArmor={armor}\nPrimary=W{i}\n{flies}",
+                200 + i * 100
+            ));
+        }
+        let rules = RuleSet::from_ini(&IniFile::from_str(&ini_str)).unwrap();
+        let mut interner = crate::sim::intern::StringInterner::new();
+        let ids: Vec<InternedId> = (0..24).map(|i| interner.intern(&format!("U{i}"))).collect();
+        let mut profiles = Profiles::new(&interner, &rules);
+        profiles.focus_fire = true;
+
+        let mut seed: u64 = 0x5EED_1234_ABCD_9876;
+        let mut next = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (seed >> 33) as usize
+        };
+        for case in 0..150 {
+            let mut a = Force::default();
+            let mut b = Force::default();
+            let na = 1 + next() % 20;
+            let nb = 1 + next() % 20;
+            for _ in 0..na {
+                let tid = ids[next() % ids.len()];
+                let p = profiles.get(tid).unwrap();
+                a.add(tid, p, 1 + (next() as i32 % p.hp.max(1)));
+            }
+            for _ in 0..nb {
+                let tid = ids[next() % ids.len()];
+                let p = profiles.get(tid).unwrap();
+                b.add(tid, p, 1 + (next() as i32 % p.hp.max(1)));
+            }
+            let fast = a.focused_rate_vs(&b, &profiles);
+            let expected = reference_focused_rate_vs(&a, &b, &profiles);
+            assert_eq!(fast, expected, "case {case} diverged");
+            let fast_rev = b.focused_rate_vs(&a, &profiles);
+            let expected_rev = reference_focused_rate_vs(&b, &a, &profiles);
+            assert_eq!(fast_rev, expected_rev, "case {case} reverse diverged");
+        }
+    }
 }

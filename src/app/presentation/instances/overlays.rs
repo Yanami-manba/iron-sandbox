@@ -1093,6 +1093,8 @@ struct CellOverlayInputs<'a> {
     viewer: Option<crate::sim::intern::InternedId>,
     fog: Option<&'a crate::sim::vision::FogState>,
     fog_of_war: bool,
+    /// Active house color map for remapping wall overlay indices `16..31`.
+    house_colors: Option<&'a crate::map::houses::HouseColorMap>,
 }
 
 /// Cell_ContentRendering @ 0x006D6D10 -> DrawOverlay_Body @ 0x0047F6A0 for
@@ -1273,6 +1275,21 @@ fn build_cell_overlay_bodies(input: &CellOverlayInputs<'_>, bodies: &mut Vec<sup
             input.lighting,
             (entry.rx, entry.ry),
         );
+        let source_palette = if overlay_flags.is_some_and(|flags| flags.wall) {
+            let row = live_overlay_cell
+                .and_then(|cell| cell.wall_owner)
+                .and_then(|owner| input.interner.map(|interner| interner.resolve(owner)))
+                .and_then(|owner_name| {
+                    input
+                        .house_colors
+                        .and_then(|colors| colors.get(owner_name).copied())
+                })
+                .filter(|&hc| hc != crate::rules::house_colors::NO_REMAP)
+                .map_or(0u32, |hc| u32::from(hc.0).saturating_add(1).min(255));
+            crate::render::picture_atlas::PICTURE_HOUSE | row
+        } else {
+            0
+        };
         let mut instance = SpriteInstance {
             position: [
                 screen_x + TILE_WIDTH / 2.0 + spr.offset_x,
@@ -1288,6 +1305,7 @@ fn build_cell_overlay_bodies(input: &CellOverlayInputs<'_>, bodies: &mut Vec<sup
             z_adjust: body_z.z_adjust,
             z_gradient: pack_z_gradient(body_z.gradient, false)
                 | native_z::shp_frame_flag(spr.extended),
+            source_palette,
             ..Default::default()
         };
         if body_z.shape.is_some_and(|shape| {
@@ -1450,6 +1468,11 @@ pub(crate) fn build_overlay_instances(
         viewer,
         fog,
         fog_of_war,
+        house_colors: Some(
+            match_state
+                .match_presentation
+                .effective_house_color_map(),
+        ),
     };
     build_cell_overlay_bodies(&input, bodies);
     if cfg!(debug_assertions) && window != crate::render::cell_window::CellWindow::Whole {

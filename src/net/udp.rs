@@ -1,3 +1,4 @@
+// Modified for IronSandbox (2026-12-17) — GPLv3-only
 //! The IPv4 socket pair of UDPInterfaceClass (`0x007B30B0`, `0x007B3450`,
 //! `0x007B3AA0`): it queues raw datagram attempts and adds/checks their
 //! four-byte UDP checksum. On LAN they go straight to peers; online they go
@@ -39,7 +40,7 @@ use web_socket::UdpSocket;
 pub fn browser_proxy_url() -> &'static str {
     match option_env!("WS_PROXY_URL") {
         Some(origin) => origin,
-        None => "wss://wss.vera20k.com",
+        None => "",
     }
 }
 

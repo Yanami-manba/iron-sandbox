@@ -802,6 +802,19 @@ pub(crate) fn deliver_completed_per_factory_mobiles(
             sim.apply_call_follow_ups(rules, effects);
             continue;
         }
+        // Temporary offline states (EMP, manual TogglePower, Powered=yes low-power)
+        // defer delivery without abandoning the completed product.
+        if crate::sim::world::building_operational_state(
+            &sim.substrate.entities,
+            &sim.interner,
+            &sim.power_states,
+            sim.session.binary_frame(),
+            building_id,
+            rules,
+        ) == Some(false)
+        {
+            continue;
+        }
         let mut delivery_building_id = building_id;
         let mut exit = exit_produced_object(
             sim,

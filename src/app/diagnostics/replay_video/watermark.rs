@@ -1,3 +1,4 @@
+// Modified for IronSandbox (2026-12-17) — GPLv3-only
 //! Lower-left watermark on every replay-video frame. The text is handed to
 //! ffmpeg through a temporary file, so a replay name with quotes, colons or
 //! non-ASCII characters cannot turn into a filter-graph injection. The face
@@ -10,8 +11,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, ensure};
 
-/// VERA's public source, printed on every encoded frame.
-const REPOSITORY: &str = "https://github.com/YuriPlanet/vera20k";
+/// IronSandbox's public source, printed on every encoded frame.
+const REPOSITORY: &str = "https://github.com/Yanami-manba/iron-sandbox";
 
 /// Owns the temporary font/text files for the life of one ffmpeg process.
 pub(crate) struct ReplayWatermark {
@@ -38,7 +39,7 @@ impl ReplayWatermark {
             .context("system clock predates the Unix epoch")?
             .as_nanos();
         let folder = std::env::temp_dir().join(format!(
-            "vera20k-replay-video-watermark-{}-{nanos}",
+            "ironsandbox-replay-video-watermark-{}-{nanos}",
             std::process::id()
         ));
         fs::create_dir(&folder)
@@ -64,7 +65,7 @@ impl ReplayWatermark {
         fs::write(&font, face).context("write watermark font")?;
         // drawtext's default expansion interprets % and { in a text file;
         // a replay file name is data, never a filter directive.
-        let body = format!("VERA20K v{client_version} | {REPOSITORY}\nreplay: {replay_name}");
+        let body = format!("IronSandbox v{client_version} | {REPOSITORY}\nreplay: {replay_name}");
         fs::write(&text, body).context("write watermark text")?;
         Ok(filter(&font, &text, height))
     }
@@ -131,7 +132,7 @@ mod tests {
         let watermark = ReplayWatermark::new("0.4.9", "match.json", 1080).unwrap();
         let text = fs::read_to_string(watermark.folder.join("watermark.txt")).unwrap();
         let first_line = text.lines().next().unwrap();
-        assert_eq!(first_line, format!("VERA20K v0.4.9 | {REPOSITORY}"));
+        assert_eq!(first_line, format!("IronSandbox v0.4.9 | {REPOSITORY}"));
         assert_eq!(text.lines().nth(1), Some("replay: match.json"));
     }
 }

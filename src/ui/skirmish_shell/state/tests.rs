@@ -374,7 +374,7 @@ fn vera_seat_can_share_a_team_with_brutal_and_load_back_into_skirmish() {
     ];
     let choices = combo_items(&shell, &maps, SkirmishComboId::AiType(0));
     assert!(choices.starts_with(&kinds.map(SkirmishComboItem::AiType)));
-    assert_eq!(SkirmishAiRowType::Vera.label().1, "VERA AI");
+    assert_eq!(SkirmishAiRowType::Vera.label().1, "IronSandbox AI");
     for (row, kind) in [SkirmishAiRowType::Hard, SkirmishAiRowType::Vera]
         .into_iter()
         .enumerate()

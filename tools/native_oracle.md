@@ -483,7 +483,7 @@ command. The oracle lifecycle test finds every producer in the package.
 Read native instructions for ordinary control flow and arithmetic. Execute native
 code only for a shared numeric kernel, RNG draws, a known arithmetic trap reached
 by retail data, or a discrepancy demonstrated by a playtest or bug report; see
-[AGENTS.md](../AGENTS.md#exactness-and-evidence).
+[AGENTS.md](../CONTRIBUTING.md).
 
 New committed fixtures hold at most about 20 cases, contain only the inputs and
 outputs the Rust test asserts, and stay under 100 KB per file. Keep call traces,

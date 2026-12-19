@@ -61,7 +61,6 @@ oracle families index their own fixtures and producers.
 | Run one bounded child with retained diagnostics | `tools.child_process.run_child` (shared by capture wrappers) |
 | Check shell UI matrices | [exact shell matrix](exact_shell_ui_matrix/README.md) |
 | Run stock-YR end-to-end checks and available native comparisons | [end-to-end checks](e2e_parity/README.md), `python -m tools.e2e_parity run` |
-| Synchronize authoritative skill sources | `python tools/skill_sync.py --write`, then `--check` |
 
 ## Capture files
 
@@ -756,16 +755,13 @@ python -m tools.run_tests --list
 python -m tools.run_tests
 ```
 
-Requires Python 3.12+ (including Windows junction detection). The runner finds
-`test_*.py` recursively under `tools/` and authoritative `.agents/skills/`, including
-folders without `__init__.py`; it excludes generated `.claude` mirrors and the
-machine-local `ghidra-up` skill. It prints every module and its test count, fails
+Requires Python 3.12+. The runner finds
+`test_*.py` recursively under `tools/`, including
+folders without `__init__.py`. It prints every module and its test count, fails
 on import errors or empty test modules, and propagates test failures.
 
-Before opening a PR for a Python tool or skill script, run the relevant test
-modules with `python -m unittest <module> -v`. For Markdown-only skills, check
-content, links, examples and skill sync as applicable. The `python-tools` workflow
-runs the full suite and the skill-mirror check on Linux,
+Before opening a PR for a Python tool, run the relevant test
+modules with `python -m unittest <module> -v`.
 macOS and Windows when a maintainer dispatches it. No Cargo, game executable, GPU
 or retail install is needed; Unicorn exercises synthetic x86 in the runner failure tests.
 This protects native execution contracts; it does not reproduce retail goldens.

@@ -299,6 +299,12 @@ pub struct RetailOptionsProfile {
     terrain_deformation: bool,
     /// `[VERA] SkirmishCheats=` enables the command line in offline skirmish.
     skirmish_cheats: bool,
+    /// `[VERA] MassBattleFastRender=` collapses overlapping translucent SHPs,
+    /// SHP shadows, and non-warping packed draws into the single hardware
+    /// alpha-blended pass to eliminate 500+ render-pass explosions in massive
+    /// battles. Off by default in `RetailOptionsProfile::default()`; live-toggleable
+    /// in-game via the `Ctrl+Alt+C` console.
+    mass_battle_fast_render: bool,
     /// `[VERA] SuperweaponLimit=`: the skirmish Game Options' Superweapon Limit.
     /// Each superweapon may be built that many times and each building
     /// charges its own shot (`docs/en/superweapon-limit.md`). Like Terrain
@@ -594,7 +600,7 @@ impl Default for RetailOptionsProfile {
             yr_original_style: false,
             skip_intro: false,
             show_string_keys: false,
-            mouse_wheel_zoom: false,
+            mouse_wheel_zoom: true,
             scroll_wheel_queue: false,
             touch_controls: true,
             touch_camera_stick: true,
@@ -605,7 +611,7 @@ impl Default for RetailOptionsProfile {
             placement_offset: DEFAULT_PLACEMENT_OFFSET,
             right_click_orders: false,
             lock_cursor: false,
-            vera_icon: cfg!(target_os = "android"),
+            vera_icon: true,
             graphics_api: GraphicsApi::Auto,
             hd_radar: false,
             smooth_sidebar: false,
@@ -626,7 +632,8 @@ impl Default for RetailOptionsProfile {
             terrain_deformation: false,
             fix_original_bugs: false,
             retail_pathfinding: false,
-            skirmish_cheats: false,
+            skirmish_cheats: true,
+            mass_battle_fast_render: false,
             superweapon_limit: 0,
         superweapon_limits: std::collections::BTreeMap::new(),
             wasm_budget: 0,
@@ -686,7 +693,7 @@ pub struct FormattedProfileSections {
     pub network: [(&'static str, String); 4],
     /// VERA's own section, written after the native ones.
     /// Android also stores the gesture choice and the two targeting offsets.
-    pub vera: [(&'static str, String); 76 + 3 * cfg!(target_os = "android") as usize],
+    pub vera: [(&'static str, String); 77 + 3 * cfg!(target_os = "android") as usize],
 }
 
 impl RetailOptionsLoad {
@@ -983,6 +990,8 @@ impl RetailOptionsProfile {
             self.terrain_deformation =
                 vera.read_bool("TerrainDeformation", self.terrain_deformation);
             self.skirmish_cheats = vera.read_bool("SkirmishCheats", self.skirmish_cheats);
+            self.mass_battle_fast_render =
+                vera.read_bool("MassBattleFastRender", self.mass_battle_fast_render);
             self.superweapon_limit = crate::rules::personal_rules::admitted_superweapon_limit(
                 vera.read_int("SuperweaponLimit", i32::from(self.superweapon_limit)),
             );
@@ -1384,6 +1393,10 @@ impl RetailOptionsProfile {
                     "SkirmishCheats",
                     format_bool(self.skirmish_cheats).to_string(),
                 ),
+                (
+                    "MassBattleFastRender",
+                    format_bool(self.mass_battle_fast_render).to_string(),
+                ),
                 ("AutoRepair", format_bool(self.auto_repair).to_string()),
                 ("RA2Mode", format_bool(self.ra2_mode).to_string()),
                 (
@@ -1755,6 +1768,12 @@ impl RetailOptionsProfile {
     }
     pub fn skirmish_cheats(&self) -> bool {
         self.launch_cheats.unwrap_or(self.skirmish_cheats)
+    }
+    pub fn mass_battle_fast_render(&self) -> bool {
+        self.mass_battle_fast_render
+    }
+    pub fn set_mass_battle_fast_render(&mut self, enabled: bool) {
+        self.mass_battle_fast_render = enabled;
     }
     pub fn superweapon_limit(&self) -> u8 {
         self.superweapon_limit
@@ -2867,14 +2886,14 @@ ScoreVolume=0.3\nIsScoreShuffle=yes\nSoundLatency=4\nInGameMusic=no\n[VERA]\nZoo
         // and the sidebar and online menus sharp, and map previews are VERA's
         // own, and the main menu 4:3 and wide Skirmish's map large; all
         // eight round-trip.
-        assert!(!unset.lock_cursor && !unset.vera_icon);
+        assert!(!unset.lock_cursor && unset.vera_icon);
         assert!(!unset.hd_radar && !unset.smooth_sidebar && unset.hd_map_previews);
         assert!(!unset.smooth_online_menus && !unset.wide_main_menu);
         assert!(!unset.skirmish_panel_map);
         assert_eq!(unset.graphics_api, GraphicsApi::Auto);
         let changed = RetailOptionsProfile {
             lock_cursor: true,
-            vera_icon: true,
+            vera_icon: false,
             graphics_api: GraphicsApi::DirectX12,
             hd_radar: true,
             smooth_sidebar: true,
@@ -2886,7 +2905,7 @@ ScoreVolume=0.3\nIsScoreShuffle=yes\nSoundLatency=4\nInGameMusic=no\n[VERA]\nZoo
         }
         .transform_settings(b"");
         let changed = load_snapshot(&startup, &changed).retained_profile;
-        assert!(changed.lock_cursor && changed.vera_icon);
+        assert!(changed.lock_cursor && !changed.vera_icon);
         assert!(changed.hd_radar && changed.smooth_sidebar && !changed.hd_map_previews);
         assert!(changed.smooth_online_menus && changed.wide_main_menu);
         assert!(changed.skirmish_panel_map);
@@ -3138,7 +3157,7 @@ ScoreVolume=0.3\nIsScoreShuffle=yes\nSoundLatency=4\nInGameMusic=no\n[VERA]\nZoo
     fn mouse_wheel_zoom_preference_round_trips_in_the_existing_vera_section() {
         let startup = RetailStartupOptions::default();
         assert!(
-            !load_snapshot(&startup, b"")
+            load_snapshot(&startup, b"")
                 .retained_profile
                 .mouse_wheel_zoom
         );
@@ -3631,11 +3650,11 @@ ScoreVolume=0.3\nIsScoreShuffle=yes\nSoundLatency=4\nInGameMusic=no\n[VERA]\nZoo
         let startup = RetailStartupOptions::default();
         let read = |bytes: &[u8]| load_snapshot(&startup, bytes).retained_profile;
         let defaults = read(b"");
-        assert!(!defaults.terrain_deformation && !defaults.skirmish_cheats);
+        assert!(!defaults.terrain_deformation && defaults.skirmish_cheats);
         assert!(!defaults.fix_original_bugs);
         assert!(!defaults.retail_pathfinding);
         let mut profile =
-            read(b"[VERA]\nTerrainDeformation=yes\nFixOriginalBugs=yes\nRetailPathfinding=yes\n");
+            read(b"[VERA]\nTerrainDeformation=yes\nFixOriginalBugs=yes\nRetailPathfinding=yes\nSkirmishCheats=no\n");
         assert!(profile.personal_rules().retail_pathfinding());
         assert!(profile.terrain_deformation && profile.fix_original_bugs);
         assert!(!profile.skirmish_cheats);
@@ -3651,6 +3670,13 @@ ScoreVolume=0.3\nIsScoreShuffle=yes\nSoundLatency=4\nInGameMusic=no\n[VERA]\nZoo
         profile.skirmish_cheats = false;
         let disabled = read(&profile.transform_settings(&written));
         assert!(!disabled.terrain_deformation && !disabled.skirmish_cheats);
+        assert!(!defaults.mass_battle_fast_render());
+        let fast_on = read(b"[VERA]\nMassBattleFastRender=yes\n");
+        assert!(fast_on.mass_battle_fast_render());
+        let fast_written = fast_on.transform_settings(b"");
+        assert!(read(&fast_written).mass_battle_fast_render());
+        let fast_off = read(b"[VERA]\nMassBattleFastRender=no\n");
+        assert!(!fast_off.mass_battle_fast_render());
         assert!(!disabled.fix_original_bugs);
         assert!(!disabled.retail_pathfinding);
     }
@@ -3773,5 +3799,17 @@ ScoreVolume=0.3\nIsScoreShuffle=yes\nSoundLatency=4\nInGameMusic=no\n[VERA]\nZoo
                 on
             );
         }
+    }
+
+    #[test]
+    fn factory_packaging_vera_ini_enables_left_support_power_bar_and_build_perimeter() {
+        let startup = RetailStartupOptions::default();
+        let factory_ini = include_bytes!("../../../packaging/VERA.INI");
+        let profile = load_snapshot(&startup, factory_ini).retained_profile;
+        assert!(profile.experimental_master);
+        assert!(profile.effective_left_sw_bar());
+        assert!(profile.effective_build_perimeter());
+        assert!(!profile.effective_six_tabs());
+        assert!(!profile.effective_per_factory_queues());
     }
 }

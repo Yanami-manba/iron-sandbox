@@ -1,35 +1,27 @@
-//! The window, taskbar and Dock icon: Red Alert 2's red star, from the retail install,
-//! or VERA's own artwork when the player ticks the Options page's VERA Icon box.
+//! The window, taskbar and Dock icon for IronSandbox.
 //!
-//! Not gamemd-derived. gamemd registers its own Yuri's Revenge icon for its window;
-//! the user chose the original Red Alert 2 game icon instead: the red star with the
-//! hammer and sickle built into RA2's `game.exe` (and `Ra2.exe`). The icon group is read
-//! out of the executable in the configured install at startup; without it the program's
-//! own icon stays, which the release packages take from the same group
-//! (`.github/release`). The VERA Icon box (`[VERA] VeraIcon=`) shows `vera_icon.png`
-//! instead, a 256 px copy of the VERA artwork jamesulip contributed; the packages keep
-//! the red star either way.
+//! Not gamemd-derived. IronSandbox ships its own original icon artwork
+//! (`vera_icon.png` / `patch_icon.ico`) instead of retail executables' red star
+//! or upstream VERA20K branding artwork.
 
+#[cfg(all(test, tests_app_leaf))]
 use std::collections::HashMap;
 use std::path::Path;
 
 use winit::window::{Icon, WindowAttributes};
 
-/// Retail executables carrying the red star, in order of preference.
+/// Retail executables carrying the red star, in order of preference (test-only).
+#[cfg(all(test, tests_app_leaf))]
 const ICON_SOURCES: [&str; 2] = ["GAME.EXE", "RA2.EXE"];
 
-/// VERA's own artwork, the VERA Icon box's choice (contributed by jamesulip,
-/// incorporating VERA20K's brand artwork).
-///
-/// The GPLv3 grants no trademark or branding rights (see
-/// `LEGAL.md#vera20k-branding`). Forks and modified builds must replace this
-/// PNG (or remove its use) before distributing.
+/// IronSandbox's bundled original artwork icon (256 px PNG), replacing the
+/// upstream VERA20K icon per `LEGAL.md#vera20k-branding`.
 const VERA_ICON_PNG: &[u8] = include_bytes!("vera_icon.png");
 
-/// The window, taskbar and Dock icon: Red Alert 2's red star or VERA's artwork.
+/// The window, taskbar and Dock icon.
 pub struct WindowIcon {
-    /// The icon as an image file: the red star's icon group as an `.ico`, or
-    /// VERA's PNG. macOS takes every entry and picks its own resolution.
+    /// The icon as an image file: bundled PNG or icon group. macOS takes every
+    /// entry and picks its own resolution.
     #[cfg_attr(
         not(target_os = "macos"),
         expect(dead_code, reason = "only macOS sets the icon from the file")
@@ -40,9 +32,9 @@ pub struct WindowIcon {
 }
 
 impl WindowIcon {
-    /// The icon the VERA Icon box picks: VERA's artwork when it is ticked,
-    /// otherwise the red star from the retail install at `ra2_dir`.
-    pub fn chosen(vera_icon: bool, ra2_dir: Option<&Path>) -> Option<Self> {
+    /// Always use IronSandbox's bundled original artwork icon (never fall back
+    /// to extracting EA retail icons from `GAME.EXE`/`RA2.EXE`).
+    pub fn chosen(_vera_icon: bool, _ra2_dir: Option<&Path>) -> Option<Self> {
         // A browser page has no window icon (winit sets none there), so the
         // browser build reads neither source and leaves the artwork out.
         if cfg!(all(
@@ -52,15 +44,13 @@ impl WindowIcon {
         )) {
             return None;
         }
-        if !vera_icon {
-            return ra2_dir.and_then(Self::retail);
-        }
         Self::decode(VERA_ICON_PNG.to_vec(), image::ImageFormat::Png)
-            .inspect_err(|err| log::warn!("VERA icon unreadable: {err}"))
+            .inspect_err(|err| log::warn!("IronSandbox icon unreadable: {err}"))
             .ok()
     }
 
-    /// Red Alert 2's red star, loaded from the retail install.
+    /// Red Alert 2's red star, loaded from the retail install (test-only).
+    #[cfg(all(test, tests_app_leaf))]
     fn retail(ra2_dir: &Path) -> Option<Self> {
         for name in ICON_SOURCES {
             let Some(path) = crate::util::case_insensitive_path::find(ra2_dir, name) else {
@@ -149,7 +139,9 @@ impl WindowIcon {
     }
 }
 
+#[cfg(all(test, tests_app_leaf))]
 const RT_ICON: u32 = 3;
+#[cfg(all(test, tests_app_leaf))]
 const RT_GROUP_ICON: u32 = 14;
 
 /// Rebuilds an `.ico` file from a Windows executable's application icon: the icon
@@ -159,6 +151,7 @@ const RT_GROUP_ICON: u32 = 14;
 /// the same 12-byte headers followed by file offsets. Formats:
 /// <https://learn.microsoft.com/en-us/windows/win32/menurc/resource-file-formats>,
 /// <https://learn.microsoft.com/en-us/previous-versions/ms997538(v=msdn.10)>.
+#[cfg(all(test, tests_app_leaf))]
 fn executable_icon(exe: &[u8]) -> Option<Vec<u8>> {
     let resources = Resources::parse(exe)?;
     let images: HashMap<u32, &[u8]> = resources.of_type(RT_ICON).into_iter().collect();
@@ -214,16 +207,19 @@ fn executable_icon(exe: &[u8]) -> Option<Vec<u8>> {
     Some(ico)
 }
 
+#[cfg(all(test, tests_app_leaf))]
 fn u16_at(bytes: &[u8], at: usize) -> Option<u16> {
     Some(u16::from_le_bytes(bytes.get(at..at + 2)?.try_into().ok()?))
 }
 
+#[cfg(all(test, tests_app_leaf))]
 fn u32_at(bytes: &[u8], at: usize) -> Option<u32> {
     Some(u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?))
 }
 
 /// The resource section of a PE image, read as far as icons need.
 /// Layout: <https://learn.microsoft.com/en-us/windows/win32/debug/pe-format#the-rsrc-section>.
+#[cfg(all(test, tests_app_leaf))]
 struct Resources<'a> {
     exe: &'a [u8],
     /// `(virtual address, size, file offset)` of each section.
@@ -232,6 +228,7 @@ struct Resources<'a> {
     root: usize,
 }
 
+#[cfg(all(test, tests_app_leaf))]
 impl<'a> Resources<'a> {
     fn parse(exe: &'a [u8]) -> Option<Self> {
         if exe.get(..2)? != b"MZ" {
@@ -443,8 +440,8 @@ mod tests {
         assert_eq!(icon.rgba.dimensions(), (48, 48));
     }
 
-    /// Unticked, the VERA Icon box shows the install's red star, whatever the
-    /// executable's case; ticked, VERA's bundled artwork, which needs no install.
+    /// IronSandbox always selects its bundled original artwork icon regardless
+    /// of the legacy `VeraIcon` toggle or any retail `Game.exe` present on disk.
     #[test]
     fn the_vera_box_picks_the_bundled_art_over_the_installed_red_star() {
         let dir = std::env::temp_dir().join(format!("vera20k-window-icon-{}", std::process::id()));
@@ -455,11 +452,14 @@ mod tests {
         )
         .unwrap();
 
-        let star = WindowIcon::chosen(false, Some(&dir));
+        let fallback_locked = WindowIcon::chosen(false, Some(&dir));
         let vera = WindowIcon::chosen(true, Some(&dir));
 
         std::fs::remove_dir_all(&dir).unwrap();
-        assert_eq!(star.map(|icon| icon.rgba.dimensions()), Some((32, 32)));
+        assert_eq!(
+            fallback_locked.map(|icon| icon.rgba.dimensions()),
+            Some((256, 256))
+        );
         let vera = vera.expect("the bundled PNG decodes").rgba;
         assert_eq!(vera.dimensions(), (256, 256));
         assert_eq!(vera.get_pixel(0, 0)[3], 0, "transparent outside the tile");
@@ -468,7 +468,10 @@ mod tests {
             WindowIcon::chosen(true, None).is_some(),
             "no install needed"
         );
-        assert!(WindowIcon::chosen(false, None).is_none());
+        assert!(
+            WindowIcon::chosen(false, None).is_some(),
+            "bundled original icon is always used even when legacy flag is false"
+        );
     }
 
     #[test]

@@ -1,3 +1,4 @@
+// Modified for IronSandbox (2026-12-17) — GPLv3-only
 //! Building repair: a building's repair byte (`BuildingClass+0x6E8`), what
 //! starts and stops it, and the repair step it pays for.
 //!
@@ -833,7 +834,10 @@ pub(crate) fn repair_step(
         return;
     }
     spend_money(&mut *houses, owner, cost);
-    let step = rules.general.repair_step;
+    let heal_mult = houses
+        .get(&owner)
+        .map_or(1, |h| h.trainer_heal_rate_multiplier()) as i32;
+    let step = rules.general.repair_step.saturating_mul(heal_mult);
     let Some(entity) = substrate.entities.get_mut(id) else {
         return;
     };

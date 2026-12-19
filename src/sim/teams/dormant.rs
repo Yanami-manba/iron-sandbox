@@ -27,6 +27,10 @@ pub struct DormantTeams {
     /// and a debug build does not stop.
     #[cfg(any(test, feature = "test-support"))]
     on_purpose: bool,
+    /// Optional test-only entity-to-team membership map so unit tests running
+    /// without full team scripts can verify `team_of` / `drop_member` behavior.
+    #[cfg(any(test, feature = "test-support"))]
+    test_members: std::collections::BTreeMap<u64, u64>,
 }
 
 impl DormantTeams {
@@ -39,7 +43,14 @@ impl DormantTeams {
             reported: false,
             #[cfg(any(test, feature = "test-support"))]
             on_purpose: false,
+            #[cfg(any(test, feature = "test-support"))]
+            test_members: std::collections::BTreeMap::new(),
         }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn attach_member_for_test(&mut self, entity_id: u64, team_id: u64) {
+        self.test_members.insert(entity_id, team_id);
     }
 
     /// The stand-in, where `teams` is it: no team scripts hold the world's
@@ -137,7 +148,12 @@ impl TeamRoster for DormantTeams {
         Box::new(self.clone())
     }
 
-    fn team_of(&self, _entity_id: u64) -> Option<u64> {
+    fn team_of(&self, entity_id: u64) -> Option<u64> {
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(&team_id) = self.test_members.get(&entity_id) {
+            return Some(team_id);
+        }
+        let _ = entity_id;
         None
     }
 
@@ -302,10 +318,16 @@ impl TeamRoster for DormantTeams {
 
     fn drop_member(
         &mut self,
-        _team_id: u64,
-        _entity_id: u64,
+        team_id: u64,
+        entity_id: u64,
         _member_type: Option<TeamMemberTypeIdentity>,
     ) -> bool {
+        #[cfg(any(test, feature = "test-support"))]
+        if self.test_members.get(&entity_id) == Some(&team_id) {
+            self.test_members.remove(&entity_id);
+            return true;
+        }
+        let _ = (team_id, entity_id);
         false
     }
 

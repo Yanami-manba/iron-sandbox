@@ -1,3 +1,4 @@
+// Modified for IronSandbox (2026-12-17) — GPLv3-only
 //! A computer house's production at its own factory buildings:
 //! `BuildingClass::Factory_AI @ 0x004500F0`, run in the building's Update
 //! right after UpdateRepairAndPower when its type has a `Factory=`
@@ -61,7 +62,6 @@ use crate::rules::ruleset::RuleSet;
 use crate::sim::ai_base_building::{self, BuildingExit};
 use crate::sim::ai_unit_choice::UnitChoiceKind;
 use crate::sim::intern::InternedId;
-use crate::sim::timer::CdTimer;
 use crate::sim::world::FrameEffects;
 use crate::sim::world::Simulation;
 
@@ -91,9 +91,84 @@ pub(crate) fn factory_ai(
     overlay_registry: Option<&OverlayTypeRegistry>,
     effects: &mut FrameEffects<'_>,
 ) {
-    let Some(owner) = sim.substrate.entities.get(building).map(|b| b.owner()) else {
+    let Some((owner, building_live)) = sim.substrate.entities.get(building).map(|b| {
+        let live = b.lifecycle.object_alive()
+            && !b.lifecycle.in_limbo()
+            && !b.death.is_dying()
+            && b.health.current() > 0;
+        (b.owner(), live)
+    }) else {
         return;
     };
+    if !building_live {
+        detach_all(&mut sim.substrate.call_follow_ups, &sim.production, building);
+        sim.apply_call_follow_ups(rules, effects);
+        return;
+    }
+    let is_human = sim
+        .houses
+        .get(&owner)
+        .is_some_and(|house| house.is_controlled_by_human(sim.session.rule_policy()));
+    if !is_human
+        && !ai_base_building::house_has_live_building_yard(
+            &sim.substrate.entities,
+            &sim.interner,
+            &sim.houses,
+            rules,
+            owner,
+        )
+    {
+        if let Some(house) = sim.houses.get_mut(&owner) {
+            house.ai_production_mut().clear_building_choice();
+        }
+        let mut cancelled_any = false;
+        for cat in [ProductionCategory::Building, ProductionCategory::Defense] {
+            let has_order = sim
+                .production
+                .factories()
+                .view(owner, cat)
+                .is_some_and(|v| v.object.is_some() || !v.queue.is_empty());
+            if has_order
+                && super::cancel_production_notes(
+                    &sim.substrate.entities,
+                    &mut sim.substrate.call_follow_ups,
+                    &mut sim.interner,
+                    &mut sim.production,
+                    &sim.session,
+                    &mut sim.lifecycle_outputs,
+                    &mut sim.houses,
+                    rules,
+                    owner,
+                    ProductionCancellation::Category(cat),
+                    true,
+                )
+            {
+                cancelled_any = true;
+            }
+        }
+        if sim
+            .production
+            .factories()
+            .building_factory(building)
+            .is_some_and(|f| {
+                matches!(
+                    f.category(),
+                    ProductionCategory::Building | ProductionCategory::Defense
+                )
+            })
+        {
+            abandon_production(
+                &mut sim.substrate.call_follow_ups,
+                &sim.production,
+                FactoryHolder::Building(building),
+                owner,
+            );
+            cancelled_any = true;
+        }
+        if cancelled_any {
+            sim.apply_call_follow_ups(rules, effects);
+        }
+    }
     let player_rules = sim
         .houses
         .get(&owner)
@@ -238,6 +313,50 @@ fn exit_finished_object(
         return;
     };
     let is_building = product_type.category == ObjectCategory::Building;
+    let naval_building = is_building && product_type.naval;
+    if is_building
+        && !ai_base_building::house_has_live_building_yard(
+            &sim.substrate.entities,
+            &sim.interner,
+            &sim.houses,
+            rules,
+            owner,
+        )
+    {
+        if let Some(house) = sim.houses.get_mut(&owner) {
+            house.ai_production_mut().clear_building_choice();
+        }
+        match holder {
+            FactoryHolder::House(_, category) => {
+                if super::cancel_production_notes(
+                    &sim.substrate.entities,
+                    &mut sim.substrate.call_follow_ups,
+                    &mut sim.interner,
+                    &mut sim.production,
+                    &sim.session,
+                    &mut sim.lifecycle_outputs,
+                    &mut sim.houses,
+                    rules,
+                    owner,
+                    ProductionCancellation::Category(category),
+                    true,
+                ) {
+                    sim.apply_call_follow_ups(rules, effects);
+                }
+            }
+            FactoryHolder::Building(_) => {
+                abandon_production(
+                    &mut sim.substrate.call_follow_ups,
+                    &sim.production,
+                    FactoryHolder::Building(building),
+                    owner,
+                );
+                sim.apply_call_follow_ups(rules, effects);
+            }
+            FactoryHolder::PlayerBuilding(_, _) => {}
+        }
+        return;
+    }
     if let FactoryHolder::House(_, _) = holder {
         if sim.houses[&owner].tech_recheck_pending() && !sim.strip_keeps(rules, owner, product_type)
         {
@@ -310,13 +429,25 @@ fn exit_finished_object(
         }
         BuildingExit::TryLater => {
             let frame = sim.session.binary_frame() as i32;
-            let delay = rules.general.placement_delay_frames();
+            let delay = if crate::sim::cheats::trainer_is_hyper_ai_house(&sim.debug_tools, owner) {
+                3
+            } else {
+                rules.general.placement_delay_frames()
+            };
             if let Some(entity) = sim.substrate.entities.get_mut(building) {
                 entity.building.ai_placement_timer.restart(frame, delay);
             }
         }
         BuildingExit::Failed => {
             if let FactoryHolder::House(_, category) = holder {
+                // A naval building that found no site stops the house's naval
+                // choices, as the building-owned arm below does; the
+                // commander reopens them once a yard can place one
+                // (`sim::vera_commander`), so a land map stops re-ordering
+                // a shipyard it can never place.
+                if naval_building && let Some(house) = sim.houses.get_mut(&owner) {
+                    house.ai_production_mut().forbid_naval();
+                }
                 // Give up this failed order as a player can. Another shore
                 // may become usable as the commander's base expands.
                 if super::cancel_production_notes(
@@ -385,6 +516,32 @@ fn abandon_stopped_factory(
     }
 }
 
+fn dynamic_ai_defense_build_time_pct(
+    debug_tools: &crate::sim::world::gated::DebugTools,
+    houses: &Houses,
+    rules: &RuleSet,
+    owner: InternedId,
+    category: ProductionCategory,
+    object: &ObjectType,
+) -> u16 {
+    let Some(preset) = super::can_build::dynamic_ai_preset(debug_tools, houses, rules, owner) else {
+        return 100;
+    };
+    let pct = preset.ext.defense_build_time_pct;
+    if pct == 0 || pct == 100 || object.category != ObjectCategory::Building {
+        return 100;
+    }
+    let is_defense = category == ProductionCategory::Defense
+        || object.is_base_defense
+        || object.build_cat == Some(crate::rules::object_type::BuildCategory::Combat)
+        || preset
+            .ext
+            .defense_queue
+            .iter()
+            .any(|item| item.type_id.eq_ignore_ascii_case(&object.id));
+    if is_defense { pct } else { 100 }
+}
+
 /// `0x004502F4..0x004503C5`: with more than 10 credits, a new factory for
 /// the house's choice, started at once. Brutal VERA can queue a player's
 /// legal order with any balance and uses the same production charges.
@@ -405,9 +562,12 @@ fn start_factory(
         .get(building)
         .and_then(|entity| entity_object_type(&sim.interner, entity, rules))
         .is_some_and(|ty| ty.naval);
+    let split_naval =
+        crate::sim::ai_unit_choice::split_naval_unit_choice(rules, &sim.debug_tools, owner);
     // The `0x4502F4` hooks run before the money gate, so a claimed slot
     // survives a start that stops here.
     if !player_rules
+        && !crate::sim::cheats::trainer_is_hyper_ai_house(&sim.debug_tools, owner)
         && !parallel_start_allowed(
             &mut sim.houses,
             rules,
@@ -415,6 +575,7 @@ fn start_factory(
             owner,
             factory_rtti,
             factory_naval,
+            split_naval,
         )
     {
         return;
@@ -422,16 +583,31 @@ fn start_factory(
     if !player_rules && crate::sim::credit_income::available_money(&sim.houses, owner) <= 10 {
         return;
     }
-    let Some(object) = ai_base_building::suggest_new_object(
+    let Some(object) = ai_base_building::suggest_new_object_with_split(
         &sim.houses,
         rules,
         owner,
         factory_rtti,
         factory_naval,
+        split_naval,
     ) else {
         return;
     };
     let category = production_category_for_object(object);
+    if object.category == ObjectCategory::Building
+        && !ai_base_building::house_has_live_building_yard(
+            &sim.substrate.entities,
+            &sim.interner,
+            &sim.houses,
+            rules,
+            owner,
+        )
+    {
+        if let Some(house) = sim.houses.get_mut(&owner) {
+            house.ai_production_mut().clear_building_choice();
+        }
+        return;
+    }
     if player_rules {
         if sim
             .production
@@ -444,7 +620,8 @@ fn start_factory(
         let producer = super::can_build::player_factory_for_new_order(
             &sim.substrate.entities,
             &sim.interner,
-            &sim.type_tech_levels,
+            sim.debug_tools
+                .dynamic_ai_type_tech_levels(&sim.type_tech_levels, owner),
             &sim.production,
             &sim.session,
             &sim.debug_tools,
@@ -460,7 +637,7 @@ fn start_factory(
                 &mut sim.houses,
                 owner,
                 object,
-                rules.npatch(),
+                split_naval,
                 rules.general.building_production_queue,
             );
         } else if producer == Some(building)
@@ -470,8 +647,34 @@ fn start_factory(
                 sim.production
                     .edit_factories()
                     .mark_commander_order(owner, category);
+                let pct = dynamic_ai_defense_build_time_pct(
+                    &sim.debug_tools,
+                    &sim.houses,
+                    rules,
+                    owner,
+                    category,
+                    object,
+                );
+                let time_to_build = super::factory::object_time_to_build_with_speed(
+                    &sim.interner,
+                    &sim.houses,
+                    &sim.power_states,
+                    sim.production.live_rules(),
+                    rules,
+                    owner,
+                    object,
+                    false,
+                );
+                let frame = sim.session.binary_frame();
+                sim.production
+                    .edit_factories()
+                    .set_build_time_pct_with_refresh(
+                        FactoryHolder::House(owner, category),
+                        pct,
+                        Some((time_to_build, frame)),
+                    );
             } else if let Some(kind) =
-                UnitChoiceKind::of(object.category, object.naval, rules.npatch())
+                UnitChoiceKind::of(object.category, object.naval, split_naval)
             {
                 crate::sim::ai_unit_choice::advance_refused_choice(
                     &sim.substrate.entities,
@@ -513,18 +716,108 @@ fn start_factory(
         return;
     }
     // A legacy building-owned factory can start a retained choice without
-    // calling CanBuild again.
+    // calling CanBuild again. Dynamic Helper/Warlord AI bypasses NPatch AIBuildCounts
+    // limits so its expansion does not stop at the stock building counts.
+    let dyn_preset =
+        super::can_build::dynamic_ai_preset(&sim.debug_tools, &sim.houses, rules, owner);
     if super::can_build::brutal_vera_bans_civilian(&sim.houses, owner, object)
-        || npatch_ai_limit_reached(&sim.interner, &sim.houses, rules, owner, object)
+        || (object.category == ObjectCategory::Building
+            && dyn_preset.is_some_and(|p| p.ext.forbids_building(&object.id)))
+        || (object.category != ObjectCategory::Building
+            && dyn_preset.is_some_and(|p| p.ext.is_pre_t3_only_unit(&object.id))
+            && sim.houses.get(&owner).is_some_and(|house| {
+                crate::sim::ai_base_defense::dynamic_ai_house_owns_active_t3_tech_lab(
+                    &sim.substrate.entities,
+                    &sim.interner,
+                    rules,
+                    house,
+                )
+            }))
+        || (!crate::sim::cheats::trainer_is_hyper_ai_house(&sim.debug_tools, owner)
+            && !dyn_preset.is_some_and(|p| p.ext.bypasses_build_limit(&object.id))
+            && !crate::sim::ai_base_defense::dynamic_ai_allows_multi_superweapon_bypass(
+                &sim.interner,
+                &sim.session,
+                &sim.debug_tools,
+                &sim.houses,
+                rules,
+                &sim.type_tech_levels,
+                owner,
+                object,
+            )
+            && npatch_ai_limit_reached(&sim.interner, &sim.houses, rules, owner, object))
     {
         clear_rejected_choice(
             &mut sim.houses,
             owner,
             object,
-            rules.npatch(),
+            split_naval,
             rules.general.building_production_queue,
         );
         return;
+    }
+    // VERA (IronSandbox): a dynamically spawned or VERA-commanded computer
+    // house never starts a type past its `BuildLimit=` here, whatever its
+    // build mode: CanBuild asks no limit of a stock computer (and Ares may
+    // skip it), and every factory reads the one retained choice, so a second
+    // barracks or yard would otherwise clone a `BuildLimit=1` hero or
+    // superweapon. Non-dynamic commanders opt in via sandbox compatibility.
+    let vera_house = crate::sim::cheats::trainer_is_dynamic_ai_house(&sim.debug_tools, owner)
+        || sim.houses.get(&owner).is_some_and(|house| house.plays_commander());
+    if vera_house {
+        let whitelisted_cap_bypass =
+            super::can_build::dynamic_ai_whitelisted_cap_bypass(dyn_preset, rules, object);
+        let cross_subfaction = dyn_preset.is_some_and(|p| p.ext.cross_subfaction);
+        let disallowed_by_house_or_tl = !whitelisted_cap_bypass
+            && sim.houses.get(&owner).is_some_and(|house| {
+                let live_tl = sim
+                    .debug_tools
+                    .dynamic_ai_type_tech_levels(&sim.type_tech_levels, owner)
+                    .get(object);
+                let country_name = sim.interner.resolve(house.house_type_id());
+                if live_tl < 0 || live_tl > house.tech_level() {
+                    return true;
+                }
+                if cross_subfaction && !object.owner.is_empty() {
+                    return !crate::sim::ai_buildable::side_cross_subfaction_admits(
+                        object,
+                        country_name,
+                        house.side_index(),
+                        rules,
+                    );
+                }
+                let actual_bit = crate::sim::ai_buildable::house_country_bit(rules, country_name);
+                let required = object.required_houses_mask(rules);
+                let forbidden = object.forbidden_houses_mask(rules);
+                (required != u32::MAX && required & actual_bit == 0)
+                    || (forbidden != u32::MAX && forbidden & actual_bit != 0)
+            });
+        if disallowed_by_house_or_tl
+            || !super::can_build::ai_order_within_build_limit(
+                &sim.substrate.entities,
+                &sim.interner,
+                &sim.type_tech_levels,
+                &sim.production,
+                &sim.session,
+                &sim.debug_tools,
+                &sim.houses,
+                rules,
+                owner,
+                object,
+            )
+        {
+            reject_over_limit_choice(
+                &sim.substrate,
+                &sim.session,
+                &sim.debug_tools,
+                &mut sim.houses,
+                sim.map.overlay_grid.as_ref(),
+                rules,
+                owner,
+                object,
+            );
+            return;
+        }
     }
     // NPSE 2.0 Factory_AI C2F07C..C2F11F reserves the fetched type's
     // class before naval admission, allocation and construction. The House
@@ -561,6 +854,19 @@ fn start_factory(
     // (`0x004C9974..0x004C9989`) before StartProduction constructs the object.
     sim.production
         .create_building_factory(building, owner, category, type_id, cost);
+    let pct = dynamic_ai_defense_build_time_pct(
+        &sim.debug_tools,
+        &sim.houses,
+        rules,
+        owner,
+        category,
+        object,
+    );
+    if pct != 100 {
+        sim.production
+            .edit_factories()
+            .set_build_time_pct_with_refresh(FactoryHolder::Building(building), pct, None);
+    }
     if start_active_production(
         sim,
         rules,
@@ -598,6 +904,7 @@ fn parallel_start_allowed(
     owner: InternedId,
     factory_rtti: i32,
     naval: bool,
+    split_naval: bool,
 ) -> bool {
     use crate::sim::ai_base_building::AiFactorySlot;
     use crate::sim::ai_unit_choice::UnitChoiceKind;
@@ -644,7 +951,7 @@ fn parallel_start_allowed(
         AiFactorySlot::Infantry => choice_product(&*houses, rules, owner, UnitChoiceKind::Infantry),
         AiFactorySlot::Aircraft => choice_product(&*houses, rules, owner, UnitChoiceKind::Aircraft),
         AiFactorySlot::Vehicle | AiFactorySlot::Navy => {
-            let Some(kind) = UnitChoiceKind::of(ObjectCategory::Vehicle, naval, rules.npatch())
+            let Some(kind) = UnitChoiceKind::of(ObjectCategory::Vehicle, naval, split_naval)
             else {
                 return true;
             };
@@ -729,6 +1036,53 @@ fn ai_build_limit_blocks(
             house.produced_count(object.category, index)
         });
     produced.wrapping_neg() <= limit || owned.wrapping_neg() <= limit
+}
+
+/// VERA (IronSandbox): a type at its limit leaves the start. A unit clears
+/// its choice ([`clear_rejected_choice`]); a building also moves its plan
+/// node to the end of the plan, as a refused player-rules order does, so the
+/// rest of the base goes on instead of choosing the capped type again.
+fn reject_over_limit_choice(
+    substrate: &crate::sim::world::ObjectSubstrate,
+    session: &crate::sim::scenario_session::ScenarioSession,
+    debug_tools: &crate::sim::world::gated::DebugTools,
+    houses: &mut Houses,
+    overlay_grid: Option<&crate::sim::overlay_grid::OverlayGrid>,
+    rules: &RuleSet,
+    owner: InternedId,
+    object: &ObjectType,
+) {
+    if object.category != ObjectCategory::Building {
+        let split_naval =
+            crate::sim::ai_unit_choice::split_naval_unit_choice(rules, debug_tools, owner);
+        clear_rejected_choice(
+            houses,
+            owner,
+            object,
+            split_naval,
+            rules.general.building_production_queue,
+        );
+        return;
+    }
+    let node = ai_base_building::find_node(
+        substrate,
+        session,
+        houses,
+        overlay_grid,
+        rules,
+        owner,
+        object.base_plan_type_index,
+        Some(rules.overlay_registry()),
+    );
+    if let Some(house) = houses.get_mut(&owner) {
+        house.prune_ai_building_queue();
+        house
+            .ai_production_mut()
+            .advance_building_choice(rules.general.building_production_queue);
+        if let Some(index) = node {
+            house.base_plan_mut().move_to_end(index);
+        }
+    }
 }
 
 /// The at-limit arm: the native hook writes `-1` into the category's

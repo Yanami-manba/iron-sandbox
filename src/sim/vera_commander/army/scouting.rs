@@ -636,6 +636,12 @@ pub(super) fn scout(
                 .copied()
                 .filter(|&cell| unit_reaches(sim, profiles, scout, cell, 5))
                 .collect();
+            if starts.is_empty() {
+                // Current scout cannot reach any remaining unexplored start.
+                // Release it so a capable unit (amphibious/flier) can take over.
+                state.scout = None;
+                return;
+            }
             // Investigate a teammate's announced front. The scout must
             // still reach it safely and confirm the enemy for itself.
             let front = tuning
@@ -705,12 +711,19 @@ pub(super) fn scout(
             }
             (cell, way)
         } else {
-            let cell = unexplored
+            let Some(cell) = unexplored
                 .iter()
                 .copied()
                 .filter(|&cell| unit_reaches(sim, profiles, scout, cell, 5))
                 .min_by_key(|&cell| distance_sq(cell, scout.cell))
-                .unwrap_or(state.scout_cell);
+            else {
+                // Current scout cannot reach any remaining unexplored start
+                // (e.g. remaining starts are across water). Release it so a
+                // capable unit can take over instead of looping on an already
+                // explored cell forever.
+                state.scout = None;
+                return;
+            };
             (
                 cell,
                 scout_way(sim, profiles, dangers, &fire, scout, cell).flatten(),

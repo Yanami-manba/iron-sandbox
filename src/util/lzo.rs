@@ -109,9 +109,11 @@ pub fn lzo1x_decompress(src: &[u8], dst: &mut [u8]) -> Result<usize, LzoError> {
                 let mut length: usize = cmd as usize;
                 if length == 0 {
                     length = 15;
-                    length += read_vle(src, &mut ip)?;
+                    length = length
+                        .checked_add(read_vle(src, &mut ip, dst.len().max(src.len()))?)
+                        .ok_or(LzoError::OutputOverflow)?;
                 }
-                length += 3;
+                length = length.checked_add(3).ok_or(LzoError::OutputOverflow)?;
                 copy_literals(src, &mut ip, dst, &mut op, length)?;
                 // First-literal-run path: next cmd may be M1' match.
                 cmd = read_byte(src, &mut ip)?;
@@ -158,9 +160,11 @@ pub fn lzo1x_decompress(src: &[u8], dst: &mut [u8]) -> Result<usize, LzoError> {
             let mut length: usize = (cmd & 31) as usize;
             if length == 0 {
                 length = 31;
-                length += read_vle(src, &mut ip)?;
+                length = length
+                    .checked_add(read_vle(src, &mut ip, dst.len())?)
+                    .ok_or(LzoError::OutputOverflow)?;
             }
-            match_len = length + 2;
+            match_len = length.checked_add(2).ok_or(LzoError::OutputOverflow)?;
             let word: u16 = read_u16_le_lzo(src, &mut ip)?;
             dist = ((word >> 2) as usize) + 1;
             state = (word & 3) as usize;
@@ -176,9 +180,11 @@ pub fn lzo1x_decompress(src: &[u8], dst: &mut [u8]) -> Result<usize, LzoError> {
             let mut length: usize = (cmd & 7) as usize;
             if length == 0 {
                 length = 7;
-                length += read_vle(src, &mut ip)?;
+                length = length
+                    .checked_add(read_vle(src, &mut ip, dst.len())?)
+                    .ok_or(LzoError::OutputOverflow)?;
             }
-            match_len = length + 2;
+            match_len = length.checked_add(2).ok_or(LzoError::OutputOverflow)?;
             let high_dist: usize = ((cmd as usize) & 8) << 11;
             let word: u16 = read_u16_le_lzo(src, &mut ip)?;
             let low_dist: usize = (word >> 2) as usize;
@@ -228,7 +234,7 @@ pub fn decompress_chunks(data: &[u8], maximum_output: usize) -> Result<Vec<u8>, 
         if src_len == 0 && dst_len == 0 {
             break;
         }
-        if pos + src_len > data.len() {
+        if src_len == 0 || pos + src_len > data.len() {
             return Err(LzoError::InputTruncated);
         }
 
@@ -242,6 +248,9 @@ pub fn decompress_chunks(data: &[u8], maximum_output: usize) -> Result<Vec<u8>, 
             .map_err(|_| LzoError::OutputOverflow)?;
         output.resize(end, 0);
         let written = lzo1x_decompress(&data[pos..pos + src_len], &mut output[start..end])?;
+        if dst_len > 0 && written == 0 {
+            return Err(LzoError::InputTruncated);
+        }
         output.truncate(start + written);
         pos += src_len;
     }
@@ -410,15 +419,25 @@ fn read_u16_le_lzo(src: &[u8], pos: &mut usize) -> Result<u16, LzoError> {
 }
 
 /// Read variable-length extension: skip zero bytes (each adds 255) then add the
-/// first non-zero byte.
-fn read_vle(src: &[u8], pos: &mut usize) -> Result<usize, LzoError> {
+/// first non-zero byte. Bounds `extra` against `limit` with checked arithmetic
+/// so 32-bit `usize` targets cannot wrap on long runs of zero bytes.
+fn read_vle(src: &[u8], pos: &mut usize, limit: usize) -> Result<usize, LzoError> {
     let mut extra: usize = 0;
     loop {
         let b: u8 = read_byte(src, pos)?;
         if b != 0 {
-            return Ok(extra + b as usize);
+            let total = extra
+                .checked_add(b as usize)
+                .ok_or(LzoError::OutputOverflow)?;
+            if total > limit {
+                return Err(LzoError::OutputOverflow);
+            }
+            return Ok(total);
         }
-        extra += 255;
+        extra = extra.checked_add(255).ok_or(LzoError::OutputOverflow)?;
+        if extra > limit {
+            return Err(LzoError::OutputOverflow);
+        }
     }
 }
 
@@ -430,15 +449,21 @@ fn copy_literals(
     op: &mut usize,
     count: usize,
 ) -> Result<(), LzoError> {
-    if *ip + count > src.len() {
+    let Some(ip_end) = ip.checked_add(count) else {
+        return Err(LzoError::InputTruncated);
+    };
+    if ip_end > src.len() {
         return Err(LzoError::InputTruncated);
     }
-    if *op + count > dst.len() {
+    let Some(op_end) = op.checked_add(count) else {
+        return Err(LzoError::OutputOverflow);
+    };
+    if op_end > dst.len() {
         return Err(LzoError::OutputOverflow);
     }
-    dst[*op..*op + count].copy_from_slice(&src[*ip..*ip + count]);
-    *ip += count;
-    *op += count;
+    dst[*op..op_end].copy_from_slice(&src[*ip..ip_end]);
+    *ip = ip_end;
+    *op = op_end;
     Ok(())
 }
 
@@ -451,7 +476,10 @@ fn copy_match(dst: &mut [u8], op: usize, distance: usize, count: usize) -> Resul
             output_pos: op,
         });
     }
-    if op + count > dst.len() {
+    let Some(op_end) = op.checked_add(count) else {
+        return Err(LzoError::OutputOverflow);
+    };
+    if op_end > dst.len() {
         return Err(LzoError::OutputOverflow);
     }
     let src_start = op - distance;

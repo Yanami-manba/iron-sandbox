@@ -50,6 +50,19 @@ pub(super) fn apply(
         match member {
             CellObjectMember::Entity(stable_id) => {
                 if let Some(entity) = sim.substrate.entities.get(stable_id) {
+                    // Under Ares rules, BridgeRepairHut=yes buildings often replace
+                    // `Immune=yes` with 0%-verses custom armor (`Armor=bridge`) so
+                    // engineers can enter them cleanly; BlowUpBridge's forced C4
+                    // (`ignore_defenses: true`) must still leave the repair hut standing.
+                    if rules.ares()
+                        && sim
+                            .interner
+                            .object_type(entity.type_ref(), rules)
+                            .is_some_and(|object| object.bridge_repair_hut)
+                    {
+                        current = next;
+                        continue;
+                    }
                     // Native passes &Health. For retail C4Warhead=Super, forced
                     // damage reaches the ordinary fatal Object path, which
                     // writes HP0 before callbacks with either input location.

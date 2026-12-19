@@ -282,6 +282,9 @@ struct Resident {
     uploads: Vec<PendingTexels>,
     /// VERA's HD art pictures of those, at twice the page coordinates.
     hd_uploads: Vec<PendingTexels>,
+    /// Pages that have ever staged an HD picture, so `restage` skips
+    /// allocating zero-clear HD buffers for pages with no HD texture.
+    pages_with_hd: Vec<bool>,
     /// Sprites rasterized so far.
     rendered: u32,
 }
@@ -773,6 +776,10 @@ impl Resident {
         if let Some(hd) = sprite.hd.take()
             && hd.palette_indices.len() == 4 * sprite.pixels.len()
         {
+            if self.pages_with_hd.len() <= page {
+                self.pages_with_hd.resize(page + 1, false);
+            }
+            self.pages_with_hd[page] = true;
             self.hd_uploads.push(PendingTexels {
                 page,
                 origin: origin.map(|v| v * 2),
@@ -795,26 +802,26 @@ impl Resident {
         let Some(&[page_width, page_height]) = self.page_sizes.get(entry.page) else {
             return;
         };
-        // The HD picture no longer matches: clear it, so the native one shows
-        // (`UnitAtlas::upload` skips the clear on a page with no HD page).
+        // The HD picture no longer matches: clear it only if this page has
+        // ever staged HD texels, avoiding 4x zero-buffer allocations when HD
+        // voxels are inactive.
         let origin = [
             (entry.uv_origin[0] * page_width as f32).round() as u32,
             (entry.uv_origin[1] * page_height as f32).round() as u32,
         ];
         let size = entry.pixel_size.map(|side| side as u32);
-        self.hd_uploads.push(PendingTexels {
-            page: entry.page,
-            origin: origin.map(|v| v * 2),
-            size: size.map(|v| v * 2),
-            texels: StagedTexels::Written(vec![0; (size[0] * size[1] * 4) as usize]),
-        });
+        if self.pages_with_hd.get(entry.page).copied().unwrap_or(false) {
+            self.hd_uploads.push(PendingTexels {
+                page: entry.page,
+                origin: origin.map(|v| v * 2),
+                size: size.map(|v| v * 2),
+                texels: StagedTexels::Written(vec![0; (size[0] * size[1] * 4) as usize]),
+            });
+        }
         self.uploads.push(PendingTexels {
             page: entry.page,
-            origin: [
-                (entry.uv_origin[0] * page_width as f32).round() as u32,
-                (entry.uv_origin[1] * page_height as f32).round() as u32,
-            ],
-            size: entry.pixel_size.map(|side| side as u32),
+            origin,
+            size,
             texels: StagedTexels::Written(texels),
         });
     }

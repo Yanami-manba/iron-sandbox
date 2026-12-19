@@ -213,6 +213,8 @@ impl TmpFile {
             });
         };
 
+        const MAX_TMP_DECODED_BYTES: usize = 256 * 1024 * 1024;
+        let mut decoded_bytes: usize = 0;
         let mut tiles: Vec<Option<TmpTile>> = Vec::with_capacity(cell_count);
         for offset in offsets.iter().copied().map(u32::from_le_bytes) {
             if offset == 0 {
@@ -221,6 +223,15 @@ impl TmpFile {
             }
             let tile: TmpTile =
                 tmp_decode::parse_tile_cell(data, offset as usize, tile_width, tile_height)?;
+            let tile_bytes = tile.pixels.len().saturating_add(tile.depth.len());
+            decoded_bytes = decoded_bytes
+                .checked_add(tile_bytes)
+                .filter(|&total| total <= MAX_TMP_DECODED_BYTES)
+                .ok_or_else(|| AssetError::InvalidTmpFile {
+                    reason: format!(
+                        "Decoded TMP tile buffers exceed file budget ({MAX_TMP_DECODED_BYTES} bytes)"
+                    ),
+                })?;
             tiles.push(Some(tile));
         }
 

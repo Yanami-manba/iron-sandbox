@@ -1,3 +1,4 @@
+// Modified for IronSandbox (2026-12-17) — GPLv3-only
 //! The system's own dialogs, for what the game window cannot show: a startup
 //! that never got a working window or renderer, a panic, a graphics device
 //! lost at startup or while playing, and a start on the system's software renderer, whose
@@ -17,6 +18,8 @@ use std::any::Any;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::thread::ThreadId;
+
+pub use crate::app::strings::{FATAL_ISOLATION_NOTICE_BILINGUAL, with_fatal_isolation_notice};
 
 /// Whether a fatal failure may wait on a click; see [`enable_fatal_messages`].
 static FATAL_MESSAGES: AtomicBool = AtomicBool::new(false);
@@ -138,9 +141,10 @@ fn crash_message(
         what.truncate(end);
         what.push('…');
     }
+    let body = crate::i18n::tr_fill("VERA:CrashText", &[("panic", &what), ("log", &log_note())]);
     (
         crate::i18n::tr("VERA:CrashTitle"),
-        crate::i18n::tr_fill("VERA:CrashText", &[("panic", &what), ("log", &log_note())]),
+        with_fatal_isolation_notice(&body),
     )
 }
 
@@ -204,6 +208,112 @@ pub fn report_graphics_api_refused(named: wgpu::Backend, used: wgpu::Backend) {
         let (title, message) = graphics_api_refused_message(named, used);
         show_warning_beside(title, message);
     }
+}
+
+pub const MO_STARTUP_WARNING_TITLE: &str =
+    "【用户须知 / User Notice — IronSandbox】";
+
+pub const MO_STARTUP_WARNING_BODY: &str = "\
+欢迎使用 IronSandbox（钢铁沙盒）！\n\
+检测到当前加载目录为《心灵终结》(Mental Omega) 本地目录（仅作物理只读加载，不会修改您原目录中的任何文件）。\n\n\
+在开始游玩前，温馨提示以下几点：\n\
+1. IronSandbox 是基于 VERA20K 开源引擎的非官方纯单机衍生分支，并非原版 gamemd.exe / Syringe 引擎，与 Speeder & Mentalmeisters（《心灵终结》官方制作组，https://mentalomega.com）、VERA20K 官方团队及 EA 均无隶属、合作、授权或背书关系。\n\
+2. 为避免给原作者团队带来困扰，游玩中如遇到任何闪退、触发器异常、AI 行为或存档问题，请勿向《心灵终结》官方制作组 / 社区或 VERA20K 上游反馈。\n\
+3. 欢迎随时在本项目仓库提交反馈或建议：\n\
+   https://github.com/Yanami-manba/iron-sandbox/issues\n\n\
+----------------------------------------------------------------------\n\
+Welcome to IronSandbox!\n\
+A local Mental Omega directory was detected (loaded strictly read-only; zero files in your original directory are modified).\n\n\
+A friendly notice before you play:\n\
+1. IronSandbox is an unofficial single-player fork of VERA20K (not original gamemd.exe / Syringe), and is not affiliated with, authorized by, or endorsed by Speeder & Mentalmeisters (https://mentalomega.com), VERA20K official, or Electronic Arts (EA).\n\
+2. To avoid troubling the original teams, please do not report crashes, trigger glitches, AI quirks, or save issues encountered here to the Mental Omega team / community or VERA20K upstream.\n\
+3. Feel free to report any issues or feedback at our repository:\n\
+   https://github.com/Yanami-manba/iron-sandbox/issues";
+
+/// Detects whether `dir` is a local Mental Omega installation (`rulesmo.ini` or
+/// `expandmo*.mix` present at top level, case-insensitive).
+pub fn is_mental_omega_directory(dir: &std::path::Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        // If directory listing is denied (e.g. execute-only permissions), still
+        // probe canonical marker filenames directly so the isolation gate cannot
+        // be silently bypassed.
+        if ["rulesmo.ini", "RULESMO.INI", "RulesMO.ini", "Rulesmo.ini"]
+            .iter()
+            .any(|name| dir.join(name).is_file())
+        {
+            return true;
+        }
+        return (1..=99u8).any(|n| {
+            let lower = format!("expandmo{n:02}.mix");
+            let upper = format!("EXPANDMO{n:02}.MIX");
+            dir.join(lower).is_file() || dir.join(upper).is_file()
+        });
+    };
+    for entry in entries.flatten() {
+        // Follow symlinks (`path().is_file()`) so a symlinked marker file still
+        // triggers the friendly bilingual User Notice.
+        if !entry.path().is_file() {
+            continue;
+        }
+        let name = entry.file_name();
+        let lower = name.to_string_lossy().to_ascii_lowercase();
+        if lower == "rulesmo.ini" || (lower.starts_with("expandmo") && lower.ends_with(".mix")) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Evaluates whether the native fallback Mental Omega confirmation dialog is
+/// required (`(needs_confirmation, already_confirmed_by_launcher)`).
+///
+/// `IRONSANDBOX_MO_WARNED=1` ONLY covers `ra2_dir` when `ra2_dir` itself is a
+/// Mental Omega directory (the exact path `_launcher_helper.ps1` validated and
+/// popped up for). If `mod_dir` is a distinct Mental Omega folder (e.g. an
+/// active `Mods/` subfolder selected on top of vanilla YR), confirmation is
+/// still required!
+pub fn evaluate_mental_omega_confirmation_need(
+    ra2_dir: Option<&std::path::Path>,
+    mod_dir: Option<&std::path::Path>,
+    launcher_warned_env: bool,
+) -> bool {
+    let ra2_is_mo = ra2_dir.is_some_and(is_mental_omega_directory);
+    let distinct_mod_is_mo = mod_dir.is_some_and(|m| {
+        ra2_dir.is_none_or(|r| r != m) && is_mental_omega_directory(m)
+    });
+    if distinct_mod_is_mo {
+        return true;
+    }
+    ra2_is_mo && !launcher_warned_env
+}
+
+/// Friendly bilingual User Notice shown when a player launches `IronSandbox.exe`
+/// directly on a Mental Omega `GameDir` (without `_launcher_helper.ps1`) or
+/// activates a Mental Omega `Mods/` folder. Always proceeds after display
+/// (informational notice, never forces mandatory consent).
+pub fn confirm_mental_omega_isolation_or_abort(
+    ra2_dir: Option<&std::path::Path>,
+    mod_dir: Option<&std::path::Path>,
+) -> bool {
+    let launcher_warned = std::env::var_os("IRONSANDBOX_MO_WARNED").is_some_and(|v| v == "1");
+    if !evaluate_mental_omega_confirmation_need(ra2_dir, mod_dir, launcher_warned) {
+        return true;
+    }
+    log::info!("{MO_STARTUP_WARNING_TITLE}\n{MO_STARTUP_WARNING_BODY}");
+    let _ = std::io::Write::write_fmt(
+        &mut std::io::stderr(),
+        format_args!(
+            "\x1b[36m======================================================================\n\
+             {MO_STARTUP_WARNING_TITLE}\n\
+             {MO_STARTUP_WARNING_BODY}\n\
+             ======================================================================\x1b[0m\n"
+        ),
+    );
+    if !FATAL_MESSAGES.load(Ordering::Acquire) {
+        return true;
+    }
+    show_user_notice_ok(MO_STARTUP_WARNING_TITLE, MO_STARTUP_WARNING_BODY);
+    true
 }
 
 fn graphics_api_refused_message(named: wgpu::Backend, used: wgpu::Backend) -> (String, String) {
@@ -283,7 +393,8 @@ fn show_fatal(title: &str, message: &str) {
     if !FATAL_MESSAGES.load(Ordering::Acquire) || FATAL_MESSAGE_SHOWN.swap(true, Ordering::AcqRel) {
         return;
     }
-    show_error(title, message);
+    let full_message = with_fatal_isolation_notice(message);
+    show_error(title, &full_message);
 }
 
 /// Show an error box and wait until the player closes it.
@@ -293,7 +404,14 @@ fn show_error(title: &str, message: &str) {
         ClipCursor, MB_ICONERROR, MB_OK, MB_SETFOREGROUND, MB_TOPMOST, MessageBoxW, ShowCursor,
     };
 
-    let wide = |text: &str| text.encode_utf16().chain([0]).collect::<Vec<u16>>();
+    let wide = |text: &str| {
+        text.chars()
+            .map(|c| if c == '\0' { ' ' } else { c })
+            .collect::<String>()
+            .encode_utf16()
+            .chain([0])
+            .collect::<Vec<u16>>()
+    };
     let (message, title) = (wide(message), wide(title));
     // SAFETY: both strings are NUL-terminated UTF-16 that outlive the calls; a
     // null rectangle and a null owner are documented arguments.
@@ -358,27 +476,35 @@ pub fn alert(
 fn show_error(title: &str, message: &str) {
     use std::process::Command;
 
+    let clean_title = title.replace('\0', " ");
+    let clean_message = message.replace('\0', " ");
     let shown = match DialogTool::installed() {
         Some(DialogTool::Zenity) => Command::new("zenity")
-            .args(["--error", "--no-markup", "--title=VERA20k"])
-            .arg(format!("--text={title}\n\n{message}"))
+            .args(["--error", "--no-markup", "--title=IronSandbox"])
+            .arg(format!("--text={clean_title}\n\n{clean_message}"))
             .status()
-            .is_ok(),
+            .is_ok_and(|s| s.success()),
         Some(DialogTool::Kdialog) => Command::new("kdialog")
-            .args(["--title", "VERA20k", "--error"])
-            .arg(format!("{title}\n\n{message}"))
+            .args(["--title", "IronSandbox", "--error"])
+            .arg(format!("{clean_title}\n\n{clean_message}"))
             .status()
-            .is_ok(),
+            .is_ok_and(|s| s.success()),
         None => false,
     };
     if !shown {
-        eprintln!("{title}\n\n{message}");
+        let _ = std::io::Write::write_fmt(
+            &mut std::io::stderr(),
+            format_args!("{title}\n\n{message}\n"),
+        );
     }
 }
 
 #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
 fn show_error(title: &str, message: &str) {
-    eprintln!("{title}\n\n{message}");
+    let _ = std::io::Write::write_fmt(
+        &mut std::io::stderr(),
+        format_args!("{title}\n\n{message}\n"),
+    );
 }
 
 /// Show a warning box on a thread of its own and return at once. It has no
@@ -395,7 +521,14 @@ fn show_warning_beside(title: String, message: String) {
                 MB_ICONWARNING, MB_OK, MB_SETFOREGROUND, MB_TOPMOST, MessageBoxW,
             };
 
-            let wide = |text: &str| text.encode_utf16().chain([0]).collect::<Vec<u16>>();
+            let wide = |text: &str| {
+        text.chars()
+            .map(|c| if c == '\0' { ' ' } else { c })
+            .collect::<String>()
+            .encode_utf16()
+            .chain([0])
+            .collect::<Vec<u16>>()
+    };
             let (message, title) = (wide(&message), wide(&title));
             // SAFETY: both strings are NUL-terminated UTF-16 that outlive the
             // call; a null owner is a documented argument.
@@ -420,23 +553,28 @@ fn show_warning_beside(title: String, message: String) {
 fn show_warning_beside(title: String, message: String) {
     use std::process::{Command, Stdio};
 
+    let clean_title = title.replace('\0', " ");
+    let clean_message = message.replace('\0', " ");
     let mut command = match DialogTool::installed() {
         Some(DialogTool::Zenity) => {
             let mut command = Command::new("zenity");
             command
-                .args(["--warning", "--no-markup", "--title=VERA20k"])
-                .arg(format!("--text={title}\n\n{message}"));
+                .args(["--warning", "--no-markup", "--title=IronSandbox"])
+                .arg(format!("--text={clean_title}\n\n{clean_message}"));
             command
         }
         Some(DialogTool::Kdialog) => {
             let mut command = Command::new("kdialog");
             command
-                .args(["--title", "VERA20k", "--sorry"])
-                .arg(format!("{title}\n\n{message}"));
+                .args(["--title", "IronSandbox", "--sorry"])
+                .arg(format!("{clean_title}\n\n{clean_message}"));
             command
         }
         None => {
-            eprintln!("{title}\n\n{message}");
+            let _ = std::io::Write::write_fmt(
+                &mut std::io::stderr(),
+                format_args!("{clean_title}\n\n{clean_message}\n"),
+            );
             return;
         }
     };
@@ -459,8 +597,80 @@ fn show_warning_beside(title: String, message: String) {
 /// all there is.
 #[cfg(not(any(target_os = "windows", target_os = "linux")))]
 fn show_warning_beside(title: String, message: String) {
-    eprintln!("{title}\n\n{message}");
+    let _ = std::io::Write::write_fmt(
+        &mut std::io::stderr(),
+        format_args!("{title}\n\n{message}\n"),
+    );
 }
+
+/// Friendly informational User Notice box (`OK` only, never blocks/aborts).
+#[cfg(target_os = "windows")]
+fn show_user_notice_ok(title: &str, message: &str) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        MB_ICONINFORMATION, MB_OK, MB_SETFOREGROUND, MB_TOPMOST, MessageBoxW,
+    };
+    let wide = |text: &str| {
+        text.chars()
+            .map(|c| if c == '\0' { ' ' } else { c })
+            .collect::<String>()
+            .encode_utf16()
+            .chain([0])
+            .collect::<Vec<u16>>()
+    };
+    let (message, title) = (wide(message), wide(title));
+    // SAFETY: NUL-terminated UTF-16 buffers outlive the modal call; null owner is valid.
+    let _ = unsafe {
+        MessageBoxW(
+            std::ptr::null_mut(),
+            message.as_ptr(),
+            title.as_ptr(),
+            MB_OK | MB_ICONINFORMATION | MB_TOPMOST | MB_SETFOREGROUND,
+        )
+    };
+}
+
+#[cfg(target_os = "macos")]
+fn show_user_notice_ok(title: &str, message: &str) {
+    let Some(mtm) = objc2::MainThreadMarker::new() else {
+        return;
+    };
+    let _ = alert(
+        mtm,
+        objc2_app_kit::NSAlertStyle::Informational,
+        title,
+        message,
+        &["OK"],
+    );
+}
+
+#[cfg(target_os = "linux")]
+fn show_user_notice_ok(title: &str, message: &str) {
+    use std::process::Command;
+    match DialogTool::installed() {
+        Some(DialogTool::Zenity) => {
+            let _ = Command::new("zenity")
+                .args([
+                    "--info",
+                    "--no-markup",
+                    "--icon-name=dialog-information",
+                    "--title=IronSandbox",
+                    "--ok-label=OK",
+                ])
+                .arg(format!("--text={title}\n\n{message}"))
+                .status();
+        }
+        Some(DialogTool::Kdialog) => {
+            let _ = Command::new("kdialog")
+                .args(["--title", "IronSandbox", "--msgbox"])
+                .arg(format!("{title}\n\n{message}"))
+                .status();
+        }
+        None => {}
+    }
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+fn show_user_notice_ok(_title: &str, _message: &str) {}
 
 /// The desktop's dialog program: zenity (GNOME and most desktops) or kdialog
 /// (KDE), run as a child process.
@@ -582,5 +792,82 @@ mod tests {
             ..lost
         });
         assert!(!text.contains("Skirmish Game"), "{text}");
+    }
+
+    #[test]
+    fn fatal_dialogs_include_bilingual_mo_and_upstream_isolation_notice() {
+        let (_, crash_txt) = crash_message("panicked: synthetic crash".to_owned(), None, None);
+        assert!(crash_txt.contains("mentalomega.com"), "{crash_txt}");
+        assert!(crash_txt.contains("心灵终结"), "{crash_txt}");
+        assert!(crash_txt.contains("do not report bugs"), "{crash_txt}");
+        assert!(
+            crash_txt.contains("https://github.com/Yanami-manba/iron-sandbox/issues"),
+            "{crash_txt}"
+        );
+
+        let (_, gl_txt) = graphics_lost_message(&GraphicsLost {
+            error: "Device is lost".to_owned(),
+            saved: None,
+            retry: None,
+        });
+        let full_gl = with_fatal_isolation_notice(&gl_txt);
+        assert!(full_gl.contains("mentalomega.com"), "{full_gl}");
+        assert!(full_gl.contains("do not report bugs"), "{full_gl}");
+        // Idempotent when called twice.
+        assert_eq!(with_fatal_isolation_notice(&crash_txt), crash_txt);
+    }
+
+    #[test]
+    fn mental_omega_directory_detection_and_bilingual_warning_popup_contract() {
+        let tmp = std::env::temp_dir().join(format!(
+            "ironsandbox_mo_detect_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        assert!(!is_mental_omega_directory(&tmp));
+
+        let rules_mo = tmp.join("RulesMO.INI");
+        std::fs::write(&rules_mo, b"[General]\n").unwrap();
+        assert!(is_mental_omega_directory(&tmp));
+        std::fs::remove_file(&rules_mo).unwrap();
+        assert!(!is_mental_omega_directory(&tmp));
+
+        let expand_mo = tmp.join("EXPANDMO99.MIX");
+        std::fs::write(&expand_mo, b"stub").unwrap();
+        assert!(is_mental_omega_directory(&tmp));
+
+        let vanilla = tmp.join("vanilla_yr");
+        std::fs::create_dir_all(&vanilla).unwrap();
+        assert!(!is_mental_omega_directory(&vanilla));
+
+        // Scope tests for IRONSANDBOX_MO_WARNED:
+        // 1) Vanilla ra2_dir + MO mod_dir MUST require confirmation even when launcher_warned=true!
+        assert!(evaluate_mental_omega_confirmation_need(
+            Some(&vanilla),
+            Some(&tmp),
+            true,
+        ));
+        // 2) MO ra2_dir with launcher_warned=false MUST require confirmation!
+        assert!(evaluate_mental_omega_confirmation_need(
+            Some(&tmp),
+            None,
+            false,
+        ));
+        // 3) MO ra2_dir already confirmed by launcher (and no distinct MO mod_dir) skips duplicate popup.
+        assert!(!evaluate_mental_omega_confirmation_need(
+            Some(&tmp),
+            None,
+            true,
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        assert!(MO_STARTUP_WARNING_TITLE.contains("用户须知"));
+        assert!(MO_STARTUP_WARNING_TITLE.contains("User Notice"));
+        assert!(MO_STARTUP_WARNING_BODY.contains("Speeder & Mentalmeisters"));
+        assert!(MO_STARTUP_WARNING_BODY.contains("https://mentalomega.com"));
+        assert!(MO_STARTUP_WARNING_BODY.contains("请勿向《心灵终结》"));
+        assert!(MO_STARTUP_WARNING_BODY.contains("please do not report"));
+        assert!(MO_STARTUP_WARNING_BODY.contains("https://github.com/Yanami-manba/iron-sandbox/issues"));
     }
 }

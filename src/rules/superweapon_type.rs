@@ -953,7 +953,7 @@ impl SuperWeaponType {
                     if minutes == 0.0 {
                         frames
                     } else {
-                        (minutes * 900.0) as i32
+                        crate::rules::ruleset::native_minutes_to_frames(minutes)
                     }
                 },
             ),

@@ -188,6 +188,7 @@ impl Simulation {
         if let Some(entity) = self.substrate.entities.get_mut(id) {
             entity.passenger_role_mut().clear_carrier_relation();
             entity.passenger_role_mut().clear_transporter();
+            entity.seldom.on_carryall.set(false);
         }
         Self::foot_neighbors_store_retained_cell(&mut self.substrate, id, retained);
         if airborne {
@@ -359,15 +360,17 @@ impl Simulation {
                             origin,
                             144,
                         );
-                        if self.ares_survivor_unlimbo(
-                            rules,
-                            registry,
-                            id,
-                            point,
-                            spot,
-                            dying.selected_by_player,
-                            effects,
-                        ) {
+                        if self.ares_survivor_ground_spot_passable(rules, id, point)
+                            && self.ares_survivor_unlimbo(
+                                rules,
+                                registry,
+                                id,
+                                point,
+                                spot,
+                                dying.selected_by_player,
+                                effects,
+                            )
+                        {
                             if let Some(controller) = self
                                 .substrate
                                 .entities
@@ -421,10 +424,11 @@ impl Simulation {
             };
             if crewed && chance > 0 {
                 for _ in 0..count {
-                    let crew = self.substrate.entities.get(unit_id).and_then(|unit| {
+                    let crew_and_owner = self.substrate.entities.get(unit_id).and_then(|unit| {
                         let object = self.interner.object_type(unit.type_ref(), rules)?;
-                        let house = self.houses.get(&unit.owner())?;
-                        ares_techno_crew_type(
+                        let cur_owner = unit.owner();
+                        let house = self.houses.get(&cur_owner)?;
+                        let crew = ares_techno_crew_type(
                             &mut self.scenario_rng,
                             rules,
                             unit,
@@ -432,9 +436,10 @@ impl Simulation {
                             house,
                             &self.interner,
                             &self.substrate.entities,
-                        )
+                        )?;
+                        Some((crew, cur_owner))
                     });
-                    let Some(crew) = crew else {
+                    let Some((crew, pilot_owner)) = crew_and_owner else {
                         continue;
                     };
                     if self.scenario_rng.next_range_u32_inclusive(1, 100) as i32 > chance {
@@ -442,7 +447,7 @@ impl Simulation {
                     }
                     if let Some(id) = self.construct_object_limbo_at_height(
                         &crew,
-                        original_owner,
+                        pilot_owner,
                         (origin.x / 256) as u16,
                         (origin.y / 256) as u16,
                         0,
@@ -470,15 +475,17 @@ impl Simulation {
                             origin,
                             144,
                         );
-                        if self.ares_survivor_unlimbo(
-                            rules,
-                            registry,
-                            id,
-                            point,
-                            spot,
-                            dying.selected_by_player,
-                            effects,
-                        ) {
+                        if self.ares_survivor_ground_spot_passable(rules, id, point)
+                            && self.ares_survivor_unlimbo(
+                                rules,
+                                registry,
+                                id,
+                                point,
+                                spot,
+                                dying.selected_by_player,
+                                effects,
+                            )
+                        {
                             self.trigger_runtime.transfer_object_tag(unit_id, id);
                             // Wasm module `Birth`, the vehicle as `other`.
                             let birth = ModuleEvent::birth(id, Some(unit_id));
@@ -538,15 +545,16 @@ impl Simulation {
                             origin,
                             128,
                         );
-                        sim.ares_survivor_unlimbo(
-                            rules,
-                            registry,
-                            id,
-                            point,
-                            spot,
-                            dying.selected_by_player,
-                            effects,
-                        )
+                        sim.ares_survivor_ground_spot_passable(rules, id, point)
+                            && sim.ares_survivor_unlimbo(
+                                rules,
+                                registry,
+                                id,
+                                point,
+                                spot,
+                                dying.selected_by_player,
+                                effects,
+                            )
                     };
                     if !placed {
                         sim.record_kill_and_uninit(
@@ -563,6 +571,69 @@ impl Simulation {
                 break;
             }
         }
+    }
+
+    /// Grounded survivor passability check shared across escaping captors, pilots,
+    /// and transport passengers: preserves airborne parachute drops and bridge
+    /// decks while blocking non-amphibious survivors from unlimboing onto
+    /// impassable water or cliff cells.
+    fn ares_survivor_ground_spot_passable(
+        &self,
+        rules: &RuleSet,
+        id: u64,
+        point: DriveCoord,
+    ) -> bool {
+        self.map.resolved_terrain.as_ref().is_none_or(|terrain| {
+            let packed = ((point.x / 256) as i16, (point.y / 256) as i16);
+            let Some(index) = terrain.native_fixed_cell_index(packed.0, packed.1) else {
+                return false;
+            };
+            let target_cell = NativeCellIdentity::Real(index);
+            let query = NativeCellQuery::canonical(terrain);
+            let on_bridge = query.flags(target_cell) & 0x100 != 0;
+            let ground_z = crate::sim::cell_kernel::native_cell_own_coords(target_cell, &query)
+                .map_or(0, |(_, _, g)| g as i32);
+            let floor = if on_bridge {
+                crate::sim::movement::ground_pose::deck_surface_z(&query, target_cell, ground_z)
+            } else {
+                ground_z
+            };
+            if point.z.wrapping_sub(floor) > 0xd0 || on_bridge {
+                return true;
+            }
+            let land = query.land_type(target_cell) as u8;
+            if land != crate::rules::terrain_rules::LandType::Water.as_index()
+                && land != crate::rules::terrain_rules::LandType::Rock.as_index()
+            {
+                return true;
+            }
+            matches!(
+                foot_can_enter(
+                    self.playfield_bounds(),
+                    self.object_placement_scope_depth(),
+                    &self.substrate.occupancy,
+                    &self.substrate.raw_cell_occupation,
+                    &self.substrate.entities,
+                    &self.substrate.slave_managers,
+                    &self.interner,
+                    &self.terrain_objects,
+                    &self.session,
+                    &self.debug_tools,
+                    &self.fog,
+                    &self.house_alliances,
+                    &*self.team_script_vm,
+                    &self.houses,
+                    self.map.resolved_terrain.as_ref(),
+                    self.map.overlay_grid.as_ref(),
+                    &self.ares_firestorm,
+                    id,
+                    target_cell,
+                    crate::sim::movement::infantry_entry::InfantryEntryArgs::REPAIR,
+                    rules,
+                ),
+                Ok(0 | 2)
+            )
+        })
     }
 }
 

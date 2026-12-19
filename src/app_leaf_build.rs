@@ -1,3 +1,4 @@
+// Modified for IronSandbox (2026-12-17) — GPLv3-only
 // Copyright (c) 2026 Halvor Nikolai Rusten and VERA20K contributors.
 // SPDX-License-Identifier: GPL-3.0-only
 // Additional GPLv3 Section 7 terms apply where applicable; see LEGAL.md.
@@ -64,9 +65,9 @@ fn source_location() {
         .trim()
         .to_owned();
     let source = if commit.is_empty() {
-        "github.com/YuriPlanet/vera20k".to_owned()
+        "https://github.com/Yanami-manba/iron-sandbox".to_owned()
     } else {
-        format!("github.com/YuriPlanet/vera20k/tree/{commit}")
+        format!("https://github.com/Yanami-manba/iron-sandbox/tree/{commit}")
     };
     println!("cargo::rustc-env=VERA20K_SOURCE={source}");
 }

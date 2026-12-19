@@ -32,20 +32,13 @@ pub(super) fn gather(
     // Cut off from the enemy at a broken bridge an engineer cannot get to
     // alive, the army gathers at the bridge to clear it, if it outweighs
     // what it knows there by `AttackPercent=`.
-    let post = state
+    let bridge_post = state
         .escort
         .filter(|_| state.land_reach == Some(false))
         .filter(|&cell| {
             let there = enemy_near(memory, profiles, cell, tuning.guard_radius, true);
             ratio(&force_of(&home, profiles), &there, profiles) >= i64::from(tuning.attack_percent)
-        })
-        .unwrap_or(state.rally);
-    let away: Vec<&Own> = home
-        .iter()
-        .copied()
-        .filter(|unit| distance_sq(unit.cell, post) > tuning.rally_radius * tuning.rally_radius)
-        .filter(|unit| !tuning.next_gen || !keep_heading(state, unit, post, frame))
-        .collect();
+        });
     // Choose the target and weigh the attack.
     let total = force_of(main, profiles).value;
     let choose = |sites: &[(u64, (u16, u16), InternedId)]| {
@@ -99,13 +92,41 @@ pub(super) fn gather(
     });
     let lead = if tuning.next_gen && searching {
         meeting.map(|(_, site)| site).or_else(|| {
-            (unexplored.len() > 1)
+            let allow_single_sweep = tuning.multi_tactics
+                && main_force.value >= i64::from(tuning.min_attack_value)
+                && frame.saturating_sub(state.mode_frame) >= (tuning.gather_frames.max(0) as u32) / 2;
+            (unexplored.len() > 1 || allow_single_sweep)
                 .then(|| scouting::likely_start(view.base_center, frame, &state.groups, unexplored))
                 .flatten()
+                .or_else(|| allow_single_sweep.then(|| unexplored.first().copied()).flatten())
         })
     } else {
         None
     };
+    let anchor_objective = target
+        .map(|t| t.cell)
+        .or(lead)
+        .or_else(|| buildings.first().map(|b| b.1))
+        .or_else(|| unexplored.first().copied());
+    let anchor_post = frontline_defense_anchor_cell(sim, rules, view, anchor_objective).map(|raw| {
+        let reach = home
+            .iter()
+            .find(|u| u.kind == Kind::Vehicle)
+            .or_else(|| home.first())
+            .and_then(|u| reach_of(sim, profiles, u));
+        let reachable = reach
+            .and_then(|r| reach_cell(sim, r, raw, 6))
+            .unwrap_or(raw);
+        orders.snap_rally_cell(reachable, reach)
+    });
+    let post = bridge_post.or(anchor_post).unwrap_or(state.rally);
+    let away: Vec<&Own> = home
+        .iter()
+        .copied()
+        .filter(|unit| distance_sq(unit.cell, post) > tuning.rally_radius * tuning.rally_radius)
+        .filter(|unit| !tuning.next_gen || !keep_heading(state, unit, post, frame))
+        .collect();
+
     if let Some(target) = target {
         // The guard stays home; the rest goes.
         let group = assault(sim, bands, fliers, target.cell);
@@ -215,6 +236,13 @@ pub(super) fn gather(
                 && gathered >= gather_frames
                 && force.value >= i64::from(tuning.full_attack_value)
                 && raw_odds >= 45)
+            || (tuning.multi_tactics
+                && gathered >= gather_frames
+                && (group.len() >= 16
+                    || force.value >= i64::from(tuning.full_attack_value).saturating_mul(3) / 2))
+            || (tuning.multi_tactics
+                && gathered >= gather_frames.saturating_mul(2)
+                && (group.len() >= 8 || force.value >= i64::from(tuning.min_attack_value)))
             || (gathered >= gather_frames
                 && odds >= need(100)
                 && force.value >= i64::from(tuning.min_attack_value) / 2);
@@ -602,6 +630,28 @@ pub(super) fn choose_target(
             value
         }
     };
+    // Pre-extract remembered static defenses/garrisons and recent mobile
+    // combatants once per `choose_target` call instead of rescanning the full
+    // `memory.objects` map twice per candidate building.
+    let mut known_defenses: Vec<(&super::super::view::Remembered, &Profile)> = Vec::new();
+    let mut recent_mobile: Vec<(&super::super::view::Remembered, &Profile)> = Vec::new();
+    for object in memory.objects.values() {
+        let Some(profile) = profiles.get(object.type_id) else {
+            continue;
+        };
+        if profile.kind == Kind::Defense || super::super::view::is_garrisoned(object, profile) {
+            known_defenses.push((object, profile));
+        }
+        if tuning.shun_army
+            && !object.building
+            && !object.lost
+            && frame.saturating_sub(object.seen) <= SHUN_FRAMES
+            && profile.kind.fights()
+            && !profile.airport_bound
+        {
+            recent_mobile.push((object, profile));
+        }
+    }
     let scored: Vec<(i64, Target)> = buildings
         .iter()
         .filter(|(id, _, _)| !avoid.iter().any(|(avoided, _)| avoided == id))
@@ -624,12 +674,23 @@ pub(super) fn choose_target(
                 return None;
             }
             let radius = tuning.guard_radius;
-            let mut defense = defenses_on_way(memory, profiles, from, cell, radius);
+            let radius_sq = radius * radius;
+            let mut defense = Force::default();
+            for &(object, profile) in &known_defenses {
+                if distance_to_way_sq(object.cell, from, cell) > radius_sq {
+                    continue;
+                }
+                if profile.kind == Kind::Defense {
+                    defense.add(object.type_id, profile, object.hp);
+                } else if super::super::view::is_garrisoned(object, profile) {
+                    defense.add_loaded(profiles, object.type_id, object.hp, &object.cargo);
+                }
+            }
             // The enemy that beat attacks back on the way, where it stood
             // (`Repulses=`), and the enemy units seen lately about the way
             // (`ShunArmy=`).
             for repulse in repulses {
-                if distance_to_way_sq(repulse.cell, from, cell) <= radius * radius {
+                if distance_to_way_sq(repulse.cell, from, cell) <= radius_sq {
                     for &(type_id, hp) in &repulse.enemy {
                         if let Some(profile) = profiles.get(type_id) {
                             defense.add(type_id, profile, hp);
@@ -638,18 +699,8 @@ pub(super) fn choose_target(
                 }
             }
             if tuning.shun_army {
-                for object in memory.objects.values() {
-                    if object.building
-                        || object.lost
-                        || frame.saturating_sub(object.seen) > SHUN_FRAMES
-                        || distance_to_way_sq(object.cell, from, cell) > radius * radius
-                    {
-                        continue;
-                    }
-                    if let Some(profile) = profiles.get(object.type_id)
-                        && profile.kind.fights()
-                        && !profile.airport_bound
-                    {
+                for &(object, profile) in &recent_mobile {
+                    if distance_to_way_sq(object.cell, from, cell) <= radius_sq {
                         defense.add(object.type_id, profile, object.hp);
                     }
                 }

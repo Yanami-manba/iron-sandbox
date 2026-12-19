@@ -264,3 +264,95 @@ fn sov01_trigger_revealed_hill_bunkers_can_be_targeted_without_tank_sight() {
         "revealed targets rejected by input: {mismatches:?}"
     );
 }
+
+#[test]
+fn northern_cliff_dummy_lattice_and_airborne_projected_targets_remain_pickable_when_own_cell_is_revealed()
+{
+    use crate::map::resolved_terrain::{ResolvedTerrainCell, ResolvedTerrainGrid};
+    use crate::sim::{combat::Health, game_entity::GameEntity, world::Simulation};
+
+    let mut sim = Simulation::new();
+    let player = sim.intern("Player");
+    let enemy = sim.intern("Enemy");
+    let typ = sim.intern("ORCA");
+
+    // 1. Northern elevated cell: cell `(2, 2)` at `level = 8` shifts its shroud lattice
+    // by `level / 2 == 4` to `(-2, -2)`, which has `NativeCellIdentity::Dummy` while
+    // `(2, 2)` itself is a real, revealed cell in the grid.
+    let mut terrain_cells = Vec::new();
+    for y in 0..16 {
+        for x in 0..16 {
+            let mut cell = ResolvedTerrainCell::clear_for_test(x, y);
+            if (x, y) == (2, 2) {
+                cell.level = 8;
+            }
+            terrain_cells.push(cell);
+        }
+    }
+    sim.install_resolved_terrain_for_new_map(ResolvedTerrainGrid::from_cells(16, 16, terrain_cells));
+    sim.fog_mut_for_test().set_width_for_test(16);
+    sim.fog_mut_for_test().set_height_for_test(16);
+    sim.fog_mut_for_test()
+        .reveal_cells_for_owner(player, vec![(2, 2), (12, 12)]);
+
+    let terrain = sim.resolved_terrain().unwrap();
+    assert_eq!(
+        crate::app::match_runtime::tactical_queries::cell_visibility_for_local_owner(
+            Some(player),
+            Some(sim.fog()),
+            2,
+            2,
+            false,
+            Some(terrain),
+        ),
+        crate::app::match_runtime::tactical_queries::CellVisibilityState::Visible,
+        "real northern cliff cell whose shroud lattice projects into Dummy space must follow its own revealed state"
+    );
+
+    // 2. Airborne target standing over revealed cell `(12, 12)` at high FlightLevel (`level = 10`
+    // above ground `level = 0`) whose screen anchor visually projects onto an unrevealed
+    // background cell `(7, 7)`.
+    let mut aircraft = GameEntity::new_at_frame_zero_for_test(
+        77,
+        12,
+        12,
+        10,
+        0,
+        enemy,
+        Health::new(200),
+        typ,
+        EntityCategory::Aircraft,
+        0,
+        5,
+        false,
+    );
+    aircraft.lifecycle.set_object_alive_for_test(true);
+    aircraft.lifecycle.set_in_limbo_for_test(false);
+    let (sx, sy) = crate::render::locomotor_visual::screen_position(
+        &aircraft,
+        crate::render::locomotor_visual::HighTerrainLift::Native,
+    );
+    let projected_bg_cell =
+        crate::app::match_runtime::sim_tick::world_point_to_cell(sx, sy, Some(terrain));
+    assert_ne!(projected_bg_cell, (12, 12));
+    assert!(!sim.fog().is_cell_revealed(player, projected_bg_cell.0, projected_bg_cell.1));
+
+    sim.entities_mut_for_test().insert(aircraft);
+    sim.resubmit_entity_display_for_test(77);
+    let encounter_order =
+        crate::app::match_runtime::tactical_queries::tactical_entity_encounter_order(&sim, None);
+    assert_eq!(
+        pick_entity_at_point(
+            sim.entities(),
+            &encounter_order,
+            Some(sim.fog()),
+            Some("Player"),
+            sx,
+            sy,
+            Some(sim.interner()),
+            sim.resolved_terrain(),
+        ),
+        Some(77),
+        "airborne entity over a revealed cell must remain pickable even when its visual sprite projects over an unrevealed background cell"
+    );
+}

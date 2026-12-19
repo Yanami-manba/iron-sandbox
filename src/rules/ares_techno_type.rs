@@ -1453,6 +1453,24 @@ mod tests {
         assert_eq!(rules.spawn_missile_wait_frames("PLAIN"), None);
     }
 
+    #[test]
+    fn non_custom_missile_spawn_aircraft_falls_back_to_dmisl_wait_frames() {
+        for ares_enabled in [false, true] {
+            let _ares = crate::rules::ares_switch::read_ares_way(ares_enabled);
+            let rules = RuleSet::from_ini(&IniFile::from_str(
+                "[General]\nDMislType=DMISL\nDMislPauseFrames=5\nDMislTiltFrames=12\n\
+                 [AircraftTypes]\n0=DMISL\n1=MOD_MISSILE\n2=PLAIN\n\
+                 [DMISL]\nMissileSpawn=yes\n\
+                 [MOD_MISSILE]\nMissileSpawn=yes\n\
+                 [PLAIN]\nMissileSpawn=no\n",
+            ))
+            .unwrap();
+            assert_eq!(rules.spawn_missile_wait_frames("DMISL"), Some(17));
+            assert_eq!(rules.spawn_missile_wait_frames("MOD_MISSILE"), Some(17));
+            assert_eq!(rules.spawn_missile_wait_frames("PLAIN"), None);
+        }
+    }
+
     /// CreateInitialPayload constructs each entry's count, so a huge entry
     /// stops at VERA's bound; a negative one stays as read.
     #[test]

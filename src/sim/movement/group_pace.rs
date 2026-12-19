@@ -136,6 +136,7 @@ impl PathBatch {
         interner: &StringInterner,
         houses: &Houses,
         grid: Option<&super::PathGrid>,
+        debug_tools: Option<&crate::sim::world::gated::DebugTools>,
         frame: u32,
         rules: &RuleSet,
     ) {
@@ -202,10 +203,15 @@ impl PathBatch {
                     rules.general.veteran_speed,
                     houses,
                 );
-                let budget = foot_speed::owner_current_speed_from_native_fraction(
-                    speed,
-                    NativeF64Bits::ONE,
-                    actor.effect_speed_multiplier(),
+                let budget = foot_speed::apply_trainer_refit_speed(
+                    foot_speed::owner_current_speed_from_native_fraction(
+                        speed,
+                        NativeF64Bits::ONE,
+                        actor.effect_speed_multiplier(),
+                    ),
+                    debug_tools,
+                    id,
+                    frame,
                 );
                 // Straight drive tracks advance about eleven leptons for
                 // seven points of budget. Walk pays for each lepton.

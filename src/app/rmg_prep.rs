@@ -306,3 +306,167 @@ pub fn prepare_random_map_generation(
         urban_catalog,
     })
 }
+
+const OFFLINE_SKIRMISH_CLIENT_INI_LAYERS: &[(&[&str], &str)] = &[
+    (&["INI", "Map Code", "Standard.ini"], "INI/Map Code/Standard.ini"),
+    (
+        &["INI", "Game Options", "Stolen Tech.ini"],
+        "INI/Game Options/Stolen Tech.ini",
+    ),
+];
+
+fn find_case_insensitive_subpath(
+    root: &std::path::Path,
+    parts: &[&str],
+) -> Option<std::path::PathBuf> {
+    let mut cur = root.to_path_buf();
+    for &part in parts {
+        cur = crate::util::case_insensitive_path::find(&cur, part)?;
+    }
+    crate::util::file_system::is_file(&cur).then_some(cur)
+}
+
+/// Read-only overlay of generic DTA/CnCNet skirmish client INI layers
+/// (`INI/Map Code/Standard.ini` and `INI/Game Options/Stolen Tech.ini`) when
+/// present on disk under the active mod or game folder. Applied exclusively to
+/// offline Skirmish matches (never Campaign missions and never online parity
+/// sessions) with zero hardcoded unit or building IDs.
+pub fn overlay_offline_skirmish_client_inis(
+    asset_manager: &crate::assets::asset_manager::AssetManager,
+    reads_ares_way: bool,
+    mode_override_ini: Option<crate::rules::ini_parser::IniFile>,
+) -> Option<crate::rules::ini_parser::IniFile> {
+    overlay_offline_skirmish_client_inis_from_roots(
+        asset_manager.mod_dir(),
+        asset_manager.ra2_dir(),
+        Some(asset_manager),
+        reads_ares_way,
+        mode_override_ini,
+    )
+}
+
+fn overlay_offline_skirmish_client_inis_from_roots(
+    mod_dir: Option<&std::path::Path>,
+    ra2_dir: &std::path::Path,
+    asset_manager: Option<&crate::assets::asset_manager::AssetManager>,
+    reads_ares_way: bool,
+    mut acc: Option<crate::rules::ini_parser::IniFile>,
+) -> Option<crate::rules::ini_parser::IniFile> {
+    for &(components, logical_name) in OFFLINE_SKIRMISH_CLIENT_INI_LAYERS {
+        let Some(path) = mod_dir
+            .and_then(|dir| find_case_insensitive_subpath(dir, components))
+            .or_else(|| find_case_insensitive_subpath(ra2_dir, components))
+        else {
+            continue;
+        };
+        let Ok(raw_bytes) = crate::util::file_system::read(&path) else {
+            continue;
+        };
+        let mut terminated;
+        let bytes: &[u8] = if raw_bytes.ends_with(b"\n") {
+            &raw_bytes
+        } else {
+            terminated = Vec::with_capacity(raw_bytes.len() + 2);
+            terminated.extend_from_slice(&raw_bytes);
+            terminated.extend_from_slice(b"\r\n");
+            &terminated
+        };
+        let parsed = {
+            let _ares_way = crate::rules::ares_switch::read_ares_way(reads_ares_way);
+            match crate::rules::ini_parser::IniFile::from_bytes(bytes) {
+                Ok(ini) => ini,
+                Err(err) => {
+                    log::warn!("Skipping offline skirmish INI {}: {err}", path.display());
+                    continue;
+                }
+            }
+        };
+        let expanded = if let Some(assets) = asset_manager {
+            match crate::rules::retail_sources::expand_ini_with_assets(
+                assets,
+                parsed,
+                logical_name,
+                crate::rules::ini_parser::directives::DirectiveOptions::production(),
+            ) {
+                Ok((expanded, _)) => expanded.ini,
+                Err(err) => {
+                    log::warn!(
+                        "Skipping offline skirmish INI directives in {}: {err}",
+                        path.display()
+                    );
+                    continue;
+                }
+            }
+        } else {
+            parsed
+        };
+        let target = acc.get_or_insert_with(crate::rules::ini_parser::IniFile::empty);
+        target.merge_source_sections(&expanded, true);
+        log::info!(
+            "Applied offline skirmish INI layer {} ({} bytes)",
+            logical_name,
+            raw_bytes.len()
+        );
+    }
+    acc
+}
+
+#[cfg(all(test, tests_app_leaf))]
+mod offline_skirmish_client_ini_tests {
+    use super::*;
+
+    #[test]
+    fn offline_skirmish_overlays_standard_and_stolen_tech_inis_including_unterminated_last_line() {
+        let dir = std::env::temp_dir().join(format!(
+            "ironsandbox_skirmish_ini_overlay_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let map_code = dir.join("INI").join("Map Code");
+        let game_opts = dir.join("INI").join("Game Options");
+        std::fs::create_dir_all(&map_code).unwrap();
+        std::fs::create_dir_all(&game_opts).unwrap();
+        std::fs::write(
+            map_code.join("Standard.ini"),
+            b"[DEPOT_TEST]\r\nSuperWeapons=MedicDeliveryTest\r\n;END OF FILE",
+        )
+        .unwrap();
+        std::fs::write(
+            game_opts.join("Stolen Tech.ini"),
+            b"[TECH_TEST]\r\nSpyable=yes\r\n[INF_STOLEN_TEST]\r\nPrerequisite.StolenTechs=1,2\r\nOwner=SideA,SideB",
+        )
+        .unwrap();
+
+        let merged = overlay_offline_skirmish_client_inis_from_roots(
+            None,
+            &dir,
+            None,
+            true,
+            Some(crate::rules::ini_parser::IniFile::from_str("[General]\nName=Base\n")),
+        )
+        .expect("merged mode rules");
+        assert_eq!(
+            merged
+                .section("DEPOT_TEST")
+                .and_then(|s| s.get_for_test("SuperWeapons")),
+            Some("MedicDeliveryTest")
+        );
+        assert_eq!(
+            merged
+                .section("TECH_TEST")
+                .and_then(|s| s.get_for_test("Spyable")),
+            Some("yes")
+        );
+        assert_eq!(
+            merged
+                .section("INF_STOLEN_TEST")
+                .and_then(|s| s.get_for_test("Owner")),
+            Some("SideA,SideB"),
+            "unterminated trailing line in Stolen Tech.ini must be preserved"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

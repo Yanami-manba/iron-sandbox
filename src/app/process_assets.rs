@@ -210,8 +210,18 @@ fn source_label(assets: &AssetManager, source: &str) -> String {
     if shipped_source(source) {
         return "retail".to_owned();
     }
+    if let Some(loose_path) = source.strip_prefix("loose:") {
+        if assets
+            .mod_dir()
+            .is_some_and(|dir| std::path::Path::new(loose_path).starts_with(dir))
+        {
+            return "mod".to_owned();
+        }
+        let file = game_folder_file(source);
+        return file_label(assets, &file);
+    }
     let file = game_folder_file(source);
-    if !source.starts_with("loose:") && !assets.from_mod_folder(&file) {
+    if !assets.from_mod_folder(&file) {
         return mix_label(&file);
     }
     file_label(assets, &file)
@@ -308,7 +318,10 @@ impl ProcessAssets {
     }
 
     pub fn uses_client_catalog(&self) -> bool {
-        self.resources.client_install.is_some()
+        self.resources
+            .client_install
+            .as_deref()
+            .is_some_and(crate::assets::client_install::ClientInstall::skirmish_authoritative)
     }
 
     pub fn with_personal_rules(

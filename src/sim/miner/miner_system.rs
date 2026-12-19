@@ -406,6 +406,8 @@ pub(crate) fn unit_ai_nudge_off_refinery_pad(
         return;
     };
     let frame = session.binary_frame();
+    let mission_age = (frame as i32).wrapping_sub(entity.mission.mission_start_frame() as i32);
+    let current_mission = entity.mission.current().known();
     if entity.category() != EntityCategory::Unit
         || !interner
             .object_type(entity.type_ref(), rules)
@@ -413,7 +415,8 @@ pub(crate) fn unit_ai_nudge_off_refinery_pad(
         || houses
             .get(&entity.owner())
             .is_none_or(|house| house.is_controlled_by_human(session.rule_policy()))
-        || (frame as i32).wrapping_sub(entity.mission.mission_start_frame() as i32) <= 300
+        || current_mission == Some(MissionType::Unload)
+        || mission_age <= 300
         || crate::sim::movement::motion_query::is_moving(entity) != Some(false)
     {
         return;
@@ -476,6 +479,150 @@ pub(crate) fn unit_ai_nudge_off_refinery_pad(
         .push(crate::sim::world::CallFollowUp::QueueMission {
             id,
             mission: MissionType::Move,
+            commence: true,
+        });
+}
+
+/// Offline-only traffic-jam recovery for non-human harvesters stuck stationary on
+/// the same off-pad cell (e.g. 1–3 cells short of a crowded refinery) for more
+/// than 450 consecutive frames. Resets immediately whenever the harvester moves,
+/// changes cell/mission, or enters `Unload`, so legitimate long-haul approaches
+/// and active dock handshakes are never interrupted.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn offline_recover_stalled_ai_harvester(
+    substrate: &mut ObjectSubstrate,
+    interner: &StringInterner,
+    terrain_objects: &TerrainObjectStore,
+    session: &ScenarioSession,
+    alliances: &HouseAlliances,
+    lifecycle_test_events: &mut LifecycleTestEvents,
+    houses: &Houses,
+    map: &WorldMap,
+    ares_tunnels: &AresTunnels,
+    stall_tracker: &mut std::collections::BTreeMap<u64, ((u16, u16), Option<MissionType>, u32)>,
+    id: u64,
+    rules: &RuleSet,
+) {
+    if session.execution_topology().is_lockstep() {
+        return;
+    }
+    if stall_tracker.len() > 64 {
+        let entities = &substrate.entities;
+        stall_tracker.retain(|tracked_id, _| entities.get(*tracked_id).is_some());
+    }
+    let Some(entity) = substrate.entities.get(id) else {
+        stall_tracker.remove(&id);
+        return;
+    };
+    if entity.category() != EntityCategory::Unit
+        || !interner
+            .object_type(entity.type_ref(), rules)
+            .is_some_and(|object| object.harvester)
+        || houses
+            .get(&entity.owner())
+            .is_none_or(|house| house.is_controlled_by_human(session.rule_policy()))
+    {
+        stall_tracker.remove(&id);
+        return;
+    }
+    let current_mission = entity.mission.current().known();
+    let active_harvest_or_dock = current_mission == Some(MissionType::Harvest)
+        && matches!(
+            entity.mission.handler_state(),
+            s if s == MinerState::Harvest as u32 || s == MinerState::Dock as u32
+        );
+    let is_stationary = crate::sim::movement::motion_query::is_moving(entity) == Some(false);
+    if !is_stationary
+        || active_harvest_or_dock
+        || !matches!(
+            current_mission,
+            Some(MissionType::Enter | MissionType::Harvest | MissionType::Move)
+        )
+    {
+        stall_tracker.remove(&id);
+        return;
+    }
+    let cell = (entity.position.rx(), entity.position.ry());
+    let frame = session.binary_frame();
+    let since = match stall_tracker.get(&id).copied() {
+        Some((prev_cell, prev_mission, start_frame))
+            if prev_cell == cell && prev_mission == current_mission && frame >= start_frame =>
+        {
+            start_frame
+        }
+        _ => {
+            stall_tracker.insert(id, (cell, current_mission, frame));
+            return;
+        }
+    };
+    if frame.saturating_sub(since) <= 450 {
+        return;
+    }
+    let contact_id = entity.seldom.radio_contacts.slot(0);
+    // Preserve legitimate non-refinery radio links (e.g. Service Depot repairs or Carryall airlifts).
+    let contact_is_non_refinery = contact_id.is_some_and(|cid| {
+        substrate.entities.get(cid).is_some_and(|c| {
+            interner
+                .object_type(c.type_ref(), rules)
+                .is_none_or(|obj| !obj.refinery)
+        })
+    });
+    if contact_is_non_refinery {
+        stall_tracker.insert(id, (cell, current_mission, frame));
+        return;
+    }
+    let in_contact = !entity.seldom.radio_contacts.is_empty();
+    stall_tracker.insert(id, (cell, current_mission, frame));
+    if in_contact {
+        crate::sim::radio::transmit_object_message_to_contact(
+            &mut *substrate,
+            interner,
+            alliances,
+            houses,
+            ares_tunnels,
+            terrain_objects,
+            map.resolved_terrain.as_ref(),
+            frame,
+            &mut *lifecycle_test_events,
+            id,
+            crate::sim::radio::RadioMessage::Break,
+            rules,
+        );
+    }
+    // Preserve ore on partial/full returning harvesters: re-enter `ReturnToRefinery`
+    // so they pick another free refinery instead of abandoning cargo into `SearchOre`
+    // (which strands loaded harvesters in `WaitNoOre` when the map is mined out).
+    // Empty harvesters clear their stale `archive_target` so they don't march straight
+    // back onto the blocked tile.
+    let has_ore_load = substrate
+        .miners
+        .get(id)
+        .is_some_and(|m| !m.cargo.is_empty());
+    let returning_with_load = has_ore_load
+        && (current_mission == Some(MissionType::Enter)
+            || (current_mission == Some(MissionType::Harvest)
+                && substrate
+                    .entities
+                    .get(id)
+                    .is_some_and(|e| e.mission.handler_state() == MinerState::ReturnToRefinery as u32)));
+    if let Some(miner) = substrate.entities.get_mut(id) {
+        miner.navigation.stop_moving();
+        if returning_with_load {
+            miner
+                .mission
+                .set_handler_state(MinerState::ReturnToRefinery as u32);
+        } else {
+            miner.set_archive_target(None);
+            if current_mission == Some(MissionType::Harvest) {
+                miner.mission.set_handler_state(MinerState::SearchOre as u32);
+            }
+        }
+    }
+    substrate
+        .call_follow_ups
+        .push(crate::sim::world::CallFollowUp::QueueMission {
+            id,
+            mission: MissionType::Harvest,
             commence: true,
         });
 }
@@ -2663,11 +2810,19 @@ pub(crate) fn effective_purifier_count(
     rules: &RuleSet,
     refinery_owner: InternedId,
 ) -> i32 {
-    let real = count_purifiers_for_owner(entities, interner, rules, refinery_owner);
-    // The AI virtual bonus needs the owner's house to say it is a computer.
     let Some(house) = houses.get(&refinery_owner) else {
-        return real;
+        return count_purifiers_for_owner(entities, interner, rules, refinery_owner);
     };
+    let real = house
+        .base_projection()
+        .buildings()
+        .iter()
+        .filter(|&&id| {
+            entities
+                .get(id)
+                .is_some_and(|e| e.owner() == refinery_owner && counts_as_purifier(interner, rules, e))
+        })
+        .count() as i32;
     let policy = session.rule_policy();
     if house.is_human() || !policy.uses_ai_economy() {
         return real;

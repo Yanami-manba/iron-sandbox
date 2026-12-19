@@ -1,0 +1,52 @@
+====================================================================
+  IronSandbox（钢铁沙盒）— 开源协议与致谢声明（GPLv3）
+====================================================================
+
+1. 项目来源与修改说明（GPLv3 §5(a)）
+   - 衍生项目：IronSandbox（钢铁沙盒）
+   - 修改者  ：Yanami-manba
+   - 版本    ：v1.1.0（基于上游 VERA20K 0.5.0，保留截至 901533b3579267549b8f5187f4993a2d651a27eb 的 15,138 笔提交历史）
+   - 修改日期：2026-12-19
+   - 本项目基于 GPLv3 开源项目 VERA20K（https://github.com/YuriPlanet/vera20k）二次开发，
+     为非官方纯单机沙盒与 AI 扩展分支。底层 64 位多核 Rust 引擎、GPU 渲染、寻路、音频及
+     Ares / Phobos / KratosPP 规则支持全部归功于 Halvor Nikolai Rusten 与 VERA20K 上游贡献者。
+   - 非官方说明（中文 / English）：
+     本项目并非原版 gamemd.exe / Syringe，已按上游 LEGAL.md 移除官方品牌标识、启动器与
+     联机大厅接入（拦截 *.vera20k.org / *.vera20k.com）。本项目与 VERA20K 官方团队、
+     Electronic Arts Inc. (EA) 及 Speeder & Mentalmeisters（《心灵终结 Mental Omega》，
+     https://mentalomega.com）等第三方模组制作组均无隶属或背书关系。
+     打开《心灵终结》目录时启动器会弹出中英文双语《用户须知》，请勿将游玩《心灵终结》或
+     其他模组时遇到的 Bug 提交给 MO 制作组或 VERA20K 上游，问题请在本仓 Issues 反馈。
+     IronSandbox is NOT original gamemd.exe / Syringe and is NOT affiliated with or
+     endorsed by VERA20K official, EA, or Speeder & Mentalmeisters (https://mentalomega.com).
+     Please do not report bugs from playing Mental Omega or any mod via IronSandbox
+     to the MO team or VERA20K upstream.
+   - 免费开源说明：本项目由维护者免费开源发布，不建议任何付费搬运或捆绑售卖行为（本声明不附加违背
+     GPLv3 §7 / §10 的额外法律限制）。
+
+2. 开源致谢与资产说明
+   - VERA20K:
+     Copyright (c) 2026 Halvor Nikolai Rusten and VERA20K contributors (GPLv3)
+     https://github.com/YuriPlanet/vera20k
+   - Ares:
+     This product includes software developed by the Ares Contributors.
+     详见同目录 LICENSES/Ares.txt。
+   - Phobos:
+     This product includes software developed by the Phobos Developers. (GPLv3)
+   - Kratos PP:
+     This product includes software developed by the Kratos Authors (双杀步枪 / ChrisLv_CN, LGPLv3).
+     详见同目录 LICENSES/KratosPP.txt。
+   - 资产说明：
+     本发行压缩包（IronSandbox-v1.1.0.zip）与可执行文件（IronSandbox.exe）不包含任何
+     《红色警戒 2》《尤里的复仇》或第三方模组的 .mix、贴图、图标、模型、音频、地图或
+     规则素材（随包 profiles/yr_example.toml 仅为原版通用示例参数）。运行时仅只读加载
+     玩家本机游戏目录，所有配置、日志与存档均写入钢铁沙盒自身目录。
+     （源码仓库 data/ 与 tests/ 仅原样保留上游自带的测试地形资源与单元测试桩，不随发行包分发，
+     具体权属见 LEGAL.md。）
+
+3. 对应源代码获取（GPLv3 §6）
+   本项目完整对应源码与打包脚本遵循 GNU General Public License v3.0：
+   - 源码仓库：https://github.com/Yanami-manba/iron-sandbox
+   - 版本标签：v1.1.0
+   - 发布页面：https://github.com/Yanami-manba/iron-sandbox/releases/tag/v1.1.0
+   - 问题反馈：https://github.com/Yanami-manba/iron-sandbox/issues

@@ -262,15 +262,18 @@ pub(super) fn manage_flank_wing(
     {
         return Vec::new();
     }
+    let wave_set: std::collections::HashSet<u64> = state.wave.iter().copied().collect();
+    let guard_set: std::collections::HashSet<u64> = state.guard.iter().copied().collect();
     let wave_units: Vec<&Own> = main
         .iter()
         .copied()
-        .filter(|unit| state.wave.contains(&unit.id) && !state.guard.contains(&unit.id))
+        .filter(|unit| wave_set.contains(&unit.id) && !guard_set.contains(&unit.id))
         .collect();
     if wave_units.len() < FLANK_MAIN_MIN_UNITS {
         return Vec::new();
     }
-    let wave_value = force_of(&wave_units, profiles).value;
+    let wave_force = force_of(&wave_units, profiles);
+    let wave_value = wave_force.value;
     if wave_value < FLANK_MAIN_MIN_VALUE {
         return Vec::new();
     }
@@ -363,13 +366,14 @@ pub(super) fn manage_flank_wing(
         }
 
         // Select 3..=6 fast units that reach this secondary target.
+        let mut reach_cache = BTreeMap::new();
         let mut chosen: Vec<&Own> = Vec::new();
         let mut chosen_value: i64 = 0;
         for &unit in &fast {
             if chosen.len() >= FLANK_WING_MAX_UNITS {
                 break;
             }
-            if !unit_reaches(sim, profiles, unit, cell, 5) {
+            if !unit_reaches_cached(sim, profiles, unit, cell, 5, &mut reach_cache) {
                 continue;
             }
             let unit_val = force_of(&[unit], profiles).value;
@@ -391,19 +395,47 @@ pub(super) fn manage_flank_wing(
         if chosen.len() < FLANK_WING_MIN_UNITS || chosen_value < 1500 {
             continue;
         }
-        let remaining: Vec<&Own> = wave_units
-            .iter()
-            .copied()
-            .filter(|u| !chosen.iter().any(|c| c.id == u.id))
-            .collect();
-        let rem_force = force_of(&remaining, profiles);
-        if remaining.len() < 5
-            || rem_force.value < i64::from(tuning.min_attack_value)
-            || (!front_enemy.is_empty()
-                && ratio(&rem_force, &front_enemy, profiles) * i64::from(tuning.retreat_percent)
-                    < 12_000)
-        {
+        let rem_count = wave_units.len().saturating_sub(chosen.len());
+        let rem_value = wave_value - chosen_value;
+        if rem_count < 5 || rem_value < i64::from(tuning.min_attack_value) {
             continue;
+        }
+        if !front_enemy.is_empty() {
+            let mut rem_force = wave_force.clone();
+            for &unit in &chosen {
+                let Some(profile) = profiles.get(unit.type_id) else {
+                    continue;
+                };
+                if profile.gunner
+                    && let Some(&gunner) = unit.cargo.first()
+                    && let Some(armed) = profiles.part(Part::Gunner(unit.type_id, gunner))
+                {
+                    let hp = carried_hp(armed, profile, unit.hp);
+                    if hp.clamp(0, armed.hp) > 0 {
+                        rem_force.remove(Part::Gunner(unit.type_id, gunner), armed, hp);
+                    }
+                    continue;
+                }
+                if unit.hp.clamp(0, profile.hp) > 0 {
+                    rem_force.remove(Part::Plain(unit.type_id), profile, unit.hp);
+                }
+                if profile.open_topped || profile.occupy_fire {
+                    for &rider in &unit.cargo {
+                        let part = Part::Rider(unit.type_id, rider);
+                        if let Some(riding) = profiles.part(part) {
+                            let hp = carried_hp(riding, profile, unit.hp);
+                            if hp.clamp(0, riding.hp) > 0 {
+                                rem_force.remove(part, riding, hp);
+                            }
+                        }
+                    }
+                }
+            }
+            if ratio(&rem_force, &front_enemy, profiles) * i64::from(tuning.retreat_percent)
+                < 12_000
+            {
+                continue;
+            }
         }
         let local_def = enemy_near(memory, profiles, cell, tuning.guard_radius, false);
         if local_def.value * 120 > chosen_value * 100 {
@@ -554,17 +586,30 @@ pub(super) fn manage_siege_choppers(
         return;
     }
     let frame = view.frame;
+    let choppers: Vec<(&Own, &Profile)> = view
+        .army()
+        .filter(|unit| !unit.docked)
+        .filter_map(|unit| {
+            let profile = profiles.get(unit.type_id)?;
+            (profile.simple_deployer && profile.deployed_range > 0).then_some((unit, profile))
+        })
+        .collect();
+    if choppers.is_empty() {
+        return;
+    }
+    let seen_ground: Vec<&Seen> = view
+        .seen
+        .iter()
+        .filter(|enemy| {
+            matches!(
+                enemy.kind,
+                Kind::Defense | Kind::Building | Kind::Vehicle | Kind::Harvester
+            ) && !profiles.get(enemy.type_id).is_some_and(|p| p.flies)
+        })
+        .collect();
+    let seen_fighters: Vec<&Seen> = view.seen.iter().filter(|e| e.kind.fights()).collect();
 
-    for unit in view.army() {
-        if unit.docked {
-            continue;
-        }
-        let Some(profile) = profiles.get(unit.type_id) else {
-            continue;
-        };
-        if !profile.simple_deployer || profile.deployed_range <= 0 {
-            continue;
-        }
+    for (unit, profile) in choppers {
         if unit.deploy_transitioning {
             // Wait for landing/deploy or undeploy animation to finish; issuing
             // Attack or Move lifts the jumpjet and aborts the transition.
@@ -573,29 +618,23 @@ pub(super) fn manage_siege_choppers(
         }
         let range = profile.deployed_range;
         let targets = || {
-            view.seen.iter().filter(|enemy| {
-                (!tuning.next_gen || orders.needs_fire(enemy))
-                    && matches!(
-                        enemy.kind,
-                        Kind::Defense | Kind::Building | Kind::Vehicle | Kind::Harvester
-                    )
-                    && !profiles.get(enemy.type_id).is_some_and(|p| p.flies)
-            })
+            seen_ground
+                .iter()
+                .copied()
+                .filter(|enemy| !tuning.next_gen || orders.needs_fire(enemy))
         };
         let has_target_in_range =
             targets().any(|enemy| distance_sq(enemy.cell, unit.cell) <= range * range);
-        let has_target_nearby =
-            targets().any(|enemy| distance_sq(enemy.cell, unit.cell) <= (range + 2) * (range + 2));
-        let enemy_underneath = view.seen.iter().any(|enemy| {
-            enemy.kind.fights() && distance_sq(enemy.cell, unit.cell) <= 3 * 3
-        });
+        let enemy_underneath = seen_fighters
+            .iter()
+            .any(|enemy| distance_sq(enemy.cell, unit.cell) <= 3 * 3);
 
         if unit.deployed {
             if state.mode == Mode::Retreat {
                 orders.toggle_simple_deploy(state, unit);
                 continue;
             }
-            if has_target_nearby {
+            if has_target_in_range {
                 if state
                     .orders
                     .get(&unit.id)
@@ -695,29 +734,54 @@ pub(super) fn focus_siege_standoff(
     if !tuning.multi_tactics {
         return Vec::new();
     }
+    let siege_units: Vec<(&Own, &Profile)> = group
+        .iter()
+        .copied()
+        .filter_map(|unit| {
+            let profile = profiles.get(unit.type_id)?;
+            (profile.siege_range >= 8
+                && !unit.deploy_transitioning
+                && !(profile.flies && !unit.deployed)
+                && !(tuning.next_gen && orders.held(unit.id)))
+            .then_some((unit, profile))
+        })
+        .collect();
+    if siege_units.is_empty() {
+        return Vec::new();
+    }
+    let seen_buildings: Vec<(&Seen, &Profile)> = view
+        .seen
+        .iter()
+        .filter(|e| !e.invulnerable && e.kind.building())
+        .filter_map(|e| Some((e, profiles.get(e.type_id)?)))
+        .collect();
+    if seen_buildings.is_empty() {
+        return Vec::new();
+    }
     let mut handled = Vec::new();
-    for &unit in group {
-        let Some(profile) = profiles.get(unit.type_id) else {
-            continue;
-        };
-        if profile.siege_range < 8 || unit.deploy_transitioning || (profile.flies && !unit.deployed)
-            || (tuning.next_gen && orders.held(unit.id))
-        {
-            continue;
-        }
+    for (unit, profile) in siege_units {
         let reach = profile.siege_range + 2;
-        // Prefer defenses first, then power plants within standoff reach.
-        let target = view
-            .seen
+        // Prefer defenses & garrisoned bunkers first, then power/primary objective buildings,
+        // then any other enemy structure within standoff reach so long-range siege units never
+        // fall through to `attack_move` and chase mobile infantry when enemy structures are in range.
+        let target = seen_buildings
             .iter()
-            .filter(|e| {
+            .filter(|&&(e, their)| {
                 (!tuning.next_gen || orders.needs_fire(e))
                     && distance_sq(e.cell, unit.cell) <= reach * reach
-                    && profiles.get(e.type_id).is_some_and(|their| {
-                        (e.kind == Kind::Defense || their.power > 0) && profile.rate_vs(their) > 0
-                    })
+                    && profile.rate_vs(their) > 0
             })
-            .min_by_key(|e| (e.kind != Kind::Defense, distance_sq(e.cell, unit.cell), e.id));
+            .min_by_key(|&&(e, their)| {
+                let tier = if e.kind == Kind::Defense || !e.cargo.is_empty() {
+                    0u8
+                } else if Some(e.id) == state.target || their.power > 0 {
+                    1u8
+                } else {
+                    2u8
+                };
+                (tier, distance_sq(e.cell, unit.cell), e.id)
+            })
+            .map(|&(e, _)| e);
         if let Some(target) = target {
             orders.attack(state, &[unit], target);
             if tuning.next_gen {
@@ -858,7 +922,7 @@ pub(super) fn manage_drain_fliers(
             orders.move_to(state, &[disc], step);
         }
     }
-    if view.frame % 600 < tuning.think_frames.max(1) as u32 {
+    if view.frame % 600 < super::effective_think_window(sim, tuning) {
         log.push(format!(
             "drain op: {} {} heading to drain {} at {:?}",
             squad.len(),
@@ -1020,15 +1084,20 @@ pub(super) fn manage_spies(
                     <= DETECTOR_AVOID_CELLS * DETECTOR_AVOID_CELLS
         }) {
             let dodge = sideways(spy.cell, dog, target_cell, 10);
+            let alt_dodge = sideways(spy.cell, target_cell, dog, 10);
             let safe = reach_of(sim, profiles, spy)
-                .and_then(|r| reach_cell(sim, r, dodge, 4))
+                .and_then(|r| {
+                    reach_cell(sim, r, dodge, 4).or_else(|| reach_cell(sim, r, alt_dodge, 4))
+                })
                 .unwrap_or(state.rally);
-            orders.move_to(state, &[spy], safe);
+            if safe != spy.cell {
+                orders.move_to(state, &[spy], safe);
+            }
             continue;
         }
 
         orders.capture(state, spy, target_id);
-        if frame % 600 < tuning.think_frames.max(1) as u32 {
+        if frame % 600 < super::effective_think_window(sim, tuning) {
             let _ = memory;
             log.push(format!(
                 "spy {}: infiltrating {} at {:?}",
@@ -1065,19 +1134,30 @@ pub(super) fn manage_c4(
     {
         return;
     }
-    for &unit in units {
-        if unit.docked {
-            continue;
-        }
-        let Some(profile) = profiles.get(unit.type_id) else {
-            continue;
-        };
-        if !profile.c4 {
-            continue;
-        }
-        let immediate_threat = view.seen.iter().any(|enemy| {
-            enemy.kind.fights()
-                && distance_sq(enemy.cell, unit.cell) <= 4 * 4
+    let commandos: Vec<(&Own, &Profile)> = units
+        .iter()
+        .copied()
+        .filter(|unit| !unit.docked)
+        .filter_map(|unit| {
+            let profile = profiles.get(unit.type_id)?;
+            profile.c4.then_some((unit, profile))
+        })
+        .collect();
+    if commandos.is_empty() {
+        return;
+    }
+    let seen_c4_buildings: Vec<&Seen> = view
+        .seen
+        .iter()
+        .filter(|e| e.kind.building() && profiles.get(e.type_id).is_some_and(|p| p.can_c4))
+        .collect();
+    if seen_c4_buildings.is_empty() {
+        return;
+    }
+    let seen_fighters: Vec<&Seen> = view.seen.iter().filter(|e| e.kind.fights()).collect();
+    for (unit, profile) in commandos {
+        let immediate_threat = seen_fighters.iter().any(|enemy| {
+            distance_sq(enemy.cell, unit.cell) <= 4 * 4
                 && profiles
                     .get(enemy.type_id)
                     .is_some_and(|their| their.rate_vs(profile) > 0)
@@ -1085,13 +1165,11 @@ pub(super) fn manage_c4(
         if immediate_threat {
             continue;
         }
-        let target = view
-            .seen
+        let target = seen_c4_buildings
             .iter()
+            .copied()
             .filter(|enemy| {
-                enemy.kind.building()
-                    && distance_sq(enemy.cell, unit.cell) <= 9 * 9
-                    && profiles.get(enemy.type_id).is_some_and(|p| p.can_c4)
+                distance_sq(enemy.cell, unit.cell) <= 9 * 9
                     && unit_reaches(sim, profiles, unit, enemy.cell, 4)
             })
             .max_by_key(|enemy| {
@@ -1143,4 +1221,762 @@ pub(super) fn friendly_infantry_in_3x3(
             && (i32::from(ally.cell.0) - cx).abs() <= 1
             && (i32::from(ally.cell.1) - cy).abs() <= 1
     })
+}
+
+/// Frames infantry sent into a carrier has to get in.
+pub(super) const BOARD_FRAMES: u32 = 900;
+/// How far from a carrier, in cells, stands the infantry it takes in: at
+/// home, and out with an attack, where the two must be near each other.
+const BOARD_CELLS: i32 = 30;
+const BOARD_NEAR: i32 = 6;
+/// The least a passenger adds to the army's edge over the enemy, in
+/// thousandths of that edge.
+const BOARD_GAIN: i128 = 1;
+/// Frames a carrier waits at home, once, for the infantry it fires with,
+/// before it goes out without; and how near the rally point it waits, in
+/// cells.
+pub(in crate::sim::vera_commander) const CREW_WAIT_FRAMES: u32 = 1800;
+/// Frames an engineer sent on its way to a building keeps to that job
+/// since its last turn, before infantry boarding may take it.
+const ENGINEER_TRIP_FRAMES: u32 = 900;
+const CREW_RALLY_CELLS: i32 = 6;
+
+/// Credits of vehicles one repairer looks after, and the most repairers the
+/// army keeps.
+const REPAIR_VALUE: i64 = 5000;
+const REPAIRERS_MOST: i64 = 3;
+/// A vehicle below this percent of its health gets mended; how far a
+/// repairer goes to one, in cells; and how far from a known enemy unit that
+/// vehicle must stand.
+const REPAIR_BELOW: i64 = 85;
+const REPAIR_CELLS: i32 = 16;
+const REPAIR_SAFE: i32 = 6;
+/// Cells a repairer keeps behind the middle of the vehicles it follows.
+const REPAIR_BEHIND: i32 = 3;
+
+/// The seats left in `carrier` for passengers that fire from it: its
+/// gunner's while it has none, else what an `OpenTopped=` one holds less
+/// its passengers and the infantry on its way in.
+fn seats_left(profile: &Profile, carrier: &Own, state: &ArmyState) -> i32 {
+    let coming = state
+        .boarding
+        .values()
+        .filter(|&&(to, _)| to == carrier.id)
+        .count() as i32;
+    if profile.gunner {
+        i32::from(carrier.passengers == 0 && coming == 0)
+    } else if profile.open_topped {
+        (profile.passengers - carrier.passengers as i32 - coming).max(0)
+    } else {
+        0
+    }
+}
+
+/// The seats free in the army's carriers at home, by carrier type: each
+/// `Gunner=` carrier with its gunner's seat empty, and each seat to fire
+/// from in `OpenTopped=` ones; the carriers kept for repairers left out.
+pub(crate) fn free_seats(
+    view: &View,
+    profiles: &Profiles,
+    tuning: &BrainTuning,
+    state: &ArmyState,
+) -> (Vec<InternedId>, Vec<InternedId>) {
+    let mut kept = repair_need(view, profiles, tuning, state).map_or(0, |need| need.more);
+    let out_ids: HashSet<u64> = if state.mode == Mode::Advance {
+        state.wave.iter().chain(state.relief.iter()).copied().collect()
+    } else {
+        HashSet::new()
+    };
+    let mut gunners = Vec::new();
+    let mut riders = Vec::new();
+    for unit in view.army().filter(|unit| !out_ids.contains(&unit.id)) {
+        let Some(profile) = profiles.get(unit.type_id) else {
+            continue;
+        };
+        let left = seats_left(profile, unit, state);
+        if profile.gunner && left > 0 {
+            if kept > 0
+                && profiles
+                    .repair_kit()
+                    .is_some_and(|(carrier, _, _)| carrier == unit.type_id)
+            {
+                kept -= 1;
+                continue;
+            }
+            gunners.push(unit.type_id);
+        } else if profile.open_topped {
+            riders.extend(std::iter::repeat_n(unit.type_id, left.max(0) as usize));
+        }
+    }
+    (gunners, riders)
+}
+
+/// The repairers the army wants (`FillCarriers=`): `Gunner=` carriers with
+/// the gunner that makes them mend vehicles (an IFV with an engineer), one
+/// for each `REPAIR_VALUE` credits of vehicles they mend, at most
+/// `REPAIRERS_MOST`.
+pub(crate) struct RepairNeed {
+    pub carrier: InternedId,
+    /// How many more than it has and has on the way.
+    pub more: i64,
+}
+
+pub(crate) fn repair_need(
+    view: &View,
+    profiles: &Profiles,
+    tuning: &BrainTuning,
+    state: &ArmyState,
+) -> Option<RepairNeed> {
+    if !tuning.fill_carriers {
+        return None;
+    }
+    let (carrier, _, kit) = profiles.repair_kit()?;
+    let mut value: i64 = 0;
+    let mut have: i64 = 0;
+    for unit in view.army() {
+        let Some(profile) = fighting_profile(profiles, unit) else {
+            continue;
+        };
+        if profile.repairs() {
+            have += 1;
+        } else if unit.kind == Kind::Vehicle && kit.repair[profile.armor] > 0 {
+            value += i64::from(profile.cost);
+        }
+    }
+    have += state
+        .boarding
+        .iter()
+        .filter(|&(id, &(to, _))| {
+            let type_of = |id: u64| {
+                view.own
+                    .iter()
+                    .find(|unit| unit.id == id)
+                    .map(|unit| unit.type_id)
+            };
+            type_of(*id).is_some_and(|gunner| profiles.repairs_in(carrier, gunner))
+                && type_of(to) == Some(carrier)
+        })
+        .count() as i64;
+    let wanted = (value / REPAIR_VALUE).min(REPAIRERS_MOST);
+    Some(RepairNeed {
+        carrier,
+        more: (wanted - have).max(0),
+    })
+}
+
+/// `army` with `unit` aboard `carrier`, as its gunner or firing out of it;
+/// false where it does neither.
+fn board(army: &mut Force, profiles: &Profiles, unit: &Own, carrier: &Own) -> bool {
+    let (Some(walking), Some(carrying)) =
+        (profiles.get(unit.type_id), profiles.get(carrier.type_id))
+    else {
+        return false;
+    };
+    if walking.size > carrying.size_limit.max(1) {
+        return false;
+    }
+    if carrying.gunner {
+        let gunner = Part::Gunner(carrier.type_id, unit.type_id);
+        let Some(armed) = profiles.part(gunner) else {
+            return false;
+        };
+        army.remove(Part::Plain(unit.type_id), walking, unit.hp);
+        army.remove(Part::Plain(carrier.type_id), carrying, carrier.hp);
+        army.add_part(gunner, armed, carried_hp(armed, carrying, carrier.hp), 100);
+        true
+    } else if carrying.open_topped {
+        let rider = Part::Rider(carrier.type_id, unit.type_id);
+        let Some(riding) = profiles.part(rider) else {
+            return false;
+        };
+        army.remove(Part::Plain(unit.type_id), walking, unit.hp);
+        army.add_part(rider, riding, carried_hp(riding, carrying, carrier.hp), 100);
+        true
+    } else {
+        false
+    }
+}
+
+/// Infantry boards the carriers it fires from (`FillCarriers=`).
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the think's inputs, kept explicit"
+)]
+pub(super) fn fill_carriers(
+    sim: &Simulation,
+    view: &View,
+    memory: &Memory,
+    profiles: &Profiles,
+    tuning: &BrainTuning,
+    state: &mut ArmyState,
+    orders: &mut Orders<'_>,
+    free: &[&Own],
+    army_force: &Force,
+    barracks: bool,
+    log: &mut Vec<String>,
+) -> Vec<u64> {
+    let frame = view.frame;
+    if !tuning.fill_carriers {
+        state.boarding.clear();
+        state.failed_boarding.clear();
+        state.crew_wait.clear();
+        return Vec::new();
+    }
+    let is_dynamic_ai = sim.trainer_is_dynamic_ai_house(view.owner);
+    let board_timeout = if is_dynamic_ai { 240 } else { BOARD_FRAMES };
+    const FAILED_BOARD_COOLDOWN_FRAMES: u32 = 1800;
+    state
+        .failed_boarding
+        .retain(|_, &mut failed_at| frame.saturating_sub(failed_at) < FAILED_BOARD_COOLDOWN_FRAMES);
+    let engineers: Vec<&Own> = view
+        .own
+        .iter()
+        .filter(|unit| unit.kind == Kind::Engineer && !unit.in_team && !unit.docked)
+        .filter(|unit| {
+            state.boarding.contains_key(&unit.id)
+                || (!state.hut_trips.contains_key(&unit.id)
+                    && state.orders.get(&unit.id).is_none_or(|last| {
+                        !(last.kind == CAPTURE
+                            && frame.saturating_sub(last.frame) < ENGINEER_TRIP_FRAMES)
+                    }))
+        })
+        .collect();
+    let pool: Vec<&Own> = free
+        .iter()
+        .copied()
+        .chain(engineers.iter().copied())
+        .collect();
+    let pool_by_id: HashMap<u64, &Own> = pool.iter().copied().map(|u| (u.id, u)).collect();
+    let find = |id: u64| pool_by_id.get(&id).copied();
+    let out_attack_ids: HashSet<u64> = if state.mode == Mode::Advance {
+        state.wave.iter().chain(state.relief.iter()).copied().collect()
+    } else {
+        HashSet::new()
+    };
+    let reach_for = |carrier: &Own, unit: &Own| -> i32 {
+        if !out_attack_ids.contains(&carrier.id) && !out_attack_ids.contains(&unit.id) {
+            BOARD_CELLS
+        } else {
+            BOARD_NEAR
+        }
+    };
+    let boarding = std::mem::take(&mut state.boarding);
+    let mut kept_boarding = std::collections::BTreeMap::new();
+    for (id, (to, since)) in boarding {
+        let timed_out = frame.saturating_sub(since) >= board_timeout;
+        if timed_out {
+            if find(id).is_some() && find(to).is_some() {
+                state.failed_boarding.insert((id, to), frame);
+            }
+            continue;
+        }
+        if !orders.held(id)
+            && find(id).zip(find(to)).is_some_and(|(unit, carrier)| {
+                let reach = 2 * reach_for(carrier, unit);
+                distance_sq(unit.cell, carrier.cell) <= reach * reach
+            })
+        {
+            kept_boarding.insert(id, (to, since));
+        }
+    }
+    state.boarding = kept_boarding;
+
+    let mut kept_set: HashSet<u64> = HashSet::new();
+    if let Some(need) = repair_need(view, profiles, tuning, state)
+        && need.more > 0
+    {
+        let mut empty: Vec<&Own> = free
+            .iter()
+            .copied()
+            .filter(|unit| unit.type_id == need.carrier && !unit.docked)
+            .filter(|unit| {
+                profiles
+                    .get(unit.type_id)
+                    .is_some_and(|p| seats_left(p, unit, state) > 0)
+            })
+            .collect();
+        empty.sort_by_key(|unit| (distance_sq(unit.cell, view.base_center), unit.id));
+        let mut idle: Vec<&Own> = engineers
+            .iter()
+            .copied()
+            .filter(|unit| {
+                profiles.repairs_in(need.carrier, unit.type_id)
+                    && !state.boarding.contains_key(&unit.id)
+            })
+            .collect();
+        for carrier in empty
+            .into_iter()
+            .take(usize::try_from(need.more).unwrap_or(0))
+        {
+            let mut reach_cache = BTreeMap::new();
+            let nearest = idle
+                .iter()
+                .enumerate()
+                .filter(|(_, unit)| {
+                    !state.failed_boarding.contains_key(&(unit.id, carrier.id)) && {
+                        let reach = reach_for(carrier, unit);
+                        distance_sq(unit.cell, carrier.cell) <= reach * reach
+                            && unit_reaches_cached(
+                                sim,
+                                profiles,
+                                unit,
+                                carrier.cell,
+                                2,
+                                &mut reach_cache,
+                            )
+                    }
+                })
+                .min_by_key(|(_, unit)| (distance_sq(unit.cell, carrier.cell), unit.id))
+                .map(|(index, _)| index);
+            if let Some(index) = nearest {
+                let engineer = idle.remove(index);
+                state.boarding.insert(engineer.id, (carrier.id, frame));
+                log.push(format!(
+                    "{} {} boards {} {} at {:?} to mend vehicles",
+                    sim.interner().resolve(engineer.type_id),
+                    engineer.id,
+                    sim.interner().resolve(carrier.type_id),
+                    carrier.id,
+                    carrier.cell
+                ));
+            } else {
+                kept_set.insert(carrier.id);
+            }
+        }
+    }
+
+    let carriers: Vec<(&Own, &Profile)> = free
+        .iter()
+        .copied()
+        .filter(|unit| !unit.docked && !kept_set.contains(&unit.id))
+        .filter_map(|unit| Some((unit, profiles.get(unit.type_id)?)))
+        .filter(|&(unit, profile)| seats_left(profile, unit, state) > 0)
+        .collect();
+    if !carriers.is_empty() {
+        let enemy = super::super::production::planning_enemy(memory, profiles, tuning, sim).whole;
+        let mut crew: Vec<&Own> = free
+            .iter()
+            .copied()
+            .filter(|unit| {
+                unit.kind == Kind::Infantry
+                    && !unit.deployed
+                    && !unit.docked
+                    && !orders.held(unit.id)
+                    && !state.boarding.contains_key(&unit.id)
+            })
+            .collect();
+        let mut army = army_force.clone();
+        for (&id, &(to, _)) in &state.boarding {
+            if let (Some(unit), Some(carrier)) = (find(id), find(to)) {
+                board(&mut army, profiles, unit, carrier);
+            }
+        }
+        let mut current = edge(&army, &enemy, profiles);
+        // Memoize marginal edge gain by `(carrier.type_id, carrier.hp, carrier_has_cargo, unit.type_id, unit.hp)`
+        // while `army` is unchanged, so dozens of identical open-top transports
+        // never repeat identical `army.clone() + edge()` evaluations.
+        const MAX_BOARDINGS_PER_THINK: usize = 16;
+        let mut boardings_assigned: usize = 0;
+        let mut gain_cache: BTreeMap<(InternedId, i32, bool, InternedId, i32), Option<i128>> =
+            BTreeMap::new();
+        'carrier_loop: for &(carrier, profile) in &carriers {
+            let mut left = seats_left(profile, carrier, state);
+            let mut reach_cache = BTreeMap::new();
+            while left > 0 && !enemy.is_empty() {
+                if boardings_assigned >= MAX_BOARDINGS_PER_THINK {
+                    break 'carrier_loop;
+                }
+                let mut near: Vec<(usize, &Own)> = crew
+                    .iter()
+                    .copied()
+                    .enumerate()
+                    .filter(|(_, unit)| {
+                        !state.failed_boarding.contains_key(&(unit.id, carrier.id)) && {
+                            let reach = reach_for(carrier, unit);
+                            distance_sq(unit.cell, carrier.cell) <= reach * reach
+                        }
+                    })
+                    .collect();
+                near.sort_by_key(|(_, unit)| (distance_sq(unit.cell, carrier.cell), unit.id));
+                let mut tried: Vec<(InternedId, i32)> = Vec::new();
+                let mut best: Option<(i128, usize)> = None;
+                let carrier_has_cargo = !carrier.cargo.is_empty();
+                for (index, unit) in near {
+                    if !unit_reaches_cached(
+                        sim,
+                        profiles,
+                        unit,
+                        carrier.cell,
+                        2,
+                        &mut reach_cache,
+                    ) {
+                        continue;
+                    }
+                    let tried_key = (unit.type_id, unit.hp);
+                    if tried.contains(&tried_key) {
+                        continue;
+                    }
+                    tried.push(tried_key);
+                    let cache_key = (
+                        carrier.type_id,
+                        carrier.hp,
+                        carrier_has_cargo,
+                        unit.type_id,
+                        unit.hp,
+                    );
+                    let gain_opt = *gain_cache.entry(cache_key).or_insert_with(|| {
+                        let mut with = army.clone();
+                        if !board(&mut with, profiles, unit, carrier) {
+                            return None;
+                        }
+                        let gain = edge(&with, &enemy, profiles) - current;
+                        (gain * 1000 > current.max(1) * BOARD_GAIN).then_some(gain)
+                    });
+                    let Some(gain) = gain_opt else {
+                        continue;
+                    };
+                    if best.is_some_and(|(top, _)| gain <= top) {
+                        continue;
+                    }
+                    best = Some((gain, index));
+                }
+                let Some((_, index)) = best else {
+                    break;
+                };
+                let unit = crew.remove(index);
+                let before = current;
+                let _ = board(&mut army, profiles, unit, carrier);
+                current = edge(&army, &enemy, profiles);
+                gain_cache.clear();
+                state.boarding.insert(unit.id, (carrier.id, frame));
+                boardings_assigned += 1;
+                log.push(format!(
+                    "{} {} boards {} {} at {:?}: edge {} -> {} against {}",
+                    sim.interner().resolve(unit.type_id),
+                    unit.id,
+                    sim.interner().resolve(carrier.type_id),
+                    carrier.id,
+                    carrier.cell,
+                    before / 1000,
+                    current / 1000,
+                    super::super::mix(sim, &enemy, 4)
+                ));
+                left -= 1;
+            }
+        }
+    }
+    let mut crewing = Vec::new();
+    let mut crewing_set: HashSet<u64> = HashSet::new();
+    let boarding: Vec<(u64, u64, u32)> = state
+        .boarding
+        .iter()
+        .map(|(&id, &(to, since))| (id, to, since))
+        .collect();
+    for (id, to, since) in boarding {
+        if let (Some(unit), Some(carrier)) = (find(id), find(to)) {
+            if since == frame || unit.mission != Some(MissionType::Enter) {
+                orders.enter(state, &[unit], to);
+            }
+            if since == frame && !orders.held(to) {
+                orders.move_to(state, &[carrier], carrier.cell);
+                orders.hold(to);
+            }
+            if crewing_set.insert(id) {
+                crewing.push(id);
+            }
+            if !out_attack_ids.contains(&carrier.id) && crewing_set.insert(to) {
+                crewing.push(to);
+            }
+        }
+    }
+    let own_ids: HashSet<u64> = view.own.iter().map(|unit| unit.id).collect();
+    state.crew_wait.retain(|id, _| own_ids.contains(id));
+    if barracks && !is_dynamic_ai {
+        for &carrier in free {
+            if carrier.docked
+                || crewing_set.contains(&carrier.id)
+                || out_attack_ids.contains(&carrier.id)
+            {
+                continue;
+            }
+            let Some(profile) = profiles.get(carrier.type_id) else {
+                continue;
+            };
+            if seats_left(profile, carrier, state) <= 0 {
+                continue;
+            }
+            let since = *state.crew_wait.entry(carrier.id).or_insert_with(|| {
+                log.push(format!(
+                    "{} {} waits at {:?} for its crew",
+                    sim.interner().resolve(carrier.type_id),
+                    carrier.id,
+                    state.rally
+                ));
+                frame
+            });
+            if frame.saturating_sub(since) >= CREW_WAIT_FRAMES {
+                continue;
+            }
+            if distance_sq(carrier.cell, state.rally) > CREW_RALLY_CELLS * CREW_RALLY_CELLS {
+                orders.move_to(state, &[carrier], state.rally);
+            }
+            crewing.push(carrier.id);
+        }
+    }
+    crewing
+}
+
+/// Repairers (an IFV with an engineer: [`Profile::repairs`]) keep with the
+/// vehicles instead of fighting.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the think's inputs, kept explicit"
+)]
+pub(super) fn repair_vehicles(
+    sim: &Simulation,
+    view: &View,
+    profiles: &Profiles,
+    state: &mut ArmyState,
+    orders: &mut Orders<'_>,
+    units: &[&Own],
+    main: &[&Own],
+    log: &mut Vec<String>,
+) -> Vec<u64> {
+    let repairers: Vec<(&Own, &Profile)> = units
+        .iter()
+        .copied()
+        .filter_map(|unit| {
+            Some((
+                unit,
+                fighting_profile(profiles, unit).filter(|p| p.repairs())?,
+            ))
+        })
+        .collect();
+    if repairers.is_empty() {
+        return Vec::new();
+    }
+    let repairer_ids: HashSet<u64> = repairers.iter().map(|(r, _)| r.id).collect();
+    let vehicles: Vec<&Own> = units
+        .iter()
+        .copied()
+        .filter(|unit| unit.kind == Kind::Vehicle && !repairer_ids.contains(&unit.id))
+        .collect();
+    let mut front: Vec<&Own> = main
+        .iter()
+        .copied()
+        .filter(|unit| unit.kind == Kind::Vehicle && !repairer_ids.contains(&unit.id))
+        .collect();
+    if state.mode == Mode::Advance {
+        let wave_ids: HashSet<u64> = state.wave.iter().copied().collect();
+        if front.iter().any(|unit| wave_ids.contains(&unit.id)) {
+            front.retain(|unit| wave_ids.contains(&unit.id));
+        }
+    }
+    let middle = centroid(&front).or_else(|| centroid(&vehicles));
+    let behind = middle.map(|cell| toward(cell, state.rally, REPAIR_BEHIND));
+    let safe = |cell: (u16, u16)| {
+        !view.seen.iter().any(|enemy| {
+            enemy.kind.fights() && distance_sq(enemy.cell, cell) <= REPAIR_SAFE * REPAIR_SAFE
+        })
+    };
+    let mut mended: HashSet<u64> = HashSet::new();
+    for (repairer, kit) in &repairers {
+        let hurt = vehicles
+            .iter()
+            .copied()
+            .filter(|unit| !mended.contains(&unit.id))
+            .filter(|unit| distance_sq(unit.cell, repairer.cell) <= REPAIR_CELLS * REPAIR_CELLS)
+            .filter_map(|unit| {
+                let profile = profiles.get(unit.type_id)?;
+                let missing = i64::from(profile.hp - unit.hp.clamp(0, profile.hp));
+                (kit.repair[profile.armor] > 0
+                    && i64::from(unit.hp) * 100 < i64::from(profile.hp) * REPAIR_BELOW
+                    && safe(unit.cell))
+                .then(|| {
+                    (
+                        missing * i64::from(profile.cost) / i64::from(profile.hp.max(1)),
+                        unit,
+                    )
+                })
+            })
+            .max_by_key(|&(worth, unit)| {
+                (
+                    worth,
+                    std::cmp::Reverse(distance_sq(unit.cell, repairer.cell)),
+                    unit.id,
+                )
+            });
+        if let Some((_, vehicle)) = hurt {
+            mended.insert(vehicle.id);
+            if state
+                .orders
+                .get(&repairer.id)
+                .is_none_or(|last| last.target != vehicle.id)
+            {
+                log.push(format!(
+                    "{} {} mends {} {} at {:?} ({} of {})",
+                    sim.interner().resolve(repairer.type_id),
+                    repairer.id,
+                    sim.interner().resolve(vehicle.type_id),
+                    vehicle.id,
+                    vehicle.cell,
+                    vehicle.hp,
+                    profiles.get(vehicle.type_id).map_or(0, |p| p.hp)
+                ));
+            }
+            orders.issue_attack(state, &[*repairer], vehicle.id);
+        } else if let Some(spot) = behind
+            && distance_sq(repairer.cell, spot) > 9
+        {
+            orders.move_to(state, &[*repairer], spot);
+        }
+    }
+    repairers.iter().map(|(repairer, _)| repairer.id).collect()
+}
+
+/// Infantry that fights better deployed deploys where an enemy its deployed
+/// weapon hurts more is in reach.
+pub(super) fn deploy_infantry(
+    sim: &Simulation,
+    view: &View,
+    profiles: &Profiles,
+    state: &mut ArmyState,
+    orders: &mut Orders<'_>,
+    log: &mut Vec<String>,
+) {
+    if state.mode == Mode::Retreat {
+        return;
+    }
+    let mut deploying: BTreeMap<InternedId, usize> = BTreeMap::new();
+    let mut place = None;
+    let scout = state.scout;
+    let drop_boarding: HashSet<u64> = state
+        .drops
+        .iter()
+        .filter(|drop| matches!(drop.leg, Leg::Boarding | Leg::Ready))
+        .flat_map(|drop| drop.passengers.iter().copied())
+        .collect();
+    let deployable: Vec<(&Own, &Profile)> = view
+        .own
+        .iter()
+        .filter(|unit| {
+            unit.kind == Kind::Infantry
+                && !unit.in_team
+                && !unit.docked
+                && Some(unit.id) != scout
+                && !state.boarding.contains_key(&unit.id)
+                && !drop_boarding.contains(&unit.id)
+        })
+        .filter_map(|unit| {
+            let profile = profiles.get(unit.type_id).filter(|p| p.deploys)?;
+            Some((unit, profile))
+        })
+        .collect();
+    if deployable.is_empty() {
+        return;
+    }
+    let waiting: Vec<&Own> = if state.crew_wait.is_empty() {
+        Vec::new()
+    } else {
+        view.own
+            .iter()
+            .filter(|unit| {
+                state
+                    .crew_wait
+                    .get(&unit.id)
+                    .is_some_and(|&since| view.frame.saturating_sub(since) < CREW_WAIT_FRAMES)
+                    && profiles
+                        .get(unit.type_id)
+                        .is_some_and(|profile| seats_left(profile, unit, state) > 0)
+            })
+            .collect()
+    };
+    let mut seen_buckets: BTreeMap<(u16, u16), Vec<&Seen>> = BTreeMap::new();
+    for enemy in &view.seen {
+        if enemy.kind.fights() || enemy.kind == Kind::Defense || enemy.kind == Kind::Building {
+            seen_buckets
+                .entry((enemy.cell.0 / 8, enemy.cell.1 / 8))
+                .or_default()
+                .push(enemy);
+        }
+    }
+    if seen_buckets.is_empty() {
+        return;
+    }
+    for (unit, profile) in deployable {
+        if !unit.deployed
+            && waiting.iter().any(|carrier| {
+                distance_sq(carrier.cell, unit.cell) <= BOARD_CELLS * BOARD_CELLS
+                    && profiles
+                        .part(Part::Gunner(carrier.type_id, unit.type_id))
+                        .or_else(|| profiles.part(Part::Rider(carrier.type_id, unit.type_id)))
+                        .is_some()
+            })
+        {
+            continue;
+        }
+        let reach = profile.deployed_range + 1;
+        let is_raider = state.raiders.contains_key(&unit.id);
+        let bx = i32::from(unit.cell.0 / 8);
+        let by = i32::from(unit.cell.1 / 8);
+        let pad = (reach + 7) / 8;
+        let mut in_reach = false;
+        'bucket_scan: for dy in -pad..=pad {
+            let ny = by + dy;
+            if ny < 0 {
+                continue;
+            }
+            for dx in -pad..=pad {
+                let nx = bx + dx;
+                if nx < 0 {
+                    continue;
+                }
+                if let Some(bucket) = seen_buckets.get(&(nx as u16, ny as u16)) {
+                    for &enemy in bucket {
+                        let r = if enemy.kind == Kind::Building {
+                            profile.deployed_range
+                        } else {
+                            reach
+                        };
+                        if (enemy.kind.fights()
+                            || enemy.kind == Kind::Defense
+                            || (is_raider && enemy.kind == Kind::Building))
+                            && distance_sq(enemy.cell, unit.cell) <= r * r
+                            && !deck_between(
+                                sim,
+                                (unit.cell, unit.on_bridge),
+                                (enemy.cell, enemy.on_bridge),
+                            )
+                            && profiles
+                                .get(enemy.type_id)
+                                .is_some_and(|their| profile.deploy_gain(their) > 0)
+                        {
+                            in_reach = true;
+                            break 'bucket_scan;
+                        }
+                    }
+                }
+            }
+        }
+        if !in_reach {
+            continue;
+        }
+        orders.hold(unit.id);
+        if !unit.deployed {
+            orders.deploy(state, unit);
+            *deploying.entry(unit.type_id).or_default() += 1;
+            place.get_or_insert(unit.cell);
+        }
+    }
+    if let Some(place) = place {
+        let mix: Vec<String> = deploying
+            .iter()
+            .map(|(type_id, count)| format!("{}x{}", count, sim.interner().resolve(*type_id)))
+            .collect();
+        log.push(format!(
+            "deploys {} near {:?}: enemies its deployed weapons hurt more are in reach",
+            mix.join(","),
+            place
+        ));
+    }
 }

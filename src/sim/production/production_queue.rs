@@ -1,3 +1,4 @@
+// Modified for IronSandbox (2026-12-17) — GPLv3-only
 //! Production views, economy queries and changed-output publication.
 //!
 //! Strip readiness queues mobile PLACE for its frame's event tail; it retains the
@@ -332,7 +333,9 @@ pub fn exit_produced_object(
     };
     // NPSE 2.0 Exit_Object C33940..C33998 reads the producer's Naval,
     // unlike capped starts and abandonment, which read the product's type.
-    let Some(kind) = UnitChoiceKind::of(product_type.category, producer_type.naval, rules.npatch())
+    let split_naval =
+        crate::sim::ai_unit_choice::split_naval_unit_choice(rules, &sim.debug_tools, owner_id);
+    let Some(kind) = UnitChoiceKind::of(product_type.category, producer_type.naval, split_naval)
     else {
         return BuildingExit::Failed;
     };
@@ -653,6 +656,32 @@ fn exit_land(
         .get_mut(stable_id)
         .expect("held product remains live")
         .set_archive_target(archive);
+    // Offline dynamic/helper AI anti-deadlock outer-belt exit: when doorways are congested
+    // (4+ allied ground units within 3 cells) or accelerated/burst prod is active, unlimbo
+    // combat vehicles directly onto an open passable outer-belt cell facing the enemy.
+    if let Some(outer_cell) =
+        sim.trainer_outer_belt_exit_cell(producer_owner, producer_id, stable_id, rules)
+    {
+        let coord = held_naval_unit_coord(&sim.map, outer_cell);
+        let bracket = sim.object_placement_scope.open();
+        let placed = sim.reveal_constructed_object_at_coord_with_overlay_context(
+            stable_id,
+            coord,
+            0x40,
+            crate::sim::world::PlacementEvidence::EvaluateMark,
+            rules,
+            overlay_registry,
+            effects,
+        );
+        sim.object_placement_scope.close(bracket);
+        if let Some(spawned) = placed {
+            if rules.ares_form() {
+                kick_out_ares_clones(sim, rules, producer_id, spawned, overlay_registry, effects);
+            }
+            sim.trainer_issue_frontline_push_order(spawned, rules);
+            return BuildingExit::Placed;
+        }
+    }
     let busy = sim
         .substrate
         .entities
@@ -906,13 +935,48 @@ fn exit_at_dock(
     use crate::sim::ai_base_building::BuildingExit;
     if arm == ExitArm::Infantry {
         // 44498E..999 precedes GetDock, including its refusal path.
-        let archive = sim
+        let (producer_owner, archive) = sim
             .substrate
             .entities
             .get(producer_id)
-            .and_then(|producer| producer.archive_target());
+            .map(|producer| (Some(producer.owner()), producer.archive_target()))
+            .unwrap_or((None, None));
         if let Some(entity) = sim.substrate.entities.get_mut(stable_id) {
             entity.set_archive_target(archive);
+        }
+        // Offline dynamic/helper AI anti-deadlock outer-belt exit for Infantry as well!
+        if let Some(owner) = producer_owner
+            && let Some(outer_cell) =
+                sim.trainer_outer_belt_exit_cell(owner, producer_id, stable_id, rules)
+        {
+            let coord = held_naval_unit_coord(&sim.map, outer_cell);
+            let bracket = sim.object_placement_scope.open();
+            let placed = sim.reveal_constructed_object_at_coord_with_overlay_context(
+                stable_id,
+                coord,
+                0x40,
+                crate::sim::world::PlacementEvidence::EvaluateMark,
+                rules,
+                overlay_registry,
+                effects,
+            );
+            sim.object_placement_scope.close(bracket);
+            if let Some(spawned) = placed {
+                if rules.ares_form() {
+                    kick_out_ares_clones(sim, rules, producer_id, spawned, overlay_registry, effects);
+                } else {
+                    exit_cloning_vat_copies(
+                        sim,
+                        rules,
+                        producer_id,
+                        product_type,
+                        overlay_registry,
+                        effects,
+                    );
+                }
+                sim.trainer_issue_frontline_push_order(spawned, rules);
+                return BuildingExit::Placed;
+            }
         }
     }
     let offered = if arm == ExitArm::Generic {
@@ -1109,6 +1173,7 @@ fn kick_out_ares_clones(
         ) else {
             continue;
         };
+        sim.trainer_apply_initial_vet_level(clone_id);
         let exit = exit_produced_object(
             sim,
             rules,
@@ -1190,6 +1255,7 @@ fn exit_cloning_vat_copies(
         ) else {
             continue;
         };
+        sim.trainer_apply_initial_vet_level(clone_id);
         let _ = exit_produced_object(
             sim,
             rules,
@@ -1581,6 +1647,96 @@ fn generic_exit_tail(
 /// Unlimbo there, the rally point or the cell near the factory as its
 /// destination, `Assign_Mission(Move)`); VERA fails it too. Dormant: every
 /// buildable retail aircraft is `AirportBound=`.
+/// Find an alternate online, non-selling aircraft airfield or dock-only
+/// `Helipad=yes` extension runway owned by the same house that has a free dock
+/// slot for `stable_id` and a valid dock coordinate.
+fn find_free_aircraft_dock_building(
+    sim: &Simulation,
+    rules: &RuleSet,
+    producer_id: u64,
+    stable_id: u64,
+) -> Option<u64> {
+    use crate::rules::object_type::{FactoryType, ObjectCategory};
+    use crate::sim::mission::MissionType;
+    let owner = sim
+        .substrate
+        .entities
+        .get(producer_id)
+        .or_else(|| sim.substrate.entities.get(stable_id))
+        .map(|entity| entity.owner())?;
+    let product_type = sim
+        .substrate
+        .entities
+        .get(stable_id)
+        .and_then(|e| sim.interner.object_type(e.type_ref(), rules));
+    let house = sim.houses.get(&owner)?;
+    for &candidate_id in house.base_projection().buildings() {
+        if candidate_id == producer_id {
+            continue;
+        }
+        let Some(building) = sim.substrate.entities.get(candidate_id) else {
+            continue;
+        };
+        if building.category() != EntityCategory::Structure
+            || building.owner() != owner
+            || building.lifecycle.in_limbo()
+            || !building.lifecycle.object_alive()
+            || building.mission.current().known() == Some(MissionType::Selling)
+            || !building.building_online()
+            || building.deactivated.is_offline()
+        {
+            continue;
+        }
+        let Some(building_type) = sim.interner.object_type(building.type_ref(), rules) else {
+            continue;
+        };
+        let is_air_factory = building_type.factory_type() == Some(FactoryType::AircraftType);
+        if !building_type.helipad && !is_air_factory {
+            continue;
+        }
+        if building_type.number_of_docks <= 0
+            || !building.seldom.radio_contacts.has_free_or(stable_id)
+        {
+            continue;
+        }
+        if let Some(prod_ty) = product_type
+            && !prod_ty.dock.is_empty()
+            && !prod_ty
+                .dock
+                .iter()
+                .any(|d| d.eq_ignore_ascii_case(&building_type.id))
+        {
+            continue;
+        }
+        // Respect Ares `BuiltAt=` on full aircraft factories; dock-only auxiliary
+        // helipads (`Helipad=yes`, no `Factory=`) act as overflow pads for the
+        // house's aircraft factory.
+        if is_air_factory
+            && rules.ares_form()
+            && let Some(prod_ty) = product_type
+            && !prod_ty.built_at().is_empty()
+            && !rules
+                .type_array_index(ObjectCategory::Building, &building_type.id)
+                .is_some_and(|idx| prod_ty.built_at().contains(&idx))
+        {
+            continue;
+        }
+        if crate::sim::movement::building_dock_coordinate(
+            &sim.substrate.entities,
+            candidate_id,
+            Some(stable_id),
+            sim.map.resolved_terrain.as_ref(),
+            rules,
+            &sim.interner,
+        )
+        .is_some()
+        {
+            return Some(candidate_id);
+        }
+    }
+    None
+}
+
 fn exit_aircraft(
     sim: &mut Simulation,
     rules: &RuleSet,
@@ -1592,14 +1748,20 @@ fn exit_aircraft(
 ) -> crate::sim::ai_base_building::BuildingExit {
     use crate::sim::ai_base_building::BuildingExit;
     use crate::sim::radio::{self, RadioMessage, RadioPayload};
-    let linkable = sim
+    let delivery_id = if sim
         .substrate
         .entities
         .get(producer_id)
-        .is_some_and(|producer| producer.seldom.radio_contacts.has_free_or(stable_id));
-    if !linkable {
+        .is_some_and(|producer| producer.seldom.radio_contacts.has_free_or(stable_id))
+    {
+        producer_id
+    } else if let Some(alt_dock) =
+        find_free_aircraft_dock_building(sim, rules, producer_id, stable_id)
+    {
+        alt_dock
+    } else {
         return BuildingExit::Failed;
-    }
+    };
     set_object_z(
         sim.playfield_bounds(),
         sim.object_placement_scope_depth(),
@@ -1626,7 +1788,7 @@ fn exit_aircraft(
                            interner: &StringInterner| {
         crate::sim::movement::building_dock_coordinate(
             entities,
-            producer_id,
+            delivery_id,
             Some(stable_id),
             terrain,
             rules,
@@ -1653,7 +1815,7 @@ fn exit_aircraft(
         let dock_dir = if rules.phobos() {
             sim.substrate
                 .entities
-                .get(producer_id)
+                .get(delivery_id)
                 .and_then(|building| {
                     crate::sim::aircraft::landing_base::phobos_dock_direction(
                         building,
@@ -1698,7 +1860,7 @@ fn exit_aircraft(
         for message in [RadioMessage::Hello, RadioMessage::Tether] {
             radio::transmit(
                 sim,
-                producer_id,
+                delivery_id,
                 spawned,
                 message,
                 RadioPayload::default(),
@@ -1732,12 +1894,18 @@ fn exit_aircraft(
             rules,
             overlay_registry,
         );
-        sim.substrate.set_aircraft_dock(spawned, Some(producer_id));
+        sim.substrate.set_aircraft_dock(spawned, Some(delivery_id));
         let rally = sim
             .substrate
             .entities
-            .get(producer_id)
-            .and_then(|producer| producer.archive_target());
+            .get(delivery_id)
+            .and_then(|producer| producer.archive_target())
+            .or_else(|| {
+                sim.substrate
+                    .entities
+                    .get(producer_id)
+                    .and_then(|producer| producer.archive_target())
+            });
         if let Some(rally) = rally
             && !airport_bound
         {

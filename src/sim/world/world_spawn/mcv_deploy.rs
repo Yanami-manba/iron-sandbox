@@ -13,7 +13,7 @@
 /// mirror; the two must stay inverses. Deploy adds the `(-1, -1)` step in
 /// wrapping 16-bit words (`0x00739460..0x007394BA`), so a unit on row or
 /// column 0 tests an origin off the map.
-pub(crate) fn deploy_origin_from_unit_cell(
+pub fn deploy_origin_from_unit_cell(
     unit_rx: u16,
     unit_ry: u16,
     foundation: &crate::rules::foundation::Foundation,

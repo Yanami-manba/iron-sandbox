@@ -1,3 +1,4 @@
+// Modified for IronSandbox (2026-12-17) — GPLv3-only
 //! The Chronosphere and the Chrono Warp: `SuperClass::Launch @ 0x006CC390`
 //! cases 3 (`0x006CC3B9`) and 4 (`0x006CC4B2`), and the ChronoPlacement anim
 //! the Super holds between them (`SuperClass+0x68`).
@@ -259,7 +260,7 @@ pub(super) fn launch_source(
     let Some(instance) = super_weapons.instance_mut(&owner, &sw_type) else {
         return;
     };
-    if !instance.is_ready {
+    if !instance.is_ready && instance.stored_charges() == 0 {
         return;
     }
     instance.chrono_cell = cell;
@@ -647,15 +648,19 @@ fn arm_chrono_warp(
         );
     }
     let (mut cx, mut cy) = warp.destination_cell;
-    if category == EntityCategory::Unit
-        && let Some(clamped) = clamp_unit_cell_into_playfield(
+    if category == EntityCategory::Unit {
+        match clamp_unit_cell_into_playfield_outcome(
             sim.playfield_bounds(),
             sim.map.resolved_terrain.as_ref(),
             (i32::from(cx), i32::from(cy)),
             claimed,
-        )
-    {
-        (cx, cy) = clamped;
+        ) {
+            PlayfieldClamp::AlreadyInside => {}
+            PlayfieldClamp::Clamped(clamped) => {
+                (cx, cy) = clamped;
+            }
+            PlayfieldClamp::NoPlayableCell => return,
+        }
     }
     let [x, y, z] = deck_coords(sim.map.resolved_terrain.as_ref(), (cx as u16, cy as u16));
     let mut destination = DriveCoord { x, y, z };
@@ -696,22 +701,13 @@ fn arm_chrono_warp(
         sim.substrate.entities.resume_foot_occupation(id);
     }
     let frame = sim.session.binary_frame();
-    let Some(locomotor) = sim
-        .substrate
-        .entities
-        .get_mut(id)
-        .and_then(|entity| entity.locomotor.as_mut())
-    else {
-        return;
-    };
-    // Whatever is active goes into the fresh Teleport's slot, a driving
-    // Chrono Miner's Drive with the miner's Teleport inside it; the result
-    // goes unread (`0x006CCB4A`).
-    locomotor.begin_piggyback(LocomotorKind::Teleport, frame);
     if category != EntityCategory::Unit {
         let Some(entity) = sim.substrate.entities.get(id) else {
             return;
         };
+        if entity.locomotor.is_none() {
+            return;
+        }
         // The object's GetCoords (vt+0x48, `0x006CCB99`).
         let here = crate::sim::movement::ground_pose::object_get_coords(
             entity,
@@ -735,24 +731,28 @@ fn arm_chrono_warp(
         // where it is positive, so it measures from the floor cell: a
         // negative coordinate truncates one cell high.
         let floor_cell = (destination.x.div_euclid(256), destination.y.div_euclid(256));
-        if let Some(clamped) = clamp_unit_cell_into_playfield(
+        match clamp_unit_cell_into_playfield_outcome(
             sim.playfield_bounds(),
             sim.map.resolved_terrain.as_ref(),
             floor_cell,
             claimed,
         ) {
-            let shift_x = i32::from(clamped.0).wrapping_sub(floor_cell.0);
-            let shift_y = i32::from(clamped.1).wrapping_sub(floor_cell.1);
-            destination.x = destination.x.wrapping_add(shift_x.wrapping_mul(256));
-            destination.y = destination.y.wrapping_add(shift_y.wrapping_mul(256));
-            let clamped_ground = crate::sim::projectile::cell_ground_coord(
-                terrain,
-                clamped.0 as u16,
-                clamped.1 as u16,
-            );
-            destination.z = clamped_ground.z.wrapping_add(here.z.wrapping_sub(source.z));
-            dest_cell = clamped;
-            (cx, cy) = clamped;
+            PlayfieldClamp::AlreadyInside => {}
+            PlayfieldClamp::Clamped(clamped) => {
+                let shift_x = i32::from(clamped.0).wrapping_sub(floor_cell.0);
+                let shift_y = i32::from(clamped.1).wrapping_sub(floor_cell.1);
+                destination.x = destination.x.wrapping_add(shift_x.wrapping_mul(256));
+                destination.y = destination.y.wrapping_add(shift_y.wrapping_mul(256));
+                let clamped_ground = crate::sim::projectile::cell_ground_coord(
+                    terrain,
+                    clamped.0 as u16,
+                    clamped.1 as u16,
+                );
+                destination.z = clamped_ground.z.wrapping_add(here.z.wrapping_sub(source.z));
+                dest_cell = clamped;
+                (cx, cy) = clamped;
+            }
+            PlayfieldClamp::NoPlayableCell => return,
         }
         destination.z = super::cell_grid::bridge_adjusted_z(
             sim.map.resolved_terrain.as_ref(),
@@ -761,14 +761,20 @@ fn arm_chrono_warp(
             destination.z,
         );
     }
-    claimed.insert((i32::from(cx), i32::from(cy)));
-    let Some(runtime) = sim
+    let Some(locomotor) = sim
         .substrate
         .entities
         .get_mut(id)
         .and_then(|entity| entity.locomotor.as_mut())
-        .and_then(|locomotor| locomotor.teleport_runtime_mut())
     else {
+        return;
+    };
+    // Whatever is active goes into the fresh Teleport's slot, a driving
+    // Chrono Miner's Drive with the miner's Teleport inside it; the result
+    // goes unread (`0x006CCB4A`).
+    locomotor.begin_piggyback(LocomotorKind::Teleport, frame);
+    claimed.insert((i32::from(cx), i32::from(cy)));
+    let Some(runtime) = locomotor.teleport_runtime_mut() else {
         return;
     };
     runtime.arm_chrono(crate::sim::movement::teleport_movement::ChronoWarp::new(
@@ -1536,7 +1542,7 @@ fn ares_chrono_warp_update(
     frame_effects: &mut FrameEffects<'_>,
 ) {
     let passed = sim.session.binary_frame().wrapping_sub(machine.start_frame) as i32;
-    if passed == 1 {
+    if passed == 1 && machine.duration > 2 {
         return;
     }
     if passed == machine.duration {
@@ -1774,17 +1780,21 @@ fn ares_arm_chrono_warp(
         y: here.y.wrapping_add(dy.wrapping_mul(256)),
         z: here.z,
     };
-    if let Some(clamped) = clamp_unit_cell_into_playfield(
+    match clamp_unit_cell_into_playfield_outcome(
         sim.playfield_bounds(),
         sim.map.resolved_terrain.as_ref(),
         (i32::from(cx), i32::from(cy)),
         claimed,
     ) {
-        let shift_x = i32::from(clamped.0).wrapping_sub(i32::from(cx));
-        let shift_y = i32::from(clamped.1).wrapping_sub(i32::from(cy));
-        destination.x = destination.x.wrapping_add(shift_x.wrapping_mul(256));
-        destination.y = destination.y.wrapping_add(shift_y.wrapping_mul(256));
-        (cx, cy) = clamped;
+        PlayfieldClamp::AlreadyInside => {}
+        PlayfieldClamp::Clamped(clamped) => {
+            let shift_x = i32::from(clamped.0).wrapping_sub(i32::from(cx));
+            let shift_y = i32::from(clamped.1).wrapping_sub(i32::from(cy));
+            destination.x = destination.x.wrapping_add(shift_x.wrapping_mul(256));
+            destination.y = destination.y.wrapping_add(shift_y.wrapping_mul(256));
+            (cx, cy) = clamped;
+        }
+        PlayfieldClamp::NoPlayableCell => return,
     }
     claimed.insert((i32::from(cx), i32::from(cy)));
     destination.z = super::cell_grid::bridge_adjusted_z(
@@ -2125,23 +2135,38 @@ pub(super) fn destinations_in_playfield(
         .collect()
 }
 
+/// Result of clamping an out-of-playfield ChronoWarp destination cell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PlayfieldClamp {
+    /// No clamp needed: either `PlayfieldBounds` is absent/disabled or `cell`
+    /// is already inside the playfield.
+    AlreadyInside,
+    /// `cell` was outside the playfield and shifted to this unclaimed in-playfield cell.
+    Clamped((i16, i16)),
+    /// `cell` was outside the playfield and every playable cell is already claimed.
+    NoPlayableCell,
+}
+
 /// Per-unit fallback when a single rigid shift could not fit every warped Foot
 /// simultaneously (for example, an oversized Ares `SW.Range` larger than the
-/// playfield). Returns `None` when `cell` is already inside `PlayfieldBounds`;
-/// otherwise the nearest cell inside that is not `claimed`.
-pub(super) fn clamp_unit_cell_into_playfield(
+/// playfield). Distinguishes `AlreadyInside` from `NoPlayableCell`, and falls
+/// back to a deterministic full-playfield scan if both local search windows are
+/// saturated.
+pub(super) fn clamp_unit_cell_into_playfield_outcome(
     playfield_bounds: Option<PlayfieldBounds>,
     terrain: Option<&ResolvedTerrainGrid>,
     cell: (i32, i32),
     claimed: &BTreeSet<(i32, i32)>,
-) -> Option<(i16, i16)> {
-    let bounds = playfield_bounds?;
+) -> PlayfieldClamp {
+    let Some(bounds) = playfield_bounds else {
+        return PlayfieldClamp::AlreadyInside;
+    };
     if bounds.off_104 <= 0 || bounds.off_108 <= 0 {
-        return None;
+        return PlayfieldClamp::AlreadyInside;
     }
     let query = terrain.map(NativeCellQuery::isolated);
     if cell_in_playfield_isolated(bounds, terrain, query.as_ref(), cell.0, cell.1) {
-        return None;
+        return PlayfieldClamp::AlreadyInside;
     }
     let free = |nx: i32, ny: i32| {
         !claimed.contains(&(nx, ny))
@@ -2151,7 +2176,7 @@ pub(super) fn clamp_unit_cell_into_playfield(
     for (sx, sy) in nearest_shifts(shift_reach(base_sx, base_sy)) {
         let (nx, ny) = (cell.0.saturating_add(sx), cell.1.saturating_add(sy));
         if free(nx, ny) {
-            return Some((nx as i16, ny as i16));
+            return PlayfieldClamp::Clamped((nx as i16, ny as i16));
         }
     }
     let anchor_x = cell.0.saturating_add(base_sx);
@@ -2160,10 +2185,56 @@ pub(super) fn clamp_unit_cell_into_playfield(
         let nx = anchor_x.saturating_add(i32::from(ox));
         let ny = anchor_y.saturating_add(i32::from(oy));
         if free(nx, ny) {
-            return Some((nx as i16, ny as i16));
+            return PlayfieldClamp::Clamped((nx as i16, ny as i16));
         }
     }
-    None
+    // Both bounded local searches were saturated: deterministically scan the
+    // full playfield for the nearest unclaimed playable cell instead of arming
+    // an out-of-playfield warp.
+    let (max_x, max_y) = if let Some(t) = terrain {
+        (
+            i32::from(t.width()).min(i32::from(i16::MAX)),
+            i32::from(t.height()).min(i32::from(i16::MAX)),
+        )
+    } else {
+        let dim = bounds
+            .base
+            .saturating_add(bounds.off_104.saturating_add(bounds.off_108).saturating_mul(2))
+            .clamp(0, 512);
+        (dim, dim)
+    };
+    let mut best: Option<(i128, i32, i32)> = None;
+    for ny in 0..max_y {
+        for nx in 0..max_x {
+            if !free(nx, ny) {
+                continue;
+            }
+            let dx = i128::from(nx) - i128::from(cell.0);
+            let dy = i128::from(ny) - i128::from(cell.1);
+            let d2 = dx * dx + dy * dy;
+            if best.is_none_or(|(bd2, by, bx)| (d2, ny, nx) < (bd2, by, bx)) {
+                best = Some((d2, ny, nx));
+            }
+        }
+    }
+    match best {
+        Some((_, ny, nx)) => PlayfieldClamp::Clamped((nx as i16, ny as i16)),
+        None => PlayfieldClamp::NoPlayableCell,
+    }
+}
+
+/// Convenience wrapper for tests returning `Some(clamped)` only when shifted.
+#[cfg(any(test, feature = "test-support"))]
+pub(super) fn clamp_unit_cell_into_playfield(
+    playfield_bounds: Option<PlayfieldBounds>,
+    terrain: Option<&ResolvedTerrainGrid>,
+    cell: (i32, i32),
+    claimed: &BTreeSet<(i32, i32)>,
+) -> Option<(i16, i16)> {
+    match clamp_unit_cell_into_playfield_outcome(playfield_bounds, terrain, cell, claimed) {
+        PlayfieldClamp::Clamped(clamped) => Some(clamped),
+        PlayfieldClamp::AlreadyInside | PlayfieldClamp::NoPlayableCell => None,
+    }
 }
 
 /// Pre-scan the stock Chronosphere 3x3 source block and shift `target` inward
@@ -2375,7 +2446,7 @@ pub fn charge_super_for_test(
     instance.is_active = true;
     instance.charge_start_tick = sim.session.binary_frame() as i32;
     instance.charge_duration = 6300;
-    instance.charge_start_tick -= 6300;
+    instance.charge_start_tick = instance.charge_start_tick.saturating_sub(6300);
     instance.is_ready = true;
     sim.super_weapons
         .map_mut_for_test()

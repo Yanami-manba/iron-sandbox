@@ -1,7 +1,7 @@
-# Translating VERA20k
+# Translating IronSandbox
 
-VERA20k keeps its own text in this folder, with one file per language.
-`vera20k.en.ini` is the English text, and the other files are translations of it.
+IronSandbox keeps its own text in this folder, with one file per language.
+`vera20k.en.ini` is the English text (the `vera20k.<code>.ini` filename prefix is retained for backward compatibility with existing translation files), and the other files are translations of it.
 
 You only need a text editor and the game. You don't need to program or build anything.
 
@@ -10,7 +10,7 @@ You only need a text editor and the game. You don't need to program or build any
 ### 1. Get the file
 
 - **A new language:** download the
-  [English file](https://github.com/YuriPlanet/vera20k/blob/main/src/i18n/vera20k.en.ini)
+  [English file](https://github.com/Yanami-manba/iron-sandbox/blob/main/src/i18n/vera20k.en.ini)
   and rename it to `vera20k.<code>.ini` with your language's code: `vi` for Vietnamese,
   `fr` for French, `pt-BR` for Brazilian Portuguese.
 - **A language that already exists:** download the newest copy of its file from this folder.
@@ -42,18 +42,18 @@ VERA:LobbyInGameRooms[other]={count} in Räumen
 Keep text about as long as the English. Buttons have little room, and lines whose
 label ends in `Help` must fit on one line.
 
-VERA20k already includes fonts for most scripts, and right-to-left text works, so you
+IronSandbox already includes fonts for most scripts, and right-to-left text works, so you
 don't need to do anything for those.
 
 ### 3. Try it in the game
 
-Put your file in the VERA20k settings folder, the one with `VERA.INI` in it:
+Put your file in the IronSandbox settings folder, the one with `VERA.INI` in it:
 
 | System | Folder |
 | --- | --- |
-| Windows | The folder you installed the game in, next to `vera20k.exe` |
-| macOS | `~/Library/Application Support/VERA20k/` |
-| Linux | `~/.local/share/VERA20k/` |
+| Windows | The folder you unpacked IronSandbox in, next to `IronSandbox.exe` (or `%LOCALAPPDATA%\IronSandbox\` when isolated from a game/Mod directory) |
+| macOS | `~/Library/Application Support/IronSandbox/` |
+| Linux | `~/.local/share/IronSandbox/` |
 
 Start the game and pick your language under **Options**, **General**, **Language**. Restart the game
 each time you change the file.
@@ -70,8 +70,7 @@ The `logs` folder is inside the settings folder.
 
 ### 5. Send it
 
-Send your file to us on [Discord](https://discord.gg/kmjRUn5m5F) or in the QQ group
-(1097193563), or open a pull request that adds it to this folder.
+Submit translation updates for IronSandbox via pull request or issue at https://github.com/Yanami-manba/iron-sandbox/issues.
 
 A new language goes into the game once every line is translated. When it does, delete
 your copy from the settings folder. A copy there replaces the one in the game, so any
@@ -102,16 +101,14 @@ other writing systems:
 
 | System | Folder |
 | --- | --- |
-| Windows | `languages`, next to `vera20k.exe` |
-| macOS | `Contents/Resources/languages` inside `VERA20K.app` |
-| Linux | `usr/share/vera20k/languages` inside the AppImage |
+| Windows | `languages`, next to `IronSandbox.exe` |
+| macOS | `Contents/Resources/languages` inside `IronSandbox.app` |
+| Linux | `usr/share/ironsandbox/languages` inside the AppImage |
 
 On Windows, delete a language's files from that folder to take it out of the game. The
 next update puts it back. A font can go too, but it isn't tied to one language: without
 it, any text only that font draws shows as empty boxes, even a player's name in an English
-game. The macOS app and the Linux AppImage are sealed when they are made, so for those,
-delete the files from the `languages` folder that
-[`languages.sh`](../../.github/release/languages.sh) makes before packaging.
+game.
 
 ## Keep a language up to date
 
@@ -120,7 +117,7 @@ in the same change. No language falls behind, but those updates are often quick
 translations that a native speaker could improve.
 
 To review them, look at
-[what changed in this folder](https://github.com/YuriPlanet/vera20k/commits/main/src/i18n/).
+[what changed in this folder](https://github.com/Yanami-manba/iron-sandbox/commits/main/src/i18n/).
 If something reads badly, start from the newest copy of your language's file, fix it and
 send it the same way as above.
 
@@ -133,14 +130,14 @@ in the same pull request:
 - **New wording for a line:** change that line in every file. No test catches this, so
   check it yourself.
 
-`vera20k --check-language <file>` lists what a file is missing, and the exact file format
+`IronSandbox --check-language <file>` lists what a file is missing, and the exact file format
 is explained at the top of [`mod.rs`](mod.rs).
 
 ## Other text
 
 - **The original game's text**, such as unit names and missions, comes from the player's
   game files. A language file can replace it using the game's own labels, such as
-  `NAME:MTNK=` or `GUI:Ok=`, as the Vietnamese file does. Ask on Discord for the list of
+  `NAME:MTNK=` or `GUI:Ok=`, as the Vietnamese file does. Open an issue on the fork repository for the list of
   labels, and keep any `%s` or `%d` in that text.
-- **The README and project page** are `docs/readme/README.<code>.md` and `docs/<code>/index.md`.
-- **The website** (vera20k.org) isn't in this repository. Ask on Discord.
+- **The README and docs** live in `README.md` and `docs/`.
+- **Upstream non-affiliation**: IronSandbox is an independent unofficial single-player GPLv3 derivative and is not affiliated with upstream VERA20K or its official websites/services.

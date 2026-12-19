@@ -1618,6 +1618,10 @@ fn gateway_origin(url: &str) -> Result<String> {
 }
 
 fn relay_origin(key: &str, url: &str, secure_scheme: &str, plain_scheme: &str) -> Result<String> {
+    ensure!(
+        !crate::app::lobby_http::is_blocked_upstream_host(url),
+        "IronSandbox 非官方单机衍生版已拦截上游中继地址 [Relay] {key}"
+    );
     let origin = url.strip_suffix('/').unwrap_or(url);
     let (secure, authority) =
         if let Some(authority) = origin.strip_prefix(&format!("{secure_scheme}://")) {

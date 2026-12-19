@@ -1,3 +1,4 @@
+// Modified for IronSandbox (2026-12-17) — GPLv3-only
 //! Shared helpers for instance builders — depth sorting, visibility.
 //!
 //! These utilities are used by the unit, SHP, and overlay instance builders.
@@ -654,18 +655,40 @@ pub(crate) fn lepton_cell(x: i32, y: i32) -> (u16, u16) {
     )
 }
 
-/// `[General]` superweapon effect animations keep drawing over unseen cells:
-/// these are the cinematic effects the fog must not swallow.
+fn anim_matches_or_next(name: &str, root: &str, rules: &crate::rules::ruleset::RuleSet) -> bool {
+    if root.is_empty() {
+        return false;
+    }
+    let mut current = root;
+    for _ in 0..4 {
+        if name.eq_ignore_ascii_case(current) {
+            return true;
+        }
+        let Some(next) = rules
+            .art()
+            .anim_runtime_config(current)
+            .and_then(|config| config.next.as_deref())
+        else {
+            break;
+        };
+        current = next;
+    }
+    false
+}
+
+/// `[General]` and Ares per-superweapon effect animations keep drawing over
+/// unseen cells: these are the cinematic effects the fog must not swallow.
 pub(crate) fn is_superweapon_effect_anim(
     name: &str,
-    general: &crate::rules::ruleset::GeneralRules,
+    rules: &crate::rules::ruleset::RuleSet,
 ) -> bool {
-    name.eq_ignore_ascii_case("NUKEBALL")
+    let general = &rules.general;
+    if name.eq_ignore_ascii_case("NUKEBALL")
         || name.eq_ignore_ascii_case(&general.chrono_placement_anim)
         || name.eq_ignore_ascii_case(&general.chrono_blast_anim)
         || name.eq_ignore_ascii_case(&general.chrono_blast_dest_anim)
-        || name.eq_ignore_ascii_case(&general.dominator_first_anim)
-        || name.eq_ignore_ascii_case(&general.dominator_second_anim)
+        || anim_matches_or_next(name, &general.dominator_first_anim, rules)
+        || anim_matches_or_next(name, &general.dominator_second_anim, rules)
         || name.eq_ignore_ascii_case(&general.iron_curtain_invoke_anim)
         || name.eq_ignore_ascii_case(&general.force_shield_invoke_anim)
         || name.eq_ignore_ascii_case(&general.weather_con_bolt_explosion)
@@ -677,6 +700,91 @@ pub(crate) fn is_superweapon_effect_anim(
             .weather_con_bolts
             .iter()
             .any(|anim| name.eq_ignore_ascii_case(anim))
+    {
+        return true;
+    }
+    if !rules.ares() {
+        return false;
+    }
+    for sw in rules.super_weapons.values() {
+        if let Some(Some(anim)) = &sw.presentation.animation
+            && anim_matches_or_next(name, anim, rules)
+        {
+            return true;
+        }
+        let Some(metadata) = rules.super_weapon_metadata(&sw.id) else {
+            continue;
+        };
+        let launch = metadata.launch();
+        let dominator = launch.dominator();
+        if dominator
+            .first_anim
+            .as_ref()
+            .and_then(Option::as_deref)
+            .is_some_and(|anim| anim_matches_or_next(name, anim, rules))
+            || dominator
+                .second_anim
+                .as_ref()
+                .and_then(Option::as_deref)
+                .is_some_and(|anim| anim_matches_or_next(name, anim, rules))
+        {
+            return true;
+        }
+        let chrono = launch.chronosphere();
+        if chrono
+            .blast_src
+            .as_ref()
+            .and_then(Option::as_deref)
+            .is_some_and(|anim| name.eq_ignore_ascii_case(anim))
+            || chrono
+                .blast_dest
+                .as_ref()
+                .and_then(Option::as_deref)
+                .is_some_and(|anim| name.eq_ignore_ascii_case(anim))
+        {
+            return true;
+        }
+        let nuke = launch.nuke();
+        if nuke
+            .psi_warning
+            .as_deref()
+            .is_some_and(|anim| name.eq_ignore_ascii_case(anim))
+            || nuke
+                .take_off
+                .as_ref()
+                .and_then(Option::as_deref)
+                .is_some_and(|anim| name.eq_ignore_ascii_case(anim))
+        {
+            return true;
+        }
+        let lightning = launch.lightning();
+        if lightning
+            .bolt_explosion
+            .as_ref()
+            .and_then(Option::as_deref)
+            .is_some_and(|anim| name.eq_ignore_ascii_case(anim))
+            || lightning
+                .clouds
+                .as_ref()
+                .is_some_and(|list| list.iter().any(|anim| name.eq_ignore_ascii_case(anim)))
+            || lightning
+                .bolts
+                .as_ref()
+                .is_some_and(|list| list.iter().any(|anim| name.eq_ignore_ascii_case(anim)))
+        {
+            return true;
+        }
+        if launch
+            .emp_pulse()
+            .pulse_ball
+            .as_ref()
+            .and_then(Option::as_deref)
+            .is_some_and(|anim| name.eq_ignore_ascii_case(anim))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// The battlefield every Display member is admitted in, in world pixels: its

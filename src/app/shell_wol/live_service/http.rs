@@ -1021,6 +1021,9 @@ impl Client {
             return Err(RequestFailure::Status(0));
         }
         let url = format!("{}{path}", self.base);
+        if crate::app::lobby_http::is_blocked_upstream_host(&url) {
+            return Err(RequestFailure::Status(0));
+        }
         let response = if let Some(body) = body {
             let mut request = self.agent.post(&url).header("User-Agent", USER_AGENT);
             if path == "/v1/sessions" {

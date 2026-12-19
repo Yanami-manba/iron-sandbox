@@ -1,3 +1,4 @@
+// Modified for IronSandbox (2026-12-17) — GPLv3-only
 //! Retail scenario discovery, retained archive registration and chooser metadata.
 //!
 //! Map source resolution and consumed-byte identity are owned by `map::source`.
@@ -62,6 +63,7 @@ fn list_available_maps_in(
         let ext = ext.to_ascii_lowercase();
         if matches!(ext.as_str(), "mmx" | "yro" | "map" | "mpr" | "yrm")
             && let Some(name) = path.file_name().and_then(|n| n.to_str())
+            && !name.eq_ignore_ascii_case("MISSIONS.YRO")
         {
             if ext == "mpr" {
                 if let Some(record) = loose_map_record(&path, name.into(), maps.len(), assets) {
@@ -103,7 +105,12 @@ fn skirmish_scenario_records_in(
 ) -> Result<Vec<SkirmishScenarioRecord>> {
     let mut records = Vec::new();
 
-    if let (Some(client), Some(root)) = (assets.client_install(), assets.mod_dir()) {
+    if let (Some(client), Some(root)) = (
+        assets
+            .client_install()
+            .filter(|client| client.skirmish_authoritative()),
+        assets.mod_dir(),
+    ) {
         // A client catalog owns this folder's scenarios. The retail PKT is
         // unrelated and can list maps with the wrong rules for this game.
         let modes = crate::skirmish_modes::skirmish_modes_from_assets(assets)?;
@@ -188,10 +195,12 @@ fn skirmish_scenario_records_in(
         };
         if records.is_empty() {
             // Keep the normal shell fallback for installs without a PKT/YRO
-            // catalog, before Ice Lake makes this list nonempty.
+            // catalog, before Ice Lake makes this list nonempty, excluding the
+            // stock campaign archive (`MISSIONS.YRO`).
             records.extend(
                 list_available_maps_in(ra2_dir, Some(assets))?
                     .iter()
+                    .filter(|map| !map.file_name.eq_ignore_ascii_case("MISSIONS.YRO"))
                     .enumerate()
                     .map(|(index, map)| SkirmishScenarioRecord::from_map_menu_entry(index, map)),
             );
@@ -386,7 +395,160 @@ fn append_loose_map_records(
             records.push(record);
         }
     }
+    append_maps_subdir_probe_records(records, game_folders, maps_folder, assets, &mut listed);
     Ok(())
+}
+
+const MAX_SUBDIR_PROBE_MAPS: usize = 1024;
+const MAX_SUBDIR_PROBE_DEPTH: usize = 2;
+
+fn append_maps_subdir_probe_records(
+    records: &mut Vec<SkirmishScenarioRecord>,
+    game_folders: &[&Path],
+    maps_folder: Option<&Path>,
+    assets: &AssetManager,
+    listed: &mut HashSet<String>,
+) {
+    let mut probed = Vec::new();
+    // Traverse in descending folder precedence (matching root-level discovery)
+    // so higher-priority mod layers override base `Maps/` entries cleanly, while
+    // bounding candidate collection per root so a dense mod cannot starve base maps.
+    for &game_dir in game_folders.iter().rev() {
+        if maps_folder.is_some_and(|m| m == game_dir) {
+            continue;
+        }
+        let Ok(entries) = std::fs::read_dir(game_dir) else {
+            continue;
+        };
+        let mut top_dirs: Vec<(PathBuf, String)> = entries
+            .flatten()
+            .filter_map(|entry| {
+                let path = entry.path();
+                if maps_folder.is_some_and(|m| m == path.as_path()) {
+                    return None;
+                }
+                let meta = std::fs::symlink_metadata(&path).ok()?;
+                if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                    return None;
+                }
+                let name = entry.file_name().to_str()?.to_owned();
+                if name.len() < 4 || !name.as_bytes()[..4].eq_ignore_ascii_case(b"maps") {
+                    return None;
+                }
+                Some((path, name))
+            })
+            .collect();
+        top_dirs.sort_by(|a, b| a.1.to_ascii_lowercase().cmp(&b.1.to_ascii_lowercase()));
+        let mut root_probed = Vec::new();
+        for (dir_path, rel_prefix) in top_dirs {
+            if root_probed.len() >= MAX_SUBDIR_PROBE_MAPS {
+                break;
+            }
+            collect_probed_maps_recursive(
+                &dir_path,
+                &rel_prefix,
+                0,
+                maps_folder,
+                &mut root_probed,
+            );
+        }
+        probed.extend(root_probed);
+    }
+
+    for (path, rel_name) in probed {
+        let key = rel_name.to_ascii_lowercase();
+        if !listed.insert(key) {
+            continue;
+        }
+        if let Some(record) =
+            subdir_probed_map_record(&path, rel_name, records.len(), Some(assets))
+        {
+            records.push(record);
+        }
+    }
+}
+
+fn collect_probed_maps_recursive(
+    dir: &Path,
+    rel_prefix: &str,
+    depth: usize,
+    maps_folder: Option<&Path>,
+    out: &mut Vec<(PathBuf, String)>,
+) {
+    if out.len() >= MAX_SUBDIR_PROBE_MAPS {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut children: Vec<(PathBuf, String)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().to_str()?.to_owned();
+            Some((entry.path(), name))
+        })
+        .collect();
+    children.sort_by(|a, b| a.1.to_ascii_lowercase().cmp(&b.1.to_ascii_lowercase()));
+
+    for (path, name) in children {
+        if out.len() >= MAX_SUBDIR_PROBE_MAPS {
+            break;
+        }
+        if maps_folder.is_some_and(|m| m == path.as_path()) {
+            continue;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        let rel = format!("{rel_prefix}/{name}");
+        if meta.file_type().is_dir() {
+            if depth < MAX_SUBDIR_PROBE_DEPTH {
+                collect_probed_maps_recursive(&path, &rel, depth + 1, maps_folder, out);
+            }
+        } else if meta.file_type().is_file() {
+            let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+                continue;
+            };
+            if crate::map::source::CUSTOM_MAP_EXTENSIONS
+                .iter()
+                .any(|known| ext.eq_ignore_ascii_case(known))
+            {
+                out.push((path, rel));
+            }
+        }
+    }
+}
+
+fn subdir_probed_map_record(
+    path: &Path,
+    file_name: String,
+    ordinal: usize,
+    assets: Option<&AssetManager>,
+) -> Option<SkirmishScenarioRecord> {
+    let mpr = path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("mpr"));
+    let ini = match assets.filter(|_| mpr) {
+        Some(assets) => crate::map::source::read_effective_loose_map_ini(path, assets)?,
+        None => read_map_ini_for_metadata(path)?,
+    };
+    let basic = ini.section("Basic")?;
+    if ini.section("Map").is_none() || !basic.read_bool("MultiplayerOnly", true) {
+        return None;
+    }
+    let record = SkirmishScenarioRecord::concrete_from_ini(
+        ordinal,
+        SkirmishScenarioSource::LooseMap(file_name.clone()),
+        &file_name,
+        &ini,
+    );
+    if record.multiplayer_start_waypoints.len() < 2 || record.player_capacity < 2 {
+        return None;
+    }
+    Some(record)
 }
 
 /// The Choose Map row of a loose multiplayer map, from its own `[Basic]`;
@@ -550,7 +712,11 @@ pub fn official_duel_pkt_maps(
     mode: &crate::skirmish_modes::SkirmishGameMode,
     csf: Option<&CsfFile>,
 ) -> Vec<(String, String)> {
-    if assets.client_install().is_some() || crate::util::ra2_launch::enabled() {
+    if assets
+        .client_install()
+        .is_some_and(|client| client.skirmish_authoritative())
+        || crate::util::ra2_launch::enabled()
+    {
         return Vec::new();
     }
     let Some(pkt) = assets
@@ -1035,6 +1201,60 @@ mod tests {
         assert!(
             assets.get_ref("ALL01T.MAP").is_none(),
             "MISSIONS.YRO must stay excluded"
+        );
+    }
+
+    #[test]
+    fn generic_maps_subdir_probe_discovers_multiplayer_maps_and_filters_campaigns() {
+        let dir = crate::assets::asset_manager::test_support::TestDirectory::new("maps-subdir-probe");
+        let pack_std = dir.path().join("MapsPack").join("Standard");
+        let pack_camp = dir.path().join("MapsPack").join("Campaign");
+        std::fs::create_dir_all(&pack_std).unwrap();
+        std::fs::create_dir_all(&pack_camp).unwrap();
+
+        std::fs::write(
+            pack_std.join("Arena.map"),
+            "[Basic]\nName=Arena\nGameMode=Standard\nMultiplayerOnly=1\n\
+             [Map]\nSize=0,0,50,50\n[Waypoints]\n0=100\n1=200\n",
+        )
+        .unwrap();
+        std::fs::write(
+            pack_camp.join("Mission01.map"),
+            "[Basic]\nName=Mission 01\nGameMode=Standard\nMultiplayerOnly=0\n\
+             [Map]\nSize=0,0,50,50\n[Waypoints]\n0=100\n1=200\n",
+        )
+        .unwrap();
+        std::fs::write(
+            pack_std.join("NoStarts.map"),
+            "[Basic]\nName=No Starts\nGameMode=Standard\nMultiplayerOnly=1\n\
+             [Map]\nSize=0,0,50,50\n",
+        )
+        .unwrap();
+
+        let assets = AssetManager::from_loose_root_for_test(dir.path());
+        let mut records = Vec::new();
+        append_loose_map_records(&mut records, &[dir.path()], None, &assets).unwrap();
+
+        let names: Vec<&str> = records.iter().map(|r| r.file_name.as_str()).collect();
+        assert_eq!(names, vec!["MapsPack/Standard/Arena.map"]);
+        assert_eq!(records[0].player_capacity, 2);
+
+        let standard_mode = crate::skirmish_modes::SkirmishGameMode {
+            id: 1,
+            class: crate::skirmish_modes::MpModeClass::Battle,
+            ui_name_key: "GUI:Battle".into(),
+            tooltip_key: "STT:ModeBattle".into(),
+            override_file: "MPBattleMD.ini".into(),
+            map_filter: "standard".into(),
+            random_maps_allowed: true,
+            allies_allowed: true,
+            must_ally: false,
+            wonline_tournament_allowed: true,
+            wonline_clan_tournament_allowed: true,
+        };
+        assert!(
+            crate::map::skirmish_scenarios::record_matches_mode(&records[0], &standard_mode),
+            "GameMode=Standard should match standard filter case-insensitively"
         );
     }
 }

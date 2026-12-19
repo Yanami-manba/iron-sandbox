@@ -127,3 +127,26 @@ fn drop_pod_ai_targets_a_cell_in_a_zone_around_its_base() {
         (2..=6).contains(&cell.0.abs_diff(16).max(cell.1.abs_diff(16)))
     }));
 }
+
+#[test]
+fn drop_pod_negative_count_makes_zero_attempts_without_wrapping() {
+    let _ares = crate::rules::ares_switch::read_ares_way(true);
+    let rules = rules("[Drop]\nDropPod.Minimum=-715827883\nDropPod.Maximum=-715827883\n");
+    let mut sim = world(&rules);
+    let russians = sim.interner.get("Russians").unwrap();
+    let sw = charge(&mut sim, &rules, "Russians");
+    let launched = sim.fire_super_weapon(
+        &rules,
+        russians,
+        sw,
+        (16, 16),
+        None,
+        &mut FrameEffects::default(),
+        false,
+    );
+    assert!(launched, "negative drop pod count must terminate cleanly");
+    assert!(
+        pods(&sim, "Russians").is_empty(),
+        "negative drop pod count must drop zero pods without wrapping into billions of attempts"
+    );
+}

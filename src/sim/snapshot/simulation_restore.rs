@@ -311,7 +311,7 @@ impl Simulation {
         let seen_logic = self
             .substrate
             .validate_restored_counters_and_logic(index.highest_id, &identities)?;
-        let pending_delete_ids = self
+        let mut pending_delete_ids = self
             .substrate
             .pending_delete
             .object_tickets()
@@ -387,6 +387,7 @@ impl Simulation {
         self.terrain_objects
             .validate_membership()
             .map_err(|reason| SnapshotRestoreError::InvalidCellMembership { reason })?;
+        let mut orphaned_terminal_terrain_ids = Vec::new();
         for terrain in self.terrain_objects.objects().values() {
             let in_logic = seen_logic.contains(&terrain.stable_id());
             let pending_delete = pending_delete_ids.contains(&terrain.stable_id());
@@ -406,11 +407,24 @@ impl Simulation {
             // TerrainCtor71BC34 skips Unlimbo without scheduling deletion;
             // ObjectUnInit5F6625, rather than Limbo, clears Alive.
             if !terrain.object_alive() && !pending_delete {
-                return Err(SnapshotRestoreError::MissingDeferredDeleteIdentity {
-                    registry: "TerrainObjectStore",
-                    object_id: terrain.stable_id(),
-                });
+                orphaned_terminal_terrain_ids.push(terrain.stable_id());
             }
+        }
+        if !orphaned_terminal_terrain_ids.is_empty() {
+            // Heal legacy saves created before `trainer_clear_ruins_under_footprint`
+            // switched to `retire_non_entity_object`: bulldozed terrain objects
+            // became terminal (`!object_alive()`) without entering `PendingDeleteList`.
+            // Re-queue deterministically so existing saves load cleanly and drain next tick.
+            orphaned_terminal_terrain_ids.sort_unstable();
+            let count = orphaned_terminal_terrain_ids.len();
+            let first_id = orphaned_terminal_terrain_ids[0];
+            for object_id in orphaned_terminal_terrain_ids {
+                self.substrate.pending_delete.queue_object(object_id);
+                pending_delete_ids.insert(object_id);
+            }
+            log::warn!(
+                "Snapshot restore healed {count} legacy orphaned terminal TerrainObjectStore object(s) (first id={first_id}) by queueing PendingDeleteList"
+            );
         }
         for (&object_id, _) in self.projectiles.iter() {
             let in_logic = seen_logic.contains(&object_id);
@@ -935,4 +949,77 @@ fn rebuild_native_tiberium_queues_after_snapshot_load(
             native_rect,
         )?,
     )
+}
+
+#[cfg(test)]
+mod terrain_orphan_heal_tests {
+    use super::*;
+    use crate::rules::ini_parser::IniFile;
+    use crate::rules::ruleset::RuleSet;
+    use crate::rules::terrain_object_type::TerrainObjectType;
+    use crate::sim::terrain_object::TerrainObjectState;
+    use crate::sim::world::{FrameEffects, UninitContext};
+
+    fn insert_test_terrain(sim: &mut Simulation, cell: (u16, u16)) -> u64 {
+        let tid = sim.substrate.allocate_stable_id();
+        let type_ref = sim.interner.intern("TREE01");
+        let ini = IniFile::from_str("[TREE01]\nStrength=200\n");
+        let tt = TerrainObjectType::from_ini_section("TREE01", ini.section("TREE01").unwrap());
+        let terrain = TerrainObjectState::new(tid, type_ref, cell, &tt, false, None);
+        sim.terrain_objects.insert_constructed(terrain, false);
+        sim.terrain_objects.add_to_cell(tid, cell);
+        tid
+    }
+
+    #[test]
+    fn heals_legacy_orphaned_terminal_terrain_object_on_restore() {
+        let mut sim = Simulation::new();
+        let rules = RuleSet::from_ini(&IniFile::from_str("")).unwrap();
+        let tid = insert_test_terrain(&mut sim, (10, 10));
+
+        // Reproduce the exact legacy save state: terminal (!object_alive) terrain
+        // object absent from PendingDeleteList.
+        let _ = sim.terrain_objects.uninit(
+            tid,
+            &mut sim.substrate.raw_cell_occupation,
+            sim.map.resolved_terrain.as_mut(),
+            &[(0, 0)],
+        );
+        assert!(
+            !sim.terrain_objects.get(tid).unwrap().object_alive(),
+            "test setup must produce a terminal terrain object"
+        );
+        assert!(!sim.substrate.pending_delete.contains_object(&tid));
+
+        sim.restore_after_snapshot_load()
+            .expect("legacy orphaned terminal terrain object must heal cleanly on restore");
+        assert!(
+            sim.substrate.pending_delete.contains_object(&tid),
+            "healed terminal terrain object must be queued on PendingDeleteList"
+        );
+
+        let mut effects = FrameEffects::empty();
+        sim.process_pending_delete_with(&rules, &mut effects, 1, false);
+        assert!(
+            sim.terrain_objects.get(tid).is_none(),
+            "healed terrain object must drain cleanly on the next pending-delete pass"
+        );
+    }
+
+    #[test]
+    fn retire_non_entity_object_terrain_round_trips_snapshot_restore() {
+        let mut sim = Simulation::new();
+        let rules = RuleSet::from_ini(&IniFile::from_str("")).unwrap();
+        let tid = insert_test_terrain(&mut sim, (12, 12));
+
+        let mut effects = FrameEffects::empty();
+        let ctx = UninitContext::new(&rules).with_effects(&mut effects);
+        assert!(sim.retire_non_entity_object(tid, ctx));
+        assert!(sim.substrate.pending_delete.contains_object(&tid));
+
+        sim.restore_after_snapshot_load()
+            .expect("properly retired terrain object must pass snapshot restore");
+        sim.process_pending_delete_with(&rules, &mut effects, 1, false);
+        assert!(sim.terrain_objects.get(tid).is_none());
+    }
 }

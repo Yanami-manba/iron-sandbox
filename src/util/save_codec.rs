@@ -927,7 +927,7 @@ impl<'de> de::SeqAccess<'de> for Elements<'_, 'de, '_> {
     }
 
     fn size_hint(&self) -> Option<usize> {
-        Some(self.remaining)
+        Some(self.remaining.min(self.de.input.len()))
     }
 }
 
@@ -950,7 +950,7 @@ impl<'de> de::MapAccess<'de> for Elements<'_, 'de, '_> {
     }
 
     fn size_hint(&self) -> Option<usize> {
-        Some(self.remaining)
+        Some(self.remaining.min(self.de.input.len()))
     }
 }
 

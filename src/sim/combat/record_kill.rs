@@ -1,3 +1,4 @@
+// Modified for IronSandbox (2026-12-17) — GPLv3-only
 //! `TechnoClass::Record_The_Kill @ 0x00702D40`: the kill's experience award
 //! and its score and House statistics. The world owner runs its synchronous
 //! concrete-class and base Tag prefixes before the arithmetic/accounting continuation.
@@ -706,6 +707,9 @@ impl crate::sim::world::Simulation {
             rules,
             gained.as_mut(),
         );
+        if matches!(callback, KillCallback::Terminal) {
+            self.trainer_record_overcap_kill_xp(victim_id, source, victim_cost, rules);
+        }
         // The commanders that see the death as itself are found now; inside
         // the object pass, which of them have it in sight is asked at its
         // end (`vera_commander::KillWitnesses`), where a commander's object

@@ -209,7 +209,10 @@ impl ResolvedTerrainGrid {
         }
         for &(_, _, index, slope) in &stamped {
             let prototype = catalog.prototype(slope).expect("stamped slope has a tile");
+            let old_land = self.cells[index].land_type;
             recalc_dynamic_tile_attributes(&mut self.cells[index], prototype);
+            let new_land = self.cells[index].land_type;
+            self.adjust_water_count(old_land, new_land);
             self.radar_color_valid[index] = true;
             self.damaged_radar_metadata[index] = None;
         }

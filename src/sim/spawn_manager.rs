@@ -1,3 +1,4 @@
+// Modified for IronSandbox (2026-12-17) — GPLv3-only
 //! `SpawnManagerClass` — the sub-unit pool carried by V3 Launcher,
 //! Dreadnought, Boomer, Aircraft Carrier and Destroyer.
 //!
@@ -812,6 +813,46 @@ trait SpawnQuery: SpawnPool {
     fn child_health(&self, child: u64) -> i32;
     /// The child is on the kamikaze tracker (`+0x6CA`).
     fn child_tracked(&self, child: u64) -> bool;
+    /// Offline trainer `spawn_regen_mult` for the owner (`0=1x, 1=2x, 2=4x, 3=8x, 4=instant`).
+    fn trainer_regen_mode(&self) -> u8 {
+        0
+    }
+    /// Whether EMP/spawn timer pause guard is active (always enabled by default).
+    fn sandbox_emp_guard(&self) -> bool {
+        true
+    }
+}
+
+fn scale_spawn_duration(duration: i32, regen_mode: u8) -> i32 {
+    if duration <= 0 {
+        return duration;
+    }
+    match regen_mode {
+        1 => (duration / 2).max(1),
+        2 => (duration / 4).max(1),
+        3 => (duration / 8).max(1),
+        4 => 0,
+        _ => duration,
+    }
+}
+
+fn spawn_timer_ready(timer: CdTimer, frame: i32, regen_mode: u8) -> bool {
+    // A held timer (`-1` start) keeps its frozen remainder: trainer scaling
+    // must not shorten it (the scaled arms below would read the `-1`
+    // anchor as a long-elapsed start, and instant mode would ignore it).
+    // Native expiry still applies, so a never-started `(-1, 0)` slot timer
+    // stays ready exactly as `CdTimer::expired` answers.
+    if timer.is_paused() {
+        return timer.expired(frame);
+    }
+    if regen_mode == 0 {
+        return timer.expired(frame);
+    }
+    if regen_mode == 4 {
+        return true;
+    }
+    let scaled = scale_spawn_duration(timer.duration(), regen_mode);
+    frame.wrapping_sub(timer.start_frame()) >= scaled
 }
 
 /// What a slot's fill ([`fill_slot`]), case 7's and the constructor's
@@ -866,6 +907,11 @@ trait SpawnHost: SpawnQuery + SpawnFill {
     fn child_cell(&self, child: u64) -> (i32, i32);
     /// The child's Location Z less the owner's (`+0xA4`, `0x006B77F7`).
     fn child_height_over_owner(&self, child: u64) -> i32;
+    /// Whether `child` is still in Limbo (e.g. failed launch Unlimbo at map edge)
+    /// so `ComingHome` recovers the slot immediately instead of deadlocking.
+    fn child_in_limbo(&self, _child: u64) -> bool {
+        false
+    }
     /// Case 0's launch (`0x006B73FC..0x006B7505`): GetFLH with the owner's
     /// CurrentBurstIndex (`+0x3B8`), which a burst launch sets to the slot's
     /// parity first, then the child's Unlimbo (vt+0xD8) at that coordinate
@@ -897,7 +943,24 @@ trait SpawnHost: SpawnQuery + SpawnFill {
 /// `SpawnManagerClass::AI @ 0x006B7230`.
 fn ai(host: &mut impl SpawnHost) {
     let frame = host.frame();
-    if !host.manager_ref().update_timer.expired(frame) {
+    // An AI gate held with time left (Ares EMPulse::updateSpawnManager
+    // pauses it) holds the whole pass, the trainer's instant refill
+    // included. A gate held at 0 is indistinguishable from a never-started
+    // `(-1, 0)` timer, which native expiry admits; the EMP'd owner is
+    // refused by `spawn_manager_ai` instead.
+    let update_timer = host.manager_ref().update_timer;
+    if update_timer.is_paused() && !update_timer.expired(frame) {
+        return;
+    }
+    let regen_mode = host.trainer_regen_mode();
+    let instant_pending = regen_mode == 4
+        && host.manager_ref().slots.iter().any(|s| {
+            matches!(
+                s.state,
+                SpawnSlotState::Regenerating | SpawnSlotState::Reloading
+            )
+        });
+    if !instant_pending && !host.manager_ref().update_timer.expired(frame) {
         return;
     }
     host.manager().update_timer = CdTimer::started(frame, UPDATE_PERIOD_FRAMES);
@@ -915,10 +978,11 @@ fn visit_slot(host: &mut impl SpawnHost, index: usize, frame: i32) {
     // The slot as the visit read it: the arms below write the live slot
     // through `host`, and their callbacks (launch, recall, pointer expiry)
     // write it too.
+    let regen_mode = host.trainer_regen_mode();
     let slot = host.manager_ref().slots[index];
     let Some(child) = slot.spawn else {
         // Only a regenerating node is without a unit.
-        if slot.state == Regenerating && slot.timer.expired(frame) {
+        if slot.state == Regenerating && spawn_timer_ready(slot.timer, frame, regen_mode) {
             fill_slot(host, index);
         }
         return;
@@ -969,8 +1033,9 @@ fn visit_slot(host: &mut impl SpawnHost, index: usize, frame: i32) {
                     host.assign_target(child, Some(target));
                     host.queue_mission(child, MissionType::Attack);
                 }
-                None if host.child_cell(child) == host.owner_cell()
-                    && host.child_height_over_owner(child) < DOCK_HEIGHT_EPSILON_LEPTONS =>
+                None if host.child_in_limbo(child)
+                    || (host.child_cell(child) == host.owner_cell()
+                        && host.child_height_over_owner(child) < DOCK_HEIGHT_EPSILON_LEPTONS) =>
                 {
                     host.limbo(child);
                     let manager = host.manager();
@@ -983,13 +1048,13 @@ fn visit_slot(host: &mut impl SpawnHost, index: usize, frame: i32) {
             }
         }
         Reloading => {
-            if slot.timer.expired(frame) {
+            if spawn_timer_ready(slot.timer, frame, regen_mode) {
                 host.manager().slots[index].state = ReadyDocked;
                 host.refill(child);
             }
         }
         Regenerating => {
-            if slot.timer.expired(frame) {
+            if spawn_timer_ready(slot.timer, frame, regen_mode) {
                 fill_slot(host, index);
             }
         }
@@ -1001,7 +1066,11 @@ fn visit_slot(host: &mut impl SpawnHost, index: usize, frame: i32) {
 fn launch_slot(host: &mut impl SpawnHost, index: usize, child: u64, frame: i32) {
     let manager = host.manager_ref();
     let missile = manager.slots[index].is_missile_spawn;
+    // A SpawnTimer held with time left reads as unexpired; one held at 0 is
+    // the never-started `(-1, 0)` shape native expiry admits, and an EMP'd
+    // owner never reaches this pass (`spawn_manager_ai`).
     if manager.current_target.is_none()
+        || (host.sandbox_emp_guard() && manager.spawn_timer.is_paused() && manager.spawn_timer.duration() > 0)
         || !manager.spawn_timer.expired(frame)
         || manager.mode == SpawnManagerMode::Returning
     {
@@ -1375,6 +1444,18 @@ pub(crate) fn spawn_manager_ai(
     owner_id: u64,
     frame_effects: &mut FrameEffects<'_>,
 ) {
+    // Ares EMPulse::updateSpawnManager holds both manager timers while the
+    // owner is under EMP (`Techno+0x504 > 0`); a timer held at 0 would read
+    // as expired and the pass would restart it, so an EMP'd owner runs no
+    // pass at all. PointerExpired / kill paths do not come through here.
+    if sim
+        .substrate
+        .entities
+        .get(owner_id)
+        .is_some_and(|entity| entity.emp_remaining() > 0)
+    {
+        return;
+    }
     if let Some(mut host) = WorldSpawn::new(
         sim,
         owner_id,
@@ -1624,6 +1705,29 @@ impl SpawnQuery for WorldSpawn<'_, '_> {
     fn child_tracked(&self, child: u64) -> bool {
         self.sim.kamikaze.contains(child)
     }
+
+    fn trainer_regen_mode(&self) -> u8 {
+        let Some(owner) = self
+            .sim
+            .substrate
+            .entities
+            .get(self.owner_id)
+            .map(|e| e.owner())
+        else {
+            return 0;
+        };
+        crate::sim::cheats::debug_flags_for(
+            &self.sim.session,
+            &self.sim.debug_tools,
+            &self.sim.houses,
+            owner,
+        )
+        .spawn_regen_mult
+    }
+
+    fn sandbox_emp_guard(&self) -> bool {
+        true
+    }
 }
 
 impl SpawnFill for WorldSpawn<'_, '_> {
@@ -1820,6 +1924,14 @@ impl SpawnHost for WorldSpawn<'_, '_> {
         location_z(child)
             .zip(location_z(self.owner_id))
             .map_or(0, |(child, owner)| child.wrapping_sub(owner))
+    }
+
+    fn child_in_limbo(&self, child: u64) -> bool {
+        self.sim
+            .substrate
+            .entities
+            .get(child)
+            .is_some_and(|e| e.lifecycle.in_limbo())
     }
 
     fn launch(&mut self, child: u64, burst_parity: Option<i32>) {
@@ -2058,8 +2170,27 @@ impl SpawnHost for WorldSpawn<'_, '_> {
     }
 
     fn push(&mut self, child: u64, target: Option<TargetKind>) {
+        let is_missile = self.child_missile_spawn(child);
         self.sim
             .kamikaze_push(child, target, self.context.rules(), self.context.effects());
+        // `foot_crash` returns false without killing the child if it happens to be at
+        // ground height (`current_fly_height <= 0`, e.g., a landed/ground-level drone).
+        // Destroy or uninit non-missile orphans immediately so they never pile up forever.
+        if !is_missile
+            && self.sim.substrate.entities.get(child).is_some_and(|e| {
+                e.lifecycle.object_alive()
+                    && !e.lifecycle.in_limbo()
+                    && !e.death.is_dying()
+                    && !e.crash.is_crashing()
+            })
+        {
+            self.destroy_spawn_child(child);
+            if self.sim.substrate.entities.get(child).is_some_and(|e| {
+                e.lifecycle.object_alive() && !e.lifecycle.in_limbo() && !e.death.is_dying()
+            }) {
+                self.uninit(child);
+            }
+        }
     }
 
     fn restart_kamikaze(&mut self) {
@@ -2439,4 +2570,241 @@ fn cmisl_pool(
     interner
         .resolve(spawn_type)
         .eq_ignore_ascii_case(&rules.missile_spawn.cmisl.type_name)
+}
+
+#[cfg(all(test, tests_sim_p_s))]
+mod regen_scaling_tests {
+    use super::*;
+    use crate::sim::intern::test_intern;
+
+    struct MockSpawnHost {
+        frame: i32,
+        regen_mode: u8,
+        manager: SpawnManagerState,
+        next_child: u64,
+        refilled: u32,
+    }
+
+    impl MockSpawnHost {
+        fn new(regen_rate: u32, reload_rate: u32, regen_mode: u8) -> Self {
+            let mut manager = SpawnManagerState {
+                spawn_type: test_intern("HORNET"),
+                missile_family: None,
+                regen_rate,
+                reload_rate,
+                kamikaze_wait_frames: 0,
+                spawn_timer: CdTimer::default(),
+                update_timer: CdTimer::default(),
+                current_target: None,
+                queued_target: None,
+                mode: SpawnManagerMode::Idle,
+                slots: vec![SpawnSlot {
+                    spawn: Some(100),
+                    state: SpawnSlotState::Attacking,
+                    timer: CdTimer::default(),
+                    is_missile_spawn: false,
+                }],
+            };
+            manager.update_timer = CdTimer::started(0, 0);
+            Self {
+                frame: 10,
+                regen_mode,
+                manager,
+                next_child: 200,
+                refilled: 0,
+            }
+        }
+    }
+
+    impl SpawnPool for MockSpawnHost {
+        fn manager(&mut self) -> &mut SpawnManagerState {
+            &mut self.manager
+        }
+        fn manager_ref(&self) -> &SpawnManagerState {
+            &self.manager
+        }
+    }
+
+    impl SpawnQuery for MockSpawnHost {
+        fn frame(&self) -> i32 {
+            self.frame
+        }
+        fn is_owner(&self, _id: u64) -> bool {
+            false
+        }
+        fn child_health(&self, _child: u64) -> i32 {
+            0
+        }
+        fn child_tracked(&self, _child: u64) -> bool {
+            false
+        }
+        fn trainer_regen_mode(&self) -> u8 {
+            self.regen_mode
+        }
+        fn sandbox_emp_guard(&self) -> bool {
+            true
+        }
+    }
+
+    impl SpawnFill for MockSpawnHost {
+        fn pool_is_spawn_missile(&self) -> bool {
+            false
+        }
+        fn create_child(&mut self) -> Option<u64> {
+            let id = self.next_child;
+            self.next_child += 1;
+            Some(id)
+        }
+        fn limbo(&mut self, _child: u64) {}
+        fn adopt(&mut self, _child: u64) {}
+    }
+
+    impl SpawnHost for MockSpawnHost {
+        fn pool_is_cmisl(&self) -> bool {
+            false
+        }
+        fn owner_is_moving(&mut self) -> bool {
+            false
+        }
+        fn owner_is_moving_now(&mut self) -> bool {
+            false
+        }
+        fn owner_locomotor_swap(&self) -> bool {
+            false
+        }
+        fn owner_missile_spawn(&self) -> bool {
+            false
+        }
+        fn owner_weapon_burst(&self) -> Option<i32> {
+            None
+        }
+        fn owner_health(&self) -> i32 {
+            100
+        }
+        fn owner_is_alive(&self) -> bool {
+            true
+        }
+        fn owner_cell(&self) -> (i32, i32) {
+            (5, 5)
+        }
+        fn can_fire_at(&mut self, _target: TargetKind) -> bool {
+            true
+        }
+        fn child_ammo(&self, _child: u64) -> i32 {
+            0
+        }
+        fn child_missile_spawn(&self, _child: u64) -> bool {
+            false
+        }
+        fn child_cell(&self, _child: u64) -> (i32, i32) {
+            (5, 5)
+        }
+        fn child_height_over_owner(&self, _child: u64) -> i32 {
+            0
+        }
+        fn launch(&mut self, _child: u64, _burst_parity: Option<i32>) {}
+        fn takeoff_anim(&mut self, _child: u64) {}
+        fn reset_owner_burst(&mut self) {}
+        fn set_destination(&mut self, _child: u64, _destination: SpawnDestination) {}
+        fn assign_target(&mut self, _child: u64, _target: Option<TargetKind>) {}
+        fn queue_mission(&mut self, _child: u64, _mission: MissionType) {}
+        fn refill(&mut self, _child: u64) {
+            self.refilled += 1;
+        }
+        fn uninit(&mut self, _child: u64) {}
+        fn push(&mut self, _child: u64, _target: Option<TargetKind>) {}
+        fn restart_kamikaze(&mut self) {}
+        fn kamikaze_remove(&mut self, _child: u64) {}
+    }
+
+    #[test]
+    fn regen_timer_scales_exactly_once_for_each_tier() {
+        for (mode, expected_wait) in [(0u8, 160i32), (1, 80), (2, 40), (3, 20), (4, 0)] {
+            let mut host = MockSpawnHost::new(160, 80, mode);
+            pointer_expired(&mut host, 100);
+            let slot = host.manager.slots[0];
+            assert_eq!(slot.state, SpawnSlotState::Regenerating);
+            // Timer stores the unscaled duration so scaling happens once in spawn_timer_ready.
+            assert_eq!(slot.timer.duration(), 160);
+            if expected_wait > 0 {
+                assert!(
+                    !spawn_timer_ready(slot.timer, 10 + expected_wait - 1, mode),
+                    "mode {mode} must not finish early at {}",
+                    expected_wait - 1
+                );
+            }
+            assert!(
+                spawn_timer_ready(slot.timer, 10 + expected_wait, mode),
+                "mode {mode} must finish at {expected_wait}"
+            );
+        }
+    }
+
+    #[test]
+    fn regen_live_tier_change_applies_immediately_without_double_scaling() {
+        let mut host = MockSpawnHost::new(160, 80, 0);
+        pointer_expired(&mut host, 100);
+        assert_eq!(host.manager.slots[0].timer.duration(), 160);
+
+        // At +45 frames: not ready at 1x or 2x, immediately ready when switched live to 4x.
+        host.frame = 55;
+        assert!(!spawn_timer_ready(host.manager.slots[0].timer, host.frame, 0));
+        assert!(!spawn_timer_ready(host.manager.slots[0].timer, host.frame, 1));
+        assert!(spawn_timer_ready(host.manager.slots[0].timer, host.frame, 2));
+
+        // Switching to 4x lets visit_slot refill immediately.
+        host.regen_mode = 2;
+        let frame = host.frame;
+        visit_slot(&mut host, 0, frame);
+        assert_eq!(host.manager.slots[0].state, SpawnSlotState::ReadyDocked);
+        assert!(host.manager.slots[0].spawn.is_some());
+    }
+
+    #[test]
+    fn reload_timer_scales_exactly_once() {
+        let mut host = MockSpawnHost::new(160, 80, 1);
+        host.manager.slots[0].state = SpawnSlotState::ComingHome;
+        visit_slot(&mut host, 0, 10);
+        let slot = host.manager.slots[0];
+        assert_eq!(slot.state, SpawnSlotState::Reloading);
+        // Stored duration is unscaled (80), so 2x mode takes 40 frames (not 20).
+        assert_eq!(slot.timer.duration(), 80);
+        assert!(!spawn_timer_ready(slot.timer, 10 + 39, 1));
+        assert!(spawn_timer_ready(slot.timer, 10 + 40, 1));
+    }
+
+    #[test]
+    fn held_slot_timer_is_never_shortened_by_trainer_regen() {
+        let mut held = CdTimer::started(10, 160);
+        held.pause(50);
+        assert!(held.is_paused());
+        for mode in 0u8..=4 {
+            assert!(
+                !spawn_timer_ready(held, 10_000, mode),
+                "mode {mode} must not finish a held timer"
+            );
+        }
+        // The never-started (-1, 0) shape keeps native expiry.
+        for mode in 0u8..=4 {
+            assert!(spawn_timer_ready(CdTimer::default(), 10_000, mode));
+        }
+    }
+
+    #[test]
+    fn held_update_timer_blocks_instant_refill_pass() {
+        let mut host = MockSpawnHost::new(160, 80, 4);
+        pointer_expired(&mut host, 100);
+        assert_eq!(host.manager.slots[0].state, SpawnSlotState::Regenerating);
+        let mut gate = CdTimer::started(host.frame, 30);
+        gate.pause(host.frame + 10);
+        host.manager.update_timer = gate;
+        host.frame += 50;
+        ai(&mut host);
+        assert_eq!(host.manager.slots[0].state, SpawnSlotState::Regenerating);
+        assert_eq!(host.manager.update_timer, gate, "a held gate stays held");
+        // Resumed, the instant pass refills at once.
+        host.manager.update_timer.resume(host.frame);
+        ai(&mut host);
+        assert_eq!(host.manager.slots[0].state, SpawnSlotState::ReadyDocked);
+    }
 }

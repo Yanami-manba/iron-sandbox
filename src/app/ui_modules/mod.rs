@@ -841,7 +841,9 @@ fn storage_root(config: &Config) -> PathBuf {
     config
         .game_config()
         .map(|config| config.paths.wasm_storage_dir())
-        .unwrap_or_else(|| PathBuf::from("wasm-storage"))
+        .unwrap_or_else(|| {
+            crate::util::config::active_settings_dir_for_runtime().join("wasm-storage")
+        })
 }
 
 /// Takes the simulation's client outbox at a frame's tail and keeps it for

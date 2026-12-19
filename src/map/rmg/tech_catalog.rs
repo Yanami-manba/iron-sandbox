@@ -100,7 +100,10 @@ pub fn resolve_vera_urban(
             continue;
         };
         let upper = id.to_ascii_uppercase();
-        if excluded.contains(&upper.as_str()) {
+        if excluded.contains(&upper.as_str())
+            || object.bridge_repair_hut
+            || (object.insignificant && object.tech_level < 0)
+        {
             continue;
         }
         if surveyed_props.contains(&upper.as_str()) {
@@ -810,5 +813,52 @@ mod tests {
                 assert!(surveyed.contains(&name), "{theater}: {name}");
             }
         }
+    }
+
+    #[test]
+    fn urban_catalog_excludes_bridge_repair_huts_and_negative_tech_insignificant_props() {
+        let rules_ini = "\
+[BuildingTypes]
+0=CALA04
+1=CABHUT
+2=CATR01
+3=CAFAKE01
+[CALA04]
+Name=LA Apartments
+[CABHUT]
+Name=Bridge Repair Hut
+BridgeRepairHut=yes
+Insignificant=yes
+TechLevel=-1
+[CATR01]
+Name=Traffic Light
+Insignificant=yes
+TechLevel=-1
+[CAFAKE01]
+Name=Map Helper Marker
+Insignificant=yes
+TechLevel=-1
+";
+        let art = IniFile::from_str(
+            "[CALA04]\nFoundation=4x4\nNewTheater=yes\n\
+             [CABHUT]\nFoundation=2x2\nNewTheater=yes\n\
+             [CATR01]\nFoundation=1x1\nNewTheater=yes\n\
+             [CAFAKE01]\nFoundation=2x2\nNewTheater=yes\n",
+        );
+        let mut rules = RuleSet::from_ini(&IniFile::from_str(rules_ini)).unwrap();
+        rules.install_art_fixture(crate::rules::art_data::ArtRegistry::from_ini(&art));
+        let catalog = resolve_vera_urban(
+            &rules,
+            &art,
+            &[],
+            &crate::map::rmg::extras::ExtrasSettings::default(),
+            "tem",
+            "TEMPERATE",
+            0,
+            |_| true,
+        );
+        assert_eq!(names(&catalog.structures), ["CALA04"]);
+        assert!(!names(&catalog.props).contains(&"CABHUT"));
+        assert!(!names(&catalog.props).contains(&"CATR01"));
     }
 }

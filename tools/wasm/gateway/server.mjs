@@ -348,7 +348,7 @@ export function createGateway({
 
 export function gatewayOptionsFromEnv(env) {
   return {
-    lobby: env.VERA_LOBBY_URL ?? 'https://lobby.vera20k.org',
+    lobby: env.VERA_LOBBY_URL ?? '',
     relays: (env.VERA_RELAYS ?? '').split(',').map(relay => relay.trim()).filter(Boolean),
     legacyRelay: env.VERA_LEGACY_RELAY?.trim() || undefined,
     origins: (env.VERA_WEB_ORIGIN ?? '').split(',').map(origin => origin.trim()).filter(Boolean),

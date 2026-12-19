@@ -94,6 +94,10 @@ pub(crate) fn still_frame<R>(
         && !crate::app::App::house_outcome_wait_pending(&match_state.sim_runtime)
         && !input.tactical_mouse().left_held()
         && !input.tactical_mouse().right_held()
+        && !presentation
+            .atlases()
+            .shroud_buffer()
+            .is_some_and(crate::render::shroud_buffer::ShroudBuffer::has_pending_fog_update)
         && !simulation.is_some_and(|sim| {
             presentation
                 .effects().screen_shake()

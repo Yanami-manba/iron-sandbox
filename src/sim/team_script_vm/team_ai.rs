@@ -1,3 +1,4 @@
+// Modified for IronSandbox (2026-12-17) — GPLv3-only
 //! `TeamClass::AI @ 0x006E9140`: each team's update, and the state it keeps
 //! about its members: `Recalc @ 0x006EA3E0`, `Calc_Center @ 0x006EAEE0`,
 //! `Regroup @ 0x006EB870`, the under-strength retreat (`0x006EA0D0`) and a
@@ -404,6 +405,7 @@ impl SimTeamAi for Simulation {
             }
         }
         self.team_script_vm_mut().vm_mut().sync_action3_cache();
+        apply_doctrine_team_and_aa_pass(self, rules, frame_effects);
     }
 
     /// What the team pass's precompute reads ([`super::parallel_team`]).
@@ -499,7 +501,16 @@ impl SimTeamAi for Simulation {
         let Some(team) = self.team_script_vm().vm().teams.get(&team_id) else {
             return;
         };
-        if team.formed && team.under_strength {
+        let is_dynamic_ai = self.debug_session_context()
+            == crate::sim::cheats::DebugSessionContext::Offline
+            && (crate::sim::cheats::trainer_is_dynamic_ai_house(self.debug_tools(), team.owner)
+                || self
+                    .debug_tools()
+                    .ai_doctrine()
+                    .doctrine_for_house(self.houses(), team.owner)
+                    .is_some());
+        let suppress_under_strength = team.forced_active && is_dynamic_ai;
+        if team.formed && team.under_strength && !suppress_under_strength {
             self.team_under_strength_retreat(team_id, rules, registry, frame_effects);
             prep.invalidate();
         }
@@ -590,12 +601,24 @@ impl SimTeamAi for Simulation {
             self.team_coordinate_move(team_id, rules, registry, frame_effects);
             return;
         }
-        if team.reforming || team.under_strength || warping {
-            let regrouped = self.team_regroup(team_id, rules, frame_effects);
-            if let Some(team) = self.team_script_vm_mut().vm_mut().teams.get_mut(&team_id) {
-                team.reforming = !regrouped;
+        if (team.reforming || (team.under_strength && !suppress_under_strength) || warping)
+            && !(suppress_under_strength && !warping)
+        {
+            // Dynamic AI teams must never be yanked back toward base to regroup.
+            if is_dynamic_ai && !warping {
+                if let Some(team) = self.team_script_vm_mut().vm_mut().teams.get_mut(&team_id) {
+                    team.reforming = false;
+                    for member in &mut team.members {
+                        member.initiated = true;
+                    }
+                }
+            } else {
+                let regrouped = self.team_regroup(team_id, rules, frame_effects);
+                if let Some(team) = self.team_script_vm_mut().vm_mut().teams.get_mut(&team_id) {
+                    team.reforming = !regrouped;
+                }
+                return;
             }
-            return;
         }
         if self.team_step_script_in(team_id, patrol_period, rules, registry, frame_effects) {
             prep.invalidate();
@@ -749,7 +772,30 @@ impl SimTeamAi for Simulation {
         frame_effects: &mut FrameEffects<'_>,
     ) -> bool {
         use crate::sim::mission::MissionType;
-        if !self.team_script_vm().vm().teams.contains_key(&team_id) {
+        let Some(owner) = self
+            .team_script_vm()
+            .vm()
+            .teams
+            .get(&team_id)
+            .map(|team| team.owner)
+        else {
+            return true;
+        };
+        // Suppress regrouping pullback for offline dynamic/doctrine AI teams so
+        // advancing forces are never dragged back to base.
+        if self.debug_session_context() == crate::sim::cheats::DebugSessionContext::Offline
+            && (crate::sim::cheats::trainer_is_dynamic_ai_house(self.debug_tools(), owner)
+                || self
+                    .debug_tools()
+                    .ai_doctrine()
+                    .doctrine_for_house(self.houses(), owner)
+                    .is_some())
+        {
+            if let Some(team) = self.team_script_vm_mut().vm_mut().teams.get_mut(&team_id) {
+                for member in &mut team.members {
+                    member.initiated = true;
+                }
+            }
             return true;
         }
         // The walk reads a copy: a member's join or move can change the list.
@@ -1775,6 +1821,804 @@ impl crate::sim::team_script_vm::TeamScriptVm {
     }
 }
 
+/// Maximum frames a dynamic AI team may remain stuck recruiting/staging inside
+/// its base core before zombie-staging break force-pushes it to the frontline
+/// (7 seconds @ 15 fps).
+pub(crate) const ZOMBIE_TEAM_STAGING_FRAMES: i32 = 105;
+
+/// Radius (cells) around a house's base anchor considered the base core for
+/// zombie team staging detection.
+const ZOMBIE_BASE_CORE_RADIUS_CELLS: i32 = 20;
+
+/// Pure decision helper: whether a dynamic AI team should break out of infinite
+/// recruiting/staging/regrouping and push straight to the frontline.
+pub(crate) fn should_break_zombie_staging(
+    team_age_frames: i32,
+    formed: bool,
+    reforming: bool,
+    under_strength: bool,
+    has_live_members: bool,
+    members_lingering_in_base: bool,
+    has_ground_attack_beacon: bool,
+) -> bool {
+    if !has_live_members {
+        return false;
+    }
+    if has_ground_attack_beacon && (!formed || reforming || under_strength) {
+        return true;
+    }
+    team_age_frames > ZOMBIE_TEAM_STAGING_FRAMES
+        && (!formed || reforming || under_strength || members_lingering_in_base)
+}
+
+/// Deterministically shard a unit or team (`seed`) across all active
+/// [`crate::sim::ai_doctrine::AiBeaconKind::GroundAttack`] beacons so squads
+/// spread across multiple attack lanes instead of clogging one choke point.
+pub(crate) fn pick_sharded_ground_beacon(
+    doctrine: &crate::sim::ai_doctrine::AiDoctrineState,
+    seed: u64,
+) -> Option<crate::sim::ai_doctrine::AiTacticalBeacon> {
+    doctrine.pick_beacon_for_seed(crate::sim::ai_doctrine::AiBeaconKind::GroundAttack, seed)
+}
+
+/// Deterministic small lateral offset (`-2..=2` cells) around a target cell so
+/// pushed units fan out across a battlefront instead of stacking on one cell.
+const fn lateral_spread_offset(seed: u64) -> (i32, i32) {
+    const OFFSETS: [(i32, i32); 9] = [
+        (0, 0),
+        (2, 0),
+        (-2, 0),
+        (0, 2),
+        (0, -2),
+        (2, 2),
+        (-2, 2),
+        (2, -2),
+        (-2, -2),
+    ];
+    OFFSETS[(seed as usize) % OFFSETS.len()]
+}
+
+/// A team destination cell clamped into the playable interior
+/// `[1..=map_w-2] x [1..=map_h-2]` so lateral spread around a beacon or an
+/// enemy on the map edge never targets an off-map cell.
+fn clamped_team_cell(sim: &Simulation, cell: (i32, i32)) -> TeamTarget {
+    let size = sim
+        .resolved_terrain()
+        .map(|terrain| (terrain.width(), terrain.height()));
+    let (x, y) = crate::sim::air_interception::clamp_cell_to_map(cell, size);
+    TeamTarget::Cell {
+        x: i16::try_from(x).unwrap_or(i16::MAX),
+        y: i16::try_from(y).unwrap_or(i16::MAX),
+    }
+}
+
+/// The clamped playable-interior cell coordinates [`clamped_team_cell`] targets.
+fn clamped_cell_coords(sim: &Simulation, cell: (i32, i32)) -> (i32, i32) {
+    let size = sim
+        .resolved_terrain()
+        .map(|terrain| (terrain.width(), terrain.height()));
+    let (x, y) = crate::sim::air_interception::clamp_cell_to_map(cell, size);
+    (i32::from(x), i32::from(y))
+}
+
+/// The movement zone of a team member bound by ground connectivity, or `None`
+/// for members that ignore it (aircraft, jumpjets, `ConsideredAircraft=`,
+/// flyers and amphibious movers).
+fn land_bound_movement_zone(
+    sim: &Simulation,
+    rules: &RuleSet,
+    ent: &GameEntity,
+) -> Option<crate::rules::locomotor_type::MovementZone> {
+    use crate::rules::locomotor_type::MovementZone;
+    if ent.category() == EntityCategory::Aircraft {
+        return None;
+    }
+    let obj = sim.interner().object_type(ent.type_ref(), rules)?;
+    if obj.jumpjet
+        || obj.considered_aircraft
+        || matches!(
+            obj.movement_zone,
+            MovementZone::Fly
+                | MovementZone::Amphibious
+                | MovementZone::AmphibiousCrusher
+                | MovementZone::AmphibiousDestroyer
+        )
+    {
+        return None;
+    }
+    Some(obj.movement_zone)
+}
+
+/// Whether team member `ent` can reach `cell` over ground (`ZoneGrid`
+/// connectivity). Members exempt from ground connectivity always can. A
+/// structure target also accepts a cell of the ring around its foundation.
+fn team_member_can_reach_cell(
+    sim: &Simulation,
+    rules: &RuleSet,
+    ent: &GameEntity,
+    cell: (i32, i32),
+    is_struct: bool,
+) -> bool {
+    use crate::sim::movement::locomotor::MovementLayer;
+    let Some(mz) = land_bound_movement_zone(sim, rules, ent) else {
+        return true;
+    };
+    let Some(zone_grid) = sim.zone_grid() else {
+        return true;
+    };
+    let (map_w, map_h) = sim.resolved_terrain().map_or((i32::MAX, i32::MAX), |t| {
+        (i32::from(t.width()), i32::from(t.height()))
+    });
+    let from = (ent.position.rx(), ent.position.ry());
+    let reaches = |x: i32, y: i32| {
+        if x < map_w
+            && y < map_h
+            && let (Ok(tx), Ok(ty)) = (u16::try_from(x), u16::try_from(y))
+        {
+            zone_grid.can_reach(mz, from, MovementLayer::Ground, (tx, ty), MovementLayer::Ground)
+        } else {
+            false
+        }
+    };
+    if reaches(cell.0, cell.1) {
+        return true;
+    }
+    is_struct
+        && [
+            (-1, 0),
+            (1, 0),
+            (0, -1),
+            (0, 1),
+            (-2, 0),
+            (2, 0),
+            (0, -2),
+            (0, 2),
+            (-2, -2),
+            (2, -2),
+            (-2, 2),
+            (2, 2),
+        ]
+        .into_iter()
+        .any(|(dx, dy)| reaches(cell.0 + dx, cell.1 + dy))
+}
+
+/// Whether `ent`'s type can attack ground targets: some weapon whose
+/// projectile is not anti-air only (`AG=yes`, or no projectile), or a spawner.
+/// Pure AA units (Flak Trooper, Patriot-style launchers) cannot.
+fn team_member_can_attack_ground(sim: &Simulation, rules: &RuleSet, ent: &GameEntity) -> bool {
+    let Some(obj) = sim.interner().object_type(ent.type_ref(), rules) else {
+        return true;
+    };
+    if obj.spawns.is_some() {
+        return true;
+    }
+    let mut saw_weapon = false;
+    let mut can_aa = false;
+    for weapon_id in [obj.primary(), obj.weapon_at(1)].into_iter().flatten() {
+        let Some(weapon) = rules.weapon(weapon_id) else {
+            continue;
+        };
+        saw_weapon = true;
+        match rules.weapon_projectile(weapon) {
+            Some(proj) => {
+                if proj.ag && !proj.aa_only {
+                    return true;
+                }
+                if proj.aa || proj.aa_only {
+                    can_aa = true;
+                }
+            }
+            None => return true,
+        }
+    }
+    // Armed with neither flag set: treat as ground-capable, like the trainer's
+    // AA/AG classifier does.
+    saw_weapon && !can_aa
+}
+
+/// Live team members' ground-connectivity profile: the land-bound members (by
+/// id) and whether any live ground member is exempt from ground connectivity
+/// (jumpjet / amphibious / hover-flyer).
+fn team_ground_reach_profile(
+    sim: &Simulation,
+    rules: &RuleSet,
+    member_ids: &[u64],
+) -> (Vec<u64>, bool) {
+    let mut land_bound = Vec::new();
+    let mut has_exempt = false;
+    for &mid in member_ids {
+        let Some(ent) = sim.entities().get(mid) else {
+            continue;
+        };
+        if !ent.is_alive() || ent.in_limbo() || ent.death.is_dying() {
+            continue;
+        }
+        if !matches!(
+            ent.category(),
+            EntityCategory::Unit | EntityCategory::Infantry
+        ) {
+            continue;
+        }
+        if land_bound_movement_zone(sim, rules, ent).is_some() {
+            land_bound.push(mid);
+        } else {
+            has_exempt = true;
+        }
+    }
+    (land_bound, has_exempt)
+}
+
+/// Whether any of the land-bound members can reach `cell` (or there are none).
+fn any_land_member_reaches(
+    sim: &Simulation,
+    rules: &RuleSet,
+    land_bound: &[u64],
+    cell: (i32, i32),
+    is_struct: bool,
+) -> bool {
+    land_bound.is_empty()
+        || land_bound.iter().any(|&mid| {
+            sim.entities()
+                .get(mid)
+                .is_some_and(|ent| team_member_can_reach_cell(sim, rules, ent, cell, is_struct))
+        })
+}
+
+/// Whether `ent` is a hostile a ground push may target: neither fully cloaked
+/// nor airborne.
+fn is_ground_push_candidate(sim: &Simulation, rules: &RuleSet, ent: &GameEntity) -> bool {
+    if ent.cloak().is_some_and(|c| c.is_fully_cloaked()) {
+        return false;
+    }
+    let Some(obj) = sim.interner().object_type(ent.type_ref(), rules) else {
+        return true;
+    };
+    let fly_height =
+        crate::sim::movement::air_movement::current_fly_height(ent, sim.resolved_terrain());
+    !crate::sim::air_interception::is_airborne_enemy_type(obj, fly_height)
+}
+
+/// Whether `house_id` is passive directly or via a `MultiplayPassive=true`
+/// `ParentCountry=` ancestor (e.g. `ParentCountry=` sub-house inheriting from `Special`).
+fn house_is_passive_or_parent(
+    sim: &Simulation,
+    rules: &RuleSet,
+    house_id: crate::sim::intern::InternedId,
+) -> bool {
+    let interner = sim.interner();
+    sim.houses().get(&house_id).is_some_and(|h| {
+        h.multiplay_passive()
+            || h.country()
+                .is_some_and(|c| rules.country_or_parent_multiplay_passive(interner.resolve(c)))
+            || rules.country_or_parent_multiplay_passive(interner.resolve(h.name()))
+    })
+}
+
+/// Find a frontline hostile target cell (nearest enemy building/unit, or enemy
+/// base anchor) for pushing zombie-broken teams out of base when no ground
+/// tactical beacon is active.
+///
+/// Fully cloaked and airborne hostiles are skipped. Targets reachable over
+/// ground by the team's land-bound members win; when none is reachable the
+/// nearest target is returned only if the team has connectivity-exempt
+/// (jumpjet / amphibious) ground members, so a pure land team never gets a
+/// cross-water `AttackMove`.
+fn find_frontline_enemy_cell(
+    sim: &Simulation,
+    rules: &RuleSet,
+    owner: crate::sim::intern::InternedId,
+    origin: (i32, i32),
+    member_ids: &[u64],
+) -> Option<((i32, i32), bool)> {
+    let (land_bound, has_exempt) = team_ground_reach_profile(sim, rules, member_ids);
+    let mut best_reachable: Option<(i64, (i32, i32), bool)> = None;
+    let mut best_any: Option<(i64, (i32, i32), bool)> = None;
+    for (_, ent) in sim.entities().iter_sorted() {
+        if !ent.is_alive() || ent.in_limbo() || ent.death.is_dying() {
+            continue;
+        }
+        let e_owner = ent.owner();
+        if e_owner == owner
+            || sim
+                .house_alliances()
+                .is_allied(sim.interner(), owner, e_owner)
+            || house_is_passive_or_parent(sim, rules, e_owner)
+        {
+            continue;
+        }
+        let ex = i32::from(ent.position.rx());
+        let ey = i32::from(ent.position.ry());
+        let dx = i64::from(ex - origin.0);
+        let dy = i64::from(ey - origin.1);
+        let dist2 = dx * dx + dy * dy;
+        let beats_reachable = best_reachable.is_none_or(|(best_d2, _, _)| dist2 < best_d2);
+        let beats_any = best_any.is_none_or(|(best_d2, _, _)| dist2 < best_d2);
+        if !beats_reachable && !beats_any {
+            continue;
+        }
+        if !is_ground_push_candidate(sim, rules, ent) {
+            continue;
+        }
+        let is_struct = ent.category() == EntityCategory::Structure;
+        if beats_any {
+            best_any = Some((dist2, (ex, ey), is_struct));
+        }
+        if beats_reachable && any_land_member_reaches(sim, rules, &land_bound, (ex, ey), is_struct) {
+            best_reachable = Some((dist2, (ex, ey), is_struct));
+        }
+    }
+    best_reachable
+        .or(if has_exempt { best_any } else { None })
+        .map(|(_, cell, is_struct)| (cell, is_struct))
+}
+
+/// Periodic offline-trainer pass that wires:
+/// - AA-capable JumpJet / mobile AA unit interception & `AirSuperiority` beacon patrol
+///   (`crate::sim::air_interception::tick_unit_aa_interception`),
+/// - **Zombie team staging break**: dynamic AI teams (vehicles + infantry) stuck
+///   recruiting/staging/regrouping inside the base core for > 20s (300 frames) — OR
+///   whenever active `GroundAttack` beacons exist — are immediately force-formed and
+///   pushed to the frontline,
+/// - Multi-target tactical beacon distribution (`GroundAttack`, `AirSuperiority`,
+///   `DefendRally`, up to 8 active beacons) deterministically sharded across lanes,
+/// - `AiScriptProfile::Decapitation` high-value structure targeting for dynamic AI teams.
+///
+/// Strictly inert outside `DebugSessionContext::Offline`, preserving 100% vanilla parity.
+fn apply_doctrine_team_and_aa_pass(
+    sim: &mut Simulation,
+    rules: &RuleSet,
+    frame_effects: &mut FrameEffects<'_>,
+) {
+    if sim.debug_session_context() != crate::sim::cheats::DebugSessionContext::Offline {
+        return;
+    }
+    let frame = sim.session().binary_frame();
+    let current_frame = frame as i32;
+    let doctrine = sim.debug_tools().ai_doctrine().clone();
+    let policy = sim.session().rule_policy();
+
+    // 1. Staggered per-house AA JumpJet / mobile AA interception pass
+    //    (also runs for beacon-only CAP: active `AirSuperiority` beacons).
+    let has_air_beacon = doctrine
+        .beacons_of_kind(crate::sim::ai_doctrine::AiBeaconKind::AirSuperiority)
+        .next()
+        .is_some();
+    if doctrine.allow_ai_fighter_aa || doctrine.fighter_aa_boost || has_air_beacon {
+        let house_order: Vec<_> = sim.houses().order().to_vec();
+        for (slot, owner) in house_order.into_iter().enumerate() {
+            if frame.wrapping_add(slot as u32) % 30 != 0 {
+                continue;
+            }
+            let Some(house) = sim.houses().get(&owner) else {
+                continue;
+            };
+            if house.is_controlled_by_human(policy)
+                || house_is_passive_or_parent(sim, rules, owner)
+            {
+                continue;
+            }
+            crate::sim::air_interception::tick_unit_aa_interception(
+                sim,
+                owner,
+                rules,
+                frame_effects,
+            );
+        }
+    }
+
+    // 2. Zombie-staging break + Multi-beacon & ScriptProfile team steering pass
+    //    (inspected every 30 frames per team, including unformed/reforming teams!).
+    let has_beacons = !doctrine.beacons.is_empty();
+    let has_ground_beacons = doctrine
+        .beacons_of_kind(crate::sim::ai_doctrine::AiBeaconKind::GroundAttack)
+        .next()
+        .is_some();
+    let human_house = sim
+        .houses()
+        .in_order()
+        .find(|h| h.is_controlled_by_human(policy))
+        .map(|h| h.name());
+
+    struct TeamSnap {
+        team_id: u64,
+        owner: crate::sim::intern::InternedId,
+        created_frame: i32,
+        formed: bool,
+        reforming: bool,
+        under_strength: bool,
+        member_ids: Vec<u64>,
+    }
+
+    let team_snapshots: Vec<TeamSnap> = sim
+        .team_script_vm()
+        .vm()
+        .teams
+        .iter()
+        .filter(|(team_id, team)| {
+            !team.members.is_empty() && frame.wrapping_add(**team_id as u32) % 30 == 0
+        })
+        .map(|(&team_id, team)| TeamSnap {
+            team_id,
+            owner: team.owner,
+            created_frame: team.created_frame,
+            formed: team.formed,
+            reforming: team.reforming,
+            under_strength: team.under_strength,
+            member_ids: team.members.iter().map(|m| m.id).collect(),
+        })
+        .collect();
+
+    for snap in team_snapshots {
+        let team_id = snap.team_id;
+        let owner = snap.owner;
+        let member_ids = snap.member_ids;
+
+        let is_dynamic_house =
+            crate::sim::cheats::trainer_is_dynamic_ai_house(sim.debug_tools(), owner);
+        if !is_dynamic_house && doctrine.doctrine_for_house(sim.houses(), owner).is_none() {
+            continue;
+        }
+        let profile = doctrine.script_for_house(sim.houses(), owner);
+        let follows_player_beacons = if let Some(idx) =
+            crate::sim::ai_doctrine::AiDoctrineState::house_index_of(sim.houses(), owner)
+            && let Some(allegiance) = doctrine.allegiance_for_house_idx(idx)
+        {
+            allegiance == crate::sim::ai_doctrine::AiSpawnAllegiance::AllyHelper
+        } else {
+            human_house.is_some_and(|human| {
+                sim.house_alliances()
+                    .is_allied(sim.interner(), owner, human)
+            })
+        };
+
+        let base_anchor = sim.houses().get(&owner).map(|h| {
+            let c = match h.base_plan_center() {
+                (0, 0) => h.base_origin(),
+                center => center,
+            };
+            (i32::from(c.0), i32::from(c.1))
+        });
+
+        let mut live_ground_members = 0usize;
+        let mut lingering_in_base_count = 0usize;
+        for &mid in &member_ids {
+            let Some(ent) = sim.entities().get(mid) else {
+                continue;
+            };
+            if !ent.is_alive() || ent.in_limbo() || ent.death.is_dying() {
+                continue;
+            }
+            if matches!(
+                ent.category(),
+                EntityCategory::Unit | EntityCategory::Infantry
+            ) {
+                live_ground_members += 1;
+                if let Some((bx, by)) = base_anchor
+                    && (bx != 0 || by != 0)
+                {
+                    let dist = (i32::from(ent.position.rx()) - bx)
+                        .abs()
+                        .max((i32::from(ent.position.ry()) - by).abs());
+                    if dist <= ZOMBIE_BASE_CORE_RADIUS_CELLS {
+                        lingering_in_base_count += 1;
+                    }
+                }
+            }
+        }
+        let members_lingering_in_base =
+            live_ground_members > 0 && lingering_in_base_count * 2 >= live_ground_members;
+        let team_age = current_frame.saturating_sub(snap.created_frame);
+        let ground_beacon_applies = has_ground_beacons && follows_player_beacons;
+
+        // 2a. Break zombie infinite staging (>105f / 7s OR active GroundAttack beacons).
+        let broke_zombie_staging = should_break_zombie_staging(
+            team_age,
+            snap.formed,
+            snap.reforming,
+            snap.under_strength,
+            live_ground_members > 0,
+            members_lingering_in_base,
+            ground_beacon_applies,
+        );
+        if broke_zombie_staging {
+            if let Some(team) = sim.team_script_vm_mut().vm_mut().teams.get_mut(&team_id) {
+                team.formed = true;
+                team.forced_active = true;
+                team.has_been_full = true;
+                team.reforming = false;
+                team.under_strength = false;
+                team.suspended = false;
+                if team.cursor < 0 {
+                    team.advance_pending = true;
+                }
+                for m in &mut team.members {
+                    m.initiated = true;
+                }
+            }
+        }
+
+        // Skip unformed teams that did not trigger zombie-staging break.
+        if !snap.formed && !broke_zombie_staging {
+            continue;
+        }
+
+        if has_beacons && follows_player_beacons {
+            // Check whether this team is primarily AA / air units.
+            let mut aa_or_air_count = 0usize;
+            let mut live_count = 0usize;
+            for &mid in &member_ids {
+                let Some(ent) = sim.entities().get(mid) else {
+                    continue;
+                };
+                if !ent.is_alive() || ent.in_limbo() {
+                    continue;
+                }
+                live_count += 1;
+                if ent.category() == EntityCategory::Aircraft {
+                    aa_or_air_count += 1;
+                } else if let Some(obj) = sim.interner().object_type(ent.type_ref(), rules) {
+                    let has_aa = obj
+                        .primary()
+                        .and_then(|w| rules.weapon(w))
+                        .and_then(|w| rules.weapon_projectile(w))
+                        .is_some_and(|p| p.aa)
+                        || obj
+                            .weapon_at(1)
+                            .and_then(|w| rules.weapon(w))
+                            .and_then(|w| rules.weapon_projectile(w))
+                            .is_some_and(|p| p.aa);
+                    if has_aa {
+                        aa_or_air_count += 1;
+                    }
+                }
+            }
+            if live_count == 0 {
+                continue;
+            }
+            let prefer_air = aa_or_air_count * 2 >= live_count;
+            let team_beacon = if prefer_air {
+                doctrine
+                    .pick_beacon_for_seed(
+                        crate::sim::ai_doctrine::AiBeaconKind::AirSuperiority,
+                        team_id,
+                    )
+                    .or_else(|| pick_sharded_ground_beacon(&doctrine, team_id))
+                    .or_else(|| {
+                        doctrine.pick_beacon_for_seed(
+                            crate::sim::ai_doctrine::AiBeaconKind::DefendRally,
+                            team_id,
+                        )
+                    })
+            } else if profile == crate::sim::ai_doctrine::AiScriptProfile::FrontlineHold
+                && !broke_zombie_staging
+            {
+                doctrine
+                    .pick_beacon_for_seed(
+                        crate::sim::ai_doctrine::AiBeaconKind::DefendRally,
+                        team_id,
+                    )
+                    .or_else(|| pick_sharded_ground_beacon(&doctrine, team_id))
+            } else {
+                pick_sharded_ground_beacon(&doctrine, team_id).or_else(|| {
+                    doctrine.pick_beacon_for_seed(
+                        crate::sim::ai_doctrine::AiBeaconKind::DefendRally,
+                        team_id,
+                    )
+                })
+            };
+
+            if let Some(beacon) = team_beacon {
+                let mut issued = false;
+                for &mid in &member_ids {
+                    let Some(ent) = sim.entities().get(mid) else {
+                        continue;
+                    };
+                    if !ent.is_alive()
+                        || ent.in_limbo()
+                        || ent.category() == EntityCategory::Aircraft
+                        || ent.attack_target.target().is_some()
+                    {
+                        continue;
+                    }
+                    // When multiple GroundAttack beacons exist, deterministically shard
+                    // individual vehicles & infantry by entity ID so squads split across
+                    // lanes instead of jamming a single choke point!
+                    let assigned_beacon = if beacon.kind
+                        == crate::sim::ai_doctrine::AiBeaconKind::GroundAttack
+                    {
+                        pick_sharded_ground_beacon(&doctrine, mid).unwrap_or(beacon)
+                    } else {
+                        beacon
+                    };
+                    let dist = (i32::from(ent.position.rx()) - assigned_beacon.cell.0)
+                        .abs()
+                        .max((i32::from(ent.position.ry()) - assigned_beacon.cell.1).abs());
+                    if dist <= 6 {
+                        continue;
+                    }
+                    let (ox, oy) = lateral_spread_offset(mid);
+                    let spread_cell = clamped_cell_coords(
+                        sim,
+                        (assigned_beacon.cell.0 + ox, assigned_beacon.cell.1 + oy),
+                    );
+                    // A land-bound (non-amphibious) ground member never gets a
+                    // beacon order it cannot reach over ground (e.g. across water):
+                    // fall back to the beacon cell itself, else skip it.
+                    let reach_cell = if team_member_can_reach_cell(sim, rules, ent, spread_cell, false) {
+                        spread_cell
+                    } else {
+                        let beacon_cell = clamped_cell_coords(sim, assigned_beacon.cell);
+                        if !team_member_can_reach_cell(sim, rules, ent, beacon_cell, false) {
+                            continue;
+                        }
+                        beacon_cell
+                    };
+                    let target_cell = clamped_team_cell(sim, reach_cell);
+                    let mission = match assigned_beacon.kind {
+                        crate::sim::ai_doctrine::AiBeaconKind::DefendRally => {
+                            crate::sim::mission::MissionType::AreaGuard
+                        }
+                        crate::sim::ai_doctrine::AiBeaconKind::GroundAttack
+                        | crate::sim::ai_doctrine::AiBeaconKind::AirSuperiority
+                        | crate::sim::ai_doctrine::AiBeaconKind::AirStrike => {
+                            crate::sim::mission::MissionType::AttackMove
+                        }
+                    };
+                    sim.team_member_set_destination(mid, Some(target_cell), rules);
+                    sim.team_member_queue_mission(mid, mission, rules);
+                    issued = true;
+                }
+                if issued {
+                    sim.apply_call_follow_ups(rules, frame_effects);
+                }
+                continue;
+            }
+        }
+
+        // 2b. Zombie-broken teams without an overriding ground beacon: push all
+        //     base-lingering vehicles & infantry immediately toward the frontline!
+        if broke_zombie_staging {
+            let origin = base_anchor.unwrap_or((0, 0));
+            if let Some(((fx, fy), front_is_struct)) =
+                find_frontline_enemy_cell(sim, rules, owner, origin, &member_ids)
+            {
+                let mut issued = false;
+                for &mid in &member_ids {
+                    let Some(ent) = sim.entities().get(mid) else {
+                        continue;
+                    };
+                    if !ent.is_alive()
+                        || ent.in_limbo()
+                        || !matches!(
+                            ent.category(),
+                            EntityCategory::Unit | EntityCategory::Infantry
+                        )
+                        || ent.attack_target.target().is_some()
+                    {
+                        continue;
+                    }
+                    // Land-bound members that cannot reach the front stay put
+                    // instead of grinding against a shoreline.
+                    if !team_member_can_reach_cell(sim, rules, ent, (fx, fy), front_is_struct) {
+                        continue;
+                    }
+                    let (ox, oy) = lateral_spread_offset(mid);
+                    let spread_cell = clamped_cell_coords(sim, (fx + ox, fy + oy));
+                    let reach_cell = if team_member_can_reach_cell(sim, rules, ent, spread_cell, false) {
+                        spread_cell
+                    } else {
+                        (fx, fy)
+                    };
+                    let target_cell = clamped_team_cell(sim, reach_cell);
+                    sim.team_member_set_destination(mid, Some(target_cell), rules);
+                    sim.team_member_queue_mission(
+                        mid,
+                        crate::sim::mission::MissionType::AttackMove,
+                        rules,
+                    );
+                    issued = true;
+                }
+                if issued {
+                    sim.apply_call_follow_ups(rules, frame_effects);
+                }
+                continue;
+            }
+        }
+
+        // ScriptProfile::Decapitation without overriding ground beacon: focus idle teams
+        // on highest-value hostile structures (ConYard > Superweapon > Tech Lab).
+        if profile == crate::sim::ai_doctrine::AiScriptProfile::Decapitation {
+            let (land_bound, has_exempt_ground) =
+                team_ground_reach_profile(sim, rules, &member_ids);
+            let has_air_member = member_ids.iter().any(|&mid| {
+                sim.entities().get(mid).is_some_and(|e| {
+                    e.is_alive() && !e.in_limbo() && e.category() == EntityCategory::Aircraft
+                })
+            });
+            let mut best_reachable_hvt: Option<(i32, u64, (i32, i32))> = None;
+            let mut best_any_hvt: Option<(i32, u64, (i32, i32))> = None;
+            for (bid, ent) in sim.entities().iter_sorted() {
+                if !ent.is_alive()
+                    || ent.in_limbo()
+                    || ent.category() != EntityCategory::Structure
+                {
+                    continue;
+                }
+                let b_owner = ent.owner();
+                if b_owner == owner
+                    || sim
+                        .house_alliances()
+                        .is_allied(sim.interner(), owner, b_owner)
+                    || house_is_passive_or_parent(sim, rules, b_owner)
+                {
+                    continue;
+                }
+                if !is_ground_push_candidate(sim, rules, ent) {
+                    continue;
+                }
+                let Some(obj) = sim.interner().object_type(ent.type_ref(), rules) else {
+                    continue;
+                };
+                let value = if obj.construction_yard {
+                    300
+                } else if obj.super_weapon.is_some() {
+                    260
+                } else if obj.tech_level >= 8 {
+                    200
+                } else {
+                    continue;
+                };
+                let cell = (i32::from(ent.position.rx()), i32::from(ent.position.ry()));
+                if best_any_hvt.is_none_or(|(best_v, _, _)| value > best_v) {
+                    best_any_hvt = Some((value, bid, cell));
+                }
+                if best_reachable_hvt.is_none_or(|(best_v, _, _)| value > best_v)
+                    && any_land_member_reaches(sim, rules, &land_bound, cell, true)
+                {
+                    best_reachable_hvt = Some((value, bid, cell));
+                }
+            }
+            // A pure land team never takes a cross-water decapitation order.
+            let best_hvt = best_reachable_hvt.or(if has_exempt_ground || has_air_member {
+                best_any_hvt
+            } else {
+                None
+            });
+            if let Some((_, target_id, target_cell)) = best_hvt {
+                let mut issued = false;
+                for &mid in &member_ids {
+                    let Some(ent) = sim.entities().get(mid) else {
+                        continue;
+                    };
+                    if !ent.is_alive()
+                        || ent.in_limbo()
+                        || ent.attack_target.target().is_some()
+                    {
+                        continue;
+                    }
+                    // Pure AA members cannot hit a structure; unreachable
+                    // land-bound members cannot get to it.
+                    if !team_member_can_attack_ground(sim, rules, ent)
+                        || !team_member_can_reach_cell(sim, rules, ent, target_cell, true)
+                    {
+                        continue;
+                    }
+                    sim.team_member_assign_target(mid, TeamTarget::Object(target_id), rules);
+                    sim.team_member_queue_mission(
+                        mid,
+                        crate::sim::mission::MissionType::Attack,
+                        rules,
+                    );
+                    issued = true;
+                }
+                if issued {
+                    sim.apply_call_follow_ups(rules, frame_effects);
+                }
+            }
+        }
+    }
+}
+
 #[cfg(all(test, tests_sim_teams))]
 mod tests {
     use crate::sim::team_script_vm::passes::TeamRosterVm;
@@ -1902,5 +2746,350 @@ mod tests {
                 "{focus:?}"
             );
         }
+    }
+
+    #[test]
+    fn zombie_staging_break_triggers_after_105_frames_or_on_ground_beacon() {
+        use super::{
+            ZOMBIE_TEAM_STAGING_FRAMES, pick_sharded_ground_beacon, should_break_zombie_staging,
+        };
+        use crate::sim::ai_doctrine::{AiBeaconKind, AiDoctrineState};
+
+        assert_eq!(ZOMBIE_TEAM_STAGING_FRAMES, 105);
+        // Empty team never breaks.
+        assert!(!should_break_zombie_staging(
+            ZOMBIE_TEAM_STAGING_FRAMES + 50,
+            false,
+            false,
+            true,
+            false,
+            true,
+            true,
+        ));
+        // Fresh unformed team (< 105f / 7s) without ground beacon keeps normal staging.
+        assert!(!should_break_zombie_staging(
+            60, false, false, true, true, true, false
+        ));
+        // Active GroundAttack beacon breaks unformed/reforming staging immediately!
+        assert!(should_break_zombie_staging(
+            30, false, false, true, true, true, true
+        ));
+        assert!(should_break_zombie_staging(
+            30, true, true, false, true, true, true
+        ));
+        // Team stuck > 105 frames (7s) breaks zombie staging even without beacons.
+        assert!(should_break_zombie_staging(
+            ZOMBIE_TEAM_STAGING_FRAMES + 1,
+            false,
+            false,
+            true,
+            true,
+            true,
+            false,
+        ));
+        assert!(should_break_zombie_staging(
+            ZOMBIE_TEAM_STAGING_FRAMES + 1,
+            true,
+            false,
+            false,
+            true,
+            true,
+            false,
+        ));
+
+        // Deterministic multi-beacon sharding spreads units across all active GroundAttack beacons.
+        let mut doctrine = AiDoctrineState::default();
+        let b1 = doctrine
+            .add_beacon(AiBeaconKind::GroundAttack, (30, 30))
+            .unwrap();
+        let b2 = doctrine
+            .add_beacon(AiBeaconKind::GroundAttack, (70, 70))
+            .unwrap();
+        let b3 = doctrine
+            .add_beacon(AiBeaconKind::GroundAttack, (30, 80))
+            .unwrap();
+        let _air = doctrine
+            .add_beacon(AiBeaconKind::AirSuperiority, (50, 50))
+            .unwrap();
+
+        let p0 = pick_sharded_ground_beacon(&doctrine, 0).unwrap();
+        let p1 = pick_sharded_ground_beacon(&doctrine, 1).unwrap();
+        let p2 = pick_sharded_ground_beacon(&doctrine, 2).unwrap();
+        assert_eq!([p0.id, p1.id, p2.id], [b1.id, b2.id, b3.id]);
+    }
+
+    #[test]
+    fn dynamic_ai_suppresses_regroup_pullback_and_does_not_yank_frontline_units() {
+        use crate::sim::ai_doctrine::AiSpawnAllegiance;
+        use crate::sim::cheats::DebugSessionContext;
+        use crate::sim::mission::MissionType;
+        use crate::sim::team_script_vm::membership::{RecruitWalks, SimTeamMembership};
+        use crate::sim::team_script_vm::passes::SimTeamAi;
+
+        let ini = crate::sim::arena_fixture::clear_ground_ini(
+            "[Countries]\n0=Americans\n1=Russians\n\
+             [VehicleTypes]\n0=TANK\n[InfantryTypes]\n0=E1\n\
+             [WeaponTypes]\n0=GUN\n[Warheads]\n0=WH\n\
+             [WH]\nVerses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%\n\
+             [GUN]\nDamage=10\nRange=5\nROF=20\nWarhead=WH\n\
+             [TANK]\nStrength=300\nArmor=none\nSpeed=6\nPrimary=GUN\n\
+             [E1]\nStrength=100\nArmor=none\nSpeed=4\nPrimary=GUN\n",
+        );
+        let rules = crate::rules::ruleset::RuleSet::from_ini(&ini).expect("rules");
+        let mut sim = crate::sim::arena_fixture::rival_arena_with_size(&rules, 19, 64);
+        crate::sim::world::intern_rule_type_ids(sim.interner_mut_for_test(), &rules);
+        sim.resolve_type_handles(&rules);
+
+        let player_unit = sim
+            .spawn_object("E1", "Americans", 56, 56, 0, &rules)
+            .expect("player");
+        let player_house = sim.entities().get(player_unit).unwrap().owner();
+        sim.session_mut_for_test()
+            .set_current_house_for_test(Some(player_house));
+        sim.set_debug_session_context(DebugSessionContext::Offline);
+
+        let owner = sim.interner().get("Russians").unwrap();
+        sim.houses_mut_for_test()
+            .get_mut(&owner)
+            .unwrap()
+            .set_base_center_for_test(Some((10, 10)));
+        let owner_idx =
+            crate::sim::ai_doctrine::AiDoctrineState::house_index_of(sim.houses(), owner)
+                .expect("house index");
+        sim.trainer_update_ai_doctrine(|d| {
+            d.assign_house_doctrine(
+                owner_idx,
+                "soviet_rhino_t90_flood",
+                AiSpawnAllegiance::AllyHelper,
+            );
+        })
+        .expect("offline doctrine");
+
+        // 1) team_regroup must NOT pull a far-out dynamic AI member back toward base zone.
+        let frontline_tank = sim
+            .spawn_object("TANK", "Russians", 42, 42, 0, &rules)
+            .expect("frontline");
+        let team = crate::sim::team_script_vm::join_team_for_test(
+            &mut sim,
+            &[frontline_tank],
+            false,
+            false,
+        );
+        sim.team_member_set_destination(
+            frontline_tank,
+            Some(TeamTarget::Cell { x: 55, y: 55 }),
+            &rules,
+        );
+        sim.team_member_queue_mission(frontline_tank, MissionType::AttackMove, &rules);
+        sim.apply_call_follow_ups(&rules, &mut crate::sim::world::FrameEffects::default());
+        {
+            let state = sim
+                .team_script_vm_mut()
+                .vm_mut()
+                .teams
+                .get_mut(&team)
+                .unwrap();
+            state.zone = Some(TeamTarget::Cell { x: 10, y: 10 });
+            state.reforming = true;
+        }
+        let mut effects = crate::sim::world::FrameEffects::default();
+        let regrouped = sim.team_regroup(team, &rules, &mut effects);
+        assert!(regrouped, "dynamic AI team_regroup must short-circuit as regrouped");
+        assert_eq!(
+            sim.entities().get(frontline_tank).unwrap().navigation.nav_com(),
+            Some(crate::sim::components::NavTargetRef::cell(55, 55)),
+            "dynamic AI team_regroup must not overwrite frontline destination back to base"
+        );
+
+        // 2) team_recruit must skip a frontline AttackMove tank and recruit the idle base tank instead.
+        let moving_frontline = sim
+            .spawn_object("TANK", "Russians", 40, 40, 0, &rules)
+            .expect("moving frontline");
+        sim.team_member_set_destination(
+            moving_frontline,
+            Some(TeamTarget::Cell { x: 54, y: 54 }),
+            &rules,
+        );
+        sim.team_member_queue_mission(moving_frontline, MissionType::AttackMove, &rules);
+        sim.apply_call_follow_ups(&rules, &mut effects);
+        let base_idle = sim
+            .spawn_object("TANK", "Russians", 11, 11, 0, &rules)
+            .expect("idle base tank");
+        let tank_type = sim.entities().get(base_idle).unwrap().type_ref();
+        let tf_id = sim.interner_mut_for_test().intern("TF_DYN_TEST");
+        let tt_id = sim.interner_mut_for_test().intern("TT_DYN_TEST");
+        let sc_id = sim.interner_mut_for_test().intern("SC_DYN_TEST");
+        let empty_team = {
+            let vm = sim.team_script_vm_mut().vm_mut();
+            vm.definitions.register_task_force(
+                crate::sim::team_script_vm::TeamTaskForceDefinition {
+                    id: tf_id,
+                    group: -1,
+                    entries: vec![crate::sim::team_script_vm::TeamTaskForceEntry {
+                        count: 1,
+                        member_type: crate::sim::team_script_vm::TeamMemberTypeIdentity {
+                            category: crate::rules::object_type::ObjectCategory::Vehicle,
+                            id: tank_type,
+                        },
+                    }],
+                    source: crate::rules::team_ai_ini::TeamAiDefinitionSource::FixedAimd,
+                },
+            );
+            vm.definitions.register_team_type(
+                crate::sim::team_script_vm::TeamTypeDefinition {
+                    id: tt_id,
+                    script_id: sc_id,
+                    task_force_id: tf_id,
+                    priority: 0,
+                    is_base_defense: false,
+                    suicide: false,
+                    aggressive: false,
+                    combined_movement_zone: crate::rules::locomotor_type::MovementZone::Normal,
+                    base_zone_relation_enforced: false,
+                    transport_crossing_required: false,
+                },
+            );
+            let tid = vm
+                .construct_team(
+                    tt_id,
+                    owner,
+                    crate::rules::rule_policy::TeamLimitScope::PerHouse,
+                    0,
+                    false,
+                    None,
+                )
+                .expect("construct empty team");
+            let t = vm.teams.get_mut(&tid).unwrap();
+            t.zone = Some(TeamTarget::Cell { x: 40, y: 40 });
+            tid
+        };
+        let mut walks = RecruitWalks::default();
+        let picked = sim.team_recruit(empty_team, 0, &mut walks, None, &rules);
+        assert_eq!(
+            picked,
+            Some(base_idle),
+            "even when team zone is right next to moving_frontline, dynamic AI must recruit idle base_idle instead of yanking moving_frontline"
+        );
+    }
+
+    #[test]
+    fn live_offline_dynamic_ai_team_breaks_zombie_staging_and_shards_vehicles_and_infantry() {
+        use crate::sim::ai_doctrine::{AiBeaconKind, AiSpawnAllegiance};
+        use crate::sim::cheats::DebugSessionContext;
+        use crate::sim::mission::MissionType;
+        use crate::sim::team_script_vm::passes::SimTeamAi;
+
+        let ini = crate::sim::arena_fixture::clear_ground_ini(
+            "[Countries]\n0=Americans\n1=Russians\n\
+             [VehicleTypes]\n0=TANK\n[InfantryTypes]\n0=E1\n\
+             [WeaponTypes]\n0=GUN\n[Warheads]\n0=WH\n\
+             [WH]\nVerses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%\n\
+             [GUN]\nDamage=10\nRange=5\nROF=20\nWarhead=WH\n\
+             [TANK]\nStrength=300\nArmor=none\nSpeed=6\nPrimary=GUN\n\
+             [E1]\nStrength=100\nArmor=none\nSpeed=4\nPrimary=GUN\n",
+        );
+        let rules = crate::rules::ruleset::RuleSet::from_ini(&ini).expect("rules");
+        let mut sim = crate::sim::arena_fixture::rival_arena_with_size(&rules, 11, 56);
+        crate::sim::world::intern_rule_type_ids(sim.interner_mut_for_test(), &rules);
+        sim.resolve_type_handles(&rules);
+        let player_unit = sim
+            .spawn_object("E1", "Americans", 4, 4, 0, &rules)
+            .expect("living local player unit");
+        let player_house = sim.entities().get(player_unit).unwrap().owner();
+        sim.session_mut_for_test()
+            .set_current_house_for_test(Some(player_house));
+        sim.set_debug_session_context(DebugSessionContext::Offline);
+
+        let tank_id = sim
+            .spawn_object("TANK", "Russians", 8, 8, 0, &rules)
+            .expect("tank");
+        let inf_id = sim
+            .spawn_object("E1", "Russians", 9, 8, 0, &rules)
+            .expect("infantry");
+        let owner = sim.entities().get(tank_id).unwrap().owner();
+        let owner_idx =
+            crate::sim::ai_doctrine::AiDoctrineState::house_index_of(sim.houses(), owner)
+                .expect("house index");
+
+        // Register Russians as an AllyHelper doctrine house with 2 distinct GroundAttack beacons.
+        sim.trainer_update_ai_doctrine(|d| {
+            d.assign_house_doctrine(
+                owner_idx,
+                "soviet_rhino_t90_flood",
+                AiSpawnAllegiance::AllyHelper,
+            );
+            d.add_beacon(AiBeaconKind::GroundAttack, (25, 25));
+            d.add_beacon(AiBeaconKind::GroundAttack, (40, 12));
+        })
+        .expect("offline trainer update");
+
+        // Create an UNFORMED zombie team holding both a vehicle and an infantryman.
+        let team = crate::sim::team_script_vm::join_team_for_test(
+            &mut sim,
+            &[tank_id, inf_id],
+            false,
+            false,
+        );
+        {
+            let state = sim
+                .team_script_vm_mut()
+                .vm_mut()
+                .teams
+                .get_mut(&team)
+                .expect("team");
+            state.altered = false;
+            state.full_strength = false;
+            state.formed = false;
+            state.reforming = true;
+            state.under_strength = true;
+            state.created_frame = 0;
+        }
+
+        // Advance frame until team's staggered 30-frame slot hits and run team_ai_pass.
+        let target_frame = (30 - (team as u32 % 30)) % 30;
+        sim.session_mut_for_test()
+            .set_binary_frame_for_test(target_frame);
+        let mut effects = crate::sim::world::FrameEffects::default();
+        sim.team_ai_pass(&rules, None, &mut effects);
+
+        let state = &sim.team_script_vm().vm().teams[&team];
+        assert!(state.formed, "zombie unformed team must be force-formed");
+        assert!(state.forced_active, "forced_active must prevent re-staging");
+        assert!(!state.reforming, "reforming must be cleared");
+        assert!(!state.under_strength, "under_strength must be cleared");
+
+        let tank_ent = sim.entities().get(tank_id).unwrap();
+        let inf_ent = sim.entities().get(inf_id).unwrap();
+        assert_eq!(
+            tank_ent
+                .mission
+                .queued()
+                .known()
+                .or_else(|| tank_ent.mission.current().known()),
+            Some(MissionType::AttackMove),
+            "vehicle must be pushed with AttackMove (cur={:?}, queued={:?}, nav={:?})",
+            tank_ent.mission.current().known(),
+            tank_ent.mission.queued().known(),
+            tank_ent.navigation.nav_com(),
+        );
+        assert_eq!(
+            inf_ent
+                .mission
+                .queued()
+                .known()
+                .or_else(|| inf_ent.mission.current().known()),
+            Some(MissionType::AttackMove),
+            "infantry must be pushed with AttackMove (cur={:?}, queued={:?}, nav={:?}, target={:?})",
+            inf_ent.mission.current().known(),
+            inf_ent.mission.queued().known(),
+            inf_ent.navigation.nav_com(),
+            inf_ent.attack_target.target(),
+        );
+        // Distinct entity IDs (consecutive IDs) shard to different GroundAttack beacons!
+        assert_ne!(
+            tank_ent.navigation.nav_com(),
+            inf_ent.navigation.nav_com(),
+            "consecutive unit IDs should shard across the 2 active GroundAttack beacons"
+        );
     }
 }

@@ -1,3 +1,4 @@
+// Modified for IronSandbox (2026-12-17) — GPLv3-only
 //! The computer's team creation: when a house creates teams, and of which
 //! TeamTypes.
 //!
@@ -107,7 +108,9 @@ pub(crate) fn update_team_creation(
         return;
     }
     let admission = AiTriggerAdmission::resolve(sim.session(), house);
+    let is_dynamic_ai = crate::sim::cheats::trainer_is_dynamic_ai_house(sim.debug_tools(), owner);
     let team_types = select_team_types(sim, rules, owner, admission, frame_effects);
+    let created_any = !team_types.is_empty();
     for team_type in team_types {
         sim.create_team(team_type, Some(owner), rules);
     }
@@ -119,12 +122,31 @@ pub(crate) fn update_team_creation(
         // first. Reading it here instead of caching it on the house keeps the
         // personality in rules, where every client already agrees on it, and
         // leaves `HouseTeamCreation` unchanged (no save-schema bump).
-        let delay = house
+        let mut delay = house
             .personality()
             .and_then(|index| rules.personalities().get(index))
             .map_or(delay, |definition| {
                 crate::rules::personality::scale_team_delay(delay, definition.team_delay_percent)
             });
+        // Dynamic AI cadence: sensible profile-based cadence (~65–95f) without
+        // dividing by `prod_speed`, preventing dozens of half-empty teams from
+        // spamming and snatching freshly spawned units.
+        if is_dynamic_ai {
+            let doctrine = sim.debug_tools().ai_doctrine();
+            let profile = doctrine.script_for_house(sim.houses(), owner);
+            let base_cap = match profile {
+                crate::sim::ai_doctrine::AiScriptProfile::Decapitation => 65,
+                crate::sim::ai_doctrine::AiScriptProfile::AutonomousTactical => 70,
+                crate::sim::ai_doctrine::AiScriptProfile::VanillaScript => 75,
+                crate::sim::ai_doctrine::AiScriptProfile::FrontlineHold => 85,
+                crate::sim::ai_doctrine::AiScriptProfile::TechRush => 95,
+            };
+            delay = if created_any {
+                delay.min(base_cap)
+            } else {
+                delay.min(45)
+            };
+        }
         sim.restart_house_team_creation(owner, frame, delay);
     }
 }
@@ -475,8 +497,9 @@ fn is_eligible(
     if !defense_admits {
         return false;
     }
+    let is_dynamic_ai = crate::sim::cheats::trainer_is_dynamic_ai_house(debug_tools, owner);
     let global = trigger.source == TeamAiDefinitionSource::FixedAimd;
-    if global && session.ignore_global_ai_triggers() {
+    if global && session.ignore_global_ai_triggers() && !is_dynamic_ai {
         return false;
     }
     // VERA improvement: VERA AI's commander leads the house's army in place
@@ -484,13 +507,13 @@ fn is_eligible(
     if global && house.plays_commander() {
         return false;
     }
-    if !trigger.enabled {
+    if !trigger.enabled && !(global && is_dynamic_ai) {
         return false;
     }
     // AITriggerTypeClass::Is_Eligible @ 0x0041E7D7..0x0041E84A.
-    if (admission.uses_house_team_rules && !trigger.multiplayer)
-        || !trigger.difficulty_enabled[admission.difficulty]
-    {
+    let require_mp = admission.uses_house_team_rules || is_dynamic_ai;
+    let diff_slot = if is_dynamic_ai { 2 } else { admission.difficulty };
+    if (require_mp && !trigger.multiplayer) || !trigger.difficulty_enabled[diff_slot] {
         return false;
     }
     match trigger.owner {

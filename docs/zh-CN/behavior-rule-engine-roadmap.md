@@ -8,7 +8,7 @@ lang: zh-CN
 
 本文档说明 VERA20k 原生行为与规则引擎（Behavior & Rule Engine）的整体结构、配置语法、与现有 Phobos `AttachEffect` 及原版地图触发器的关系，以及从 `main` 分阶段落地的开发计划（`Phase 0 – Phase 6`，步骤 `B01–B20`）。这套系统解决两个问题：让单位身上的持续效果、事件触发、历史记录与数值改写能通过 INI 自由组合，同时把触发宿主从单一单位扩展到全局、阵营、空间区域与对象组。
 
-当前 `main` 主干上的相关代码分布在两处：Phobos `AttachEffect` 位于 [rules/attach_effect.rs](../../src/rules/attach_effect.rs)（`1,644` 行）、[sim/attach_effect.rs](../../src/sim/attach_effect.rs)（`6,087` 行）和 [game_entity/attach_effect.rs](../../src/sim/game_entity/attach_effect.rs)（`1,095` 行），全仓共有 `59` 个文件引用它（其中生产代码 `43` 个）；原版与 Ares 地图触发器位于 [trigger_runtime.rs](../../src/sim/trigger_runtime.rs)（`6,508` 行）。开发约束参见 [项目规则](../../AGENTS.md)、[联机规范](../en/Networking.md)、[Wasm 构建说明](../en/wasm.md)、[扩展开关说明](../en/capabilities.md) 与 [依赖检查守卫](../../src/architecture_guards/mod.rs)。
+当前 `main` 主干上的相关代码分布在两处：Phobos `AttachEffect` 位于 [rules/attach_effect.rs](../../src/rules/attach_effect.rs)（`1,644` 行）、[sim/attach_effect.rs](../../src/sim/attach_effect.rs)（`6,087` 行）和 [game_entity/attach_effect.rs](../../src/sim/game_entity/attach_effect.rs)（`1,095` 行），全仓共有 `59` 个文件引用它（其中生产代码 `43` 个）；原版与 Ares 地图触发器位于 [trigger_runtime.rs](../../src/sim/trigger_runtime.rs)（`6,508` 行）。开发约束参见 [贡献指南](../../CONTRIBUTING.md)、[联机规范](../en/Networking.md)、[Wasm 构建说明](../en/wasm.md)、[扩展开关说明](../en/capabilities.md) 与 [依赖检查守卫](../../src/architecture_guards/mod.rs)。
 
 ---
 
@@ -629,6 +629,6 @@ flowchart LR
 
 ### 7.3 开发与检查流程
 
-1. 每次从最新 `origin/main` 拉小分支，按 [项目规则](../../AGENTS.md) 先写 1–3 个能复现问题的边界回归测试再改代码。
+1. 每次从最新 `origin/main` 拉小分支，按 [贡献指南](../../CONTRIBUTING.md) 先写 1–3 个能复现问题的边界回归测试再改代码。
 2. 所有 Cargo 命令走 `python -m tools.cargo_run -- <args>`；新增测试模块后运行 `python -m tools.group_tests tag` 归组到 [src/Cargo.toml](../../src/Cargo.toml)。
 3. 改过快照结构跑 [snapshot-layout.rs](../../src/bin/snapshot-layout.rs) 与存读档测试；改过热路径跑 `--release` `sim-bench` 前后对照；涉及 Phobos/原版流程时开启 `VERA20K_REQUIRE_RETAIL_INI=1` 和 `VERA20K_REQUIRE_RETAIL_ASSETS=1`，确认零 `SKIPPED`。

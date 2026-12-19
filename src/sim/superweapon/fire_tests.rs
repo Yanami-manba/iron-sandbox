@@ -1,3 +1,4 @@
+// Modified for IronSandbox (2026-12-17) — GPLv3-only
 //! Native comparisons for firing a super weapon (`tools/superweapon_oracle.py`
 //! sections `click_fire` and `defense_alert`; `--check` regenerates them).
 
@@ -168,6 +169,8 @@ fn click_fire_matches_native() {
             None,
             &mut crate::sim::world::FrameEffects::default(),
             None,
+            false,
+            false,
             false,
         );
         let events = row["events"].as_array().unwrap();

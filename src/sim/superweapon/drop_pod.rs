@@ -164,7 +164,10 @@ pub(super) fn launch(
     let last = i32::try_from(types.len()).map_or(i32::MAX, |count| count - 1);
     let mut target = (cell.0 as i16, cell.1 as i16);
     let mut count = sim.scenario_rng.next_range_i32_inclusive(minimum, maximum);
-    for _ in 0..count.wrapping_mul(3).max(0) {
+    if count <= 0 {
+        return true;
+    }
+    for _ in 0..count.saturating_mul(3) {
         let index = sim.scenario_rng.next_range_i32_inclusive(0, last);
         let Some(ty) = usize::try_from(index)
             .ok()
@@ -292,7 +295,8 @@ pub(super) fn launch(
                 sim.object_placement_scope_depth(),
                 &sim.substrate.occupancy,
                 &sim.substrate.raw_cell_occupation,
-                &sim.substrate.entities, &sim.substrate.slave_managers,
+                &sim.substrate.entities,
+                &sim.substrate.slave_managers,
                 &sim.interner,
                 &sim.terrain_objects,
                 &sim.session,
@@ -356,7 +360,8 @@ fn can_enter(
         object_placement_scope_depth,
         occupancy,
         raw_occupation,
-        entities, slave_managers,
+        entities,
+        slave_managers,
         interner,
         terrain_objects,
         session,
@@ -419,7 +424,8 @@ pub(crate) fn create_with_drop_pod(
         object_placement_scope.depth(),
         &substrate.occupancy,
         &substrate.raw_cell_occupation,
-        &substrate.entities, &substrate.slave_managers,
+        &substrate.entities,
+        &substrate.slave_managers,
         interner,
         terrain_objects,
         session,

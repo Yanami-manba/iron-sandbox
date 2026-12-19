@@ -93,6 +93,9 @@ pub(super) struct PackedSpriteGpu {
     layout: wgpu::BindGroupLayout,
     stencil: Option<Stencil>,
     uniform_chunks: Vec<wgpu::Buffer>,
+    /// Cached tactical transaction bind groups indexed by uniform chunk; cleared
+    /// whenever tactical targets or stencil are recreated on resize.
+    cached_bindings: Vec<Option<wgpu::BindGroup>>,
     uniform_slot: usize,
     uniform_stride: u64,
     batches: TerrainBatches<usize>,
@@ -314,6 +317,7 @@ impl PackedSpriteGpu {
             layout,
             stencil: None,
             uniform_chunks: Vec::new(),
+            cached_bindings: Vec::new(),
             uniform_slot: 0,
             uniform_stride: u64::from(device.limits().min_uniform_buffer_offset_alignment).max(32),
             batches: TerrainBatches::default(),
@@ -322,6 +326,7 @@ impl PackedSpriteGpu {
 
     pub(super) fn prepare(&mut self, size: wgpu::Extent3d) {
         self.stencil = Some(self.create_stencil(size));
+        self.cached_bindings.clear();
     }
 
     pub(super) fn create_stencil(&self, size: wgpu::Extent3d) -> Stencil {
@@ -735,12 +740,11 @@ impl TerrainDrawRenderer {
             .iter()
             .map(|&(_, params, _)| self.packed.uniform_slot(params))
             .collect();
-        let packed = &self.packed;
         let targets = surface
             .map(|surface| &surface.targets)
             .unwrap_or_else(|| self.targets.as_ref().expect("packed draw after prepare"));
         let stencil = surface.map(|surface| &surface.stencil).unwrap_or_else(|| {
-            packed
+            self.packed
                 .stencil
                 .as_ref()
                 .expect("packed source after prepare")
@@ -750,33 +754,66 @@ impl TerrainDrawRenderer {
             resource: wgpu::BindingResource::TextureView(view),
         };
         // One binding per uniform chunk the members' slots lie in; slots are
-        // handed out in order, so a chunk's members are adjacent.
+        // handed out in order, so a chunk's members are adjacent. Tactical
+        // frames cache bind groups per chunk so waves never recreate them.
         let mut bindings: Vec<(usize, wgpu::BindGroup)> = Vec::new();
         for &(chunk, _) in &slots {
             if bindings.last().is_some_and(|&(last, _)| last == chunk) {
                 continue;
             }
-            let params = wgpu::BindGroupEntry {
-                binding: 4,
-                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                    buffer: &packed.uniform_chunks[chunk],
-                    offset: 0,
-                    size: wgpu::BufferSize::new(32),
-                }),
-            };
-            let transaction = packed.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("Packed transaction"),
-                layout: &packed.layout,
-                entries: &[
-                    view(0, &targets.words),
-                    view(1, &targets.depth),
-                    view(2, &stencil.words),
-                    view(3, &stencil.candidates),
-                    params,
-                ],
-            });
-            bindings.push((chunk, transaction));
+            if surface.is_none() {
+                if self.packed.cached_bindings.len() <= chunk {
+                    self.packed.cached_bindings.resize(chunk + 1, None);
+                }
+                let uniform_buf = &self.packed.uniform_chunks[chunk];
+                let device = &self.packed.device;
+                let layout = &self.packed.layout;
+                let cached = self.packed.cached_bindings[chunk].get_or_insert_with(|| {
+                    let params = wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                            buffer: uniform_buf,
+                            offset: 0,
+                            size: wgpu::BufferSize::new(32),
+                        }),
+                    };
+                    device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("Packed transaction"),
+                        layout,
+                        entries: &[
+                            view(0, &targets.words),
+                            view(1, &targets.depth),
+                            view(2, &stencil.words),
+                            view(3, &stencil.candidates),
+                            params,
+                        ],
+                    })
+                });
+                bindings.push((chunk, cached.clone()));
+            } else {
+                let params = wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: &self.packed.uniform_chunks[chunk],
+                        offset: 0,
+                        size: wgpu::BufferSize::new(32),
+                    }),
+                };
+                let transaction = self.packed.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("Packed transaction"),
+                    layout: &self.packed.layout,
+                    entries: &[
+                        view(0, &targets.words),
+                        view(1, &targets.depth),
+                        view(2, &stencil.words),
+                        view(3, &stencil.candidates),
+                        params,
+                    ],
+                });
+                bindings.push((chunk, transaction));
+            }
         }
+        let packed = &self.packed;
         let attachment = |view| {
             Some(wgpu::RenderPassColorAttachment {
                 view,
@@ -976,6 +1013,12 @@ pub fn packed_joins_waves(composite: &PackedComposite<'_>) -> bool {
 /// (TEST CX,CX at 0x00437894), whose warp thunk (0x00495530) calls the plain
 /// leaf with warp 0. Unit 0x0073B140, the voxel body these draws come from,
 /// passes DrawVoxelBody's colour word there.
+/// Whether `instance` uses a warping destination read (`BlitTransLucent*Warp`),
+/// which cannot be approximated by standard hardware alpha blending.
+pub fn is_warp_instance(instance: &SpriteInstance, render_z: RenderZPolicy) -> bool {
+    warps(instance, render_z)
+}
+
 pub(super) fn warps(instance: &SpriteInstance, render_z: RenderZPolicy) -> bool {
     instance.draw_state.native_selector_bits() & 8 != 0
         && !matches!(

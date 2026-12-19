@@ -767,7 +767,7 @@
           "game_speed": 1,
           "harvester_truce": false,
           "host_rules": {
-            "superweapon_limit": 20,
+            "superweapon_limit": 250,
             "terrain_deformation": true
           },
           "mcv_redeploy": true,

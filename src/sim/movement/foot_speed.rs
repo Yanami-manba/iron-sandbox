@@ -1,3 +1,4 @@
+// Modified for IronSandbox (2026-12-17) — GPLv3-only
 //! Shared Foot speed inputs and the exact retained native fraction.
 use crate::rules::object_type::ObjectType;
 use crate::rules::ruleset::RuleSet;
@@ -73,6 +74,33 @@ pub(crate) fn owner_current_speed_from_native_fraction(
     // Phobos FootClass_GetMovementSpeed_SpeedMultiplier (0x4DB218, 6 bytes
     // replaced): the final int times the active effects' product, cast by C++.
     crate::sim::attach_effect::scale_i32(speed, ae_speed_multiplier)
+}
+
+/// Apply the offline trainer / Armory 2.0 refit speed percentage (`100` = unmodified)
+/// to a final per-frame movement speed budget. Returns `speed` untouched whenever
+/// `pct == 100` or `speed <= 0` so vanilla / replay / network movement is bit-identical.
+#[inline]
+pub(crate) fn apply_trainer_refit_speed_pct(speed: i32, pct: u32) -> i32 {
+    if pct == 100 || speed <= 0 {
+        return speed;
+    }
+    ((i64::from(speed) * i64::from(pct)) / 100).max(1) as i32
+}
+
+/// Apply [`crate::sim::cheats::trainer_refit_speed_pct`] to `speed` when `debug_tools`
+/// is supplied (strictly offline-trainer gated).
+#[inline]
+pub(crate) fn apply_trainer_refit_speed(
+    speed: i32,
+    debug_tools: Option<&crate::sim::world::gated::DebugTools>,
+    entity_id: u64,
+    frame: u32,
+) -> i32 {
+    let Some(debug_tools) = debug_tools else {
+        return speed;
+    };
+    let pct = crate::sim::cheats::trainer_refit_speed_pct(debug_tools, entity_id, frame);
+    apply_trainer_refit_speed_pct(speed, pct)
 }
 
 /// Fixed-input adapter for older component fixtures; production reads the
@@ -203,6 +231,86 @@ mod tests {
         assert_eq!(speed(0.0), 0);
         assert_eq!(speed(-1.0), -30);
         assert_eq!(speed(f64::NAN), i32::MIN, "C++'s out-of-range/NaN int cast");
+    }
+
+    #[test]
+    fn trainer_refit_speed_pct_scales_cryo_and_magnetron_and_leaves_vanilla_unchanged() {
+        use crate::rules::ini_parser::IniFile;
+        use crate::sim::cheats::DebugSessionContext;
+        use crate::sim::combat::EntityDamageEvent;
+        use crate::sim::house_state::HouseState;
+        use crate::sim::world::Simulation;
+
+        assert_eq!(apply_trainer_refit_speed_pct(20, 100), 20);
+        assert_eq!(apply_trainer_refit_speed_pct(20, 80), 16);
+        assert_eq!(apply_trainer_refit_speed_pct(20, 60), 12);
+        assert_eq!(apply_trainer_refit_speed_pct(20, 25), 5);
+        assert_eq!(apply_trainer_refit_speed_pct(3, 25), 1, "positive speed floors at 1");
+        assert_eq!(apply_trainer_refit_speed_pct(0, 25), 0, "zero speed stays 0");
+
+        let rules = RuleSet::from_ini(&IniFile::from_str(
+            "[Countries]\n0=Americans\n1=Soviets\n\
+             [InfantryTypes]\n0=E1\n\
+             [VehicleTypes]\n0=MTNK\n\
+             [Warheads]\n0=AP\n\
+             [E1]\nStrength=200\nArmor=none\n\
+             [MTNK]\nStrength=1000\nArmor=heavy\n\
+             [AP]\nVerses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%\n",
+        ))
+        .unwrap();
+        let mut sim = Simulation::new();
+        sim.resolve_type_handles(&rules);
+        let americans = sim.interner.intern("Americans");
+        let soviets = sim.interner.intern("Soviets");
+        sim.houses
+            .register(HouseState::new(americans, 0, None, true, 0, 10));
+        sim.houses
+            .register(HouseState::new(soviets, 1, None, false, 1, 10));
+        sim.session.set_current_house_for_test(Some(americans));
+        sim.session.set_binary_frame_for_test(10);
+        sim.set_debug_session_context(DebugSessionContext::Offline);
+
+        let cryo_inf = sim.spawn_object("E1", "Americans", 5, 5, 0, &rules).unwrap();
+        let mag_tank = sim.spawn_object("MTNK", "Americans", 6, 5, 0, &rules).unwrap();
+        let enemy = sim.spawn_object("MTNK", "Soviets", 8, 5, 0, &rules).unwrap();
+        let wh = sim.interner.intern("AP");
+
+        // Un-debuffed enemy => 100% (unmodified).
+        assert_eq!(apply_trainer_refit_speed(20, Some(&sim.debug_tools), enemy, 10), 20);
+
+        // Equip AlliedCryoRefit: 1st hit => 80% (16), 2nd hit => 60% (12), 3rd hit => 25% (5).
+        sim.trainer_update_commander_profile(|p| {
+            p.armory
+                .slot_blueprints
+                .insert("allied_cryo".into(), "refit_allied_cryo".into());
+        })
+        .unwrap();
+        let cryo_hit = EntityDamageEvent::area(enemy, 10, 0, cryo_inf, Some(americans), wh);
+        sim.commit_noncombat_aoe_hits(&rules, None, &[cryo_hit], &mut Default::default());
+        assert_eq!(apply_trainer_refit_speed(20, Some(&sim.debug_tools), enemy, 10), 16);
+        sim.commit_noncombat_aoe_hits(&rules, None, &[cryo_hit], &mut Default::default());
+        assert_eq!(apply_trainer_refit_speed(20, Some(&sim.debug_tools), enemy, 10), 12);
+        sim.commit_noncombat_aoe_hits(&rules, None, &[cryo_hit], &mut Default::default());
+        assert_eq!(apply_trainer_refit_speed(20, Some(&sim.debug_tools), enemy, 10), 5);
+        // After expiry (10 + 90 = 100): back to 100% unmodified.
+        assert_eq!(apply_trainer_refit_speed(20, Some(&sim.debug_tools), enemy, 100), 20);
+
+        // Equip Side3SlowBeamRefit: vehicle hit slows enemy to 60% (12).
+        let enemy2 = sim.spawn_object("MTNK", "Soviets", 9, 5, 0, &rules).unwrap();
+        sim.trainer_update_commander_profile(|p| {
+            p.armory.slot_blueprints.clear();
+            p.armory
+                .slot_blueprints
+                .insert("side3_mbt".into(), "refit_side3_magnetron".into());
+        })
+        .unwrap();
+        let mag_hit = EntityDamageEvent::area(enemy2, 10, 0, mag_tank, Some(americans), wh);
+        sim.commit_noncombat_aoe_hits(&rules, None, &[mag_hit], &mut Default::default());
+        assert_eq!(apply_trainer_refit_speed(20, Some(&sim.debug_tools), enemy2, 10), 12);
+
+        // Network context => strictly unmodified.
+        sim.set_debug_session_context(DebugSessionContext::Network);
+        assert_eq!(apply_trainer_refit_speed(20, Some(&sim.debug_tools), enemy2, 10), 20);
     }
 
     /// Physical Battle rules in authored legal ground/water arenas. Actual

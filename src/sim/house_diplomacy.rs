@@ -812,7 +812,9 @@ pub(crate) fn computer_paranoid(
         let owner = houses.order()[index];
         index += 1;
         if !houses.get(&owner).is_some_and(|house| {
-            !house.is_defeated() && !house.is_controlled_by_human(session.rule_policy())
+            !house.is_defeated()
+                && !house.is_controlled_by_human(session.rule_policy())
+                && !house.is_paranoid_exempt()
         }) {
             continue;
         }
@@ -820,7 +822,10 @@ pub(crate) fn computer_paranoid(
         while peer_index < houses.order().len() {
             let other = houses.order()[peer_index];
             peer_index += 1;
-            let Some(peer) = houses.get(&other).filter(|peer| !peer.is_defeated()) else {
+            let Some(peer) = houses
+                .get(&other)
+                .filter(|peer| !peer.is_defeated() && !peer.is_paranoid_exempt())
+            else {
                 continue;
             };
             // Itself too: CanAlly refuses it.

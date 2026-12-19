@@ -1532,8 +1532,13 @@ impl RadiationState {
                         .unwrap_or(FALLBACK_BOUNDS);
                     for_each_square_cell(center, spread, bounds, |cell| {
                         self.cells.remove(&cell);
+                        if let Some(sites) = self.site_cells.get_mut(&cell) {
+                            sites.remove(&id);
+                            if sites.is_empty() {
+                                self.site_cells.remove(&cell);
+                            }
+                        }
                     });
-                    self.remove_site_cells(id);
                 }
                 light_deltas.push(RadiationLightDelta {
                     site: id,
@@ -1542,13 +1547,6 @@ impl RadiationState {
                 });
             }
         }
-    }
-
-    fn remove_site_cells(&mut self, id: RadSiteId) {
-        self.site_cells.retain(|_, sites| {
-            sites.remove(&id);
-            !sites.is_empty()
-        });
     }
 
     /// One decay step: subtract `falloff / level_steps` from every cell of

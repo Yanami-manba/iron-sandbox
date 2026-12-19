@@ -1,3 +1,4 @@
+// Modified for IronSandbox (2026-12-17) — GPLv3-only
 //! Building a `RuleSet`: projecting processed rules layers (and INI test
 //! fixtures) into the typed registries, binding type sound and EVA
 //! references, and projecting the country and side registry.
@@ -82,6 +83,13 @@ impl RuleSet {
                 id.to_owned(),
                 WarheadHandle(rules.warhead_types.len() as u32 - 1),
             );
+        }
+        // Final sweep after all synthetic warhead injections (e.g. Phobos default `RadSite`):
+        // ensure every Ares warhead carries slots for all custom `[ArmorTypes]`.
+        if let Some(armors) = processed.ares_armors() {
+            for warhead in &mut rules.warhead_types {
+                warhead.extend_ares_verses_from_catalog(armors);
+            }
         }
         rules.kratos = processed.kratos_inputs().decide(kratos_global, &reads);
         let npatch_inputs = processed.npatch_inputs();
@@ -401,7 +409,7 @@ impl RuleSet {
                 warhead.anim_list = anim_list.to_vec();
                 warhead.debris_types = debris_types.to_vec();
                 warhead.verses_f64 = verses.map(|value| f64::from_bits(value.bits()));
-                warhead.install_ares_verses(ares_verses);
+                warhead.install_ares_verses(ares_verses, processed.ares_armors());
             }
         }
         for (name, particle_system) in processed.warhead_particle_states() {
@@ -2166,6 +2174,7 @@ impl RuleSet {
             personalities,
             commander_feedback: crate::rules::personality::parse_commander_feedback(ini),
             vera_ai: crate::rules::vera_ai::VeraAiRules::built_in(),
+            base_tech_manifest: crate::rules::base_tech_manifest::BaseTechManifest::from_base_ini(ini),
             end_game_screens: crate::rules::end_game::parse_end_game_screens(
                 ini,
                 &parse_registry(ini, "EndGameScreens"),
@@ -2267,6 +2276,8 @@ impl RuleSet {
             elevation_model,
             radiation,
             radiation_site_warhead: None,
+            spawner_child_types: std::collections::BTreeSet::new(),
+            spawner_child_types_resolved: false,
             shield_types,
             insignia_types,
             phobos_draw_globals,

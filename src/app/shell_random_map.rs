@@ -1100,7 +1100,7 @@ pub fn start_random_map_generation(
     let Some(asset_manager) = manager else {
         return false;
     };
-    let mode_rules = match crate::rules::retail_sources::select_mode_ini(
+    let mut mode_rules = match crate::rules::retail_sources::select_mode_ini(
         asset_manager,
         mode_file.as_deref(),
     ) {
@@ -1110,6 +1110,16 @@ pub fn start_random_map_generation(
             return false;
         }
     };
+    if !network {
+        let reads_ares = native_rules
+            .as_deref()
+            .is_some_and(|owner| owner.reads_ares_way());
+        mode_rules = crate::app::rmg_prep::overlay_offline_skirmish_client_inis(
+            asset_manager,
+            reads_ares,
+            mode_rules,
+        );
+    }
     if map_storage_decision.reinitialize
         && let Some(owner) = native_rules.as_deref_mut()
         && let Some(runtime) = sim_runtime.write_sim(SimWrite::Lifecycle)

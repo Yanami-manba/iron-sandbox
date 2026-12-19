@@ -413,20 +413,37 @@ impl SaveRepository {
         Self::read_browser_metadata(reader)
     }
 
+    /// Hard cap on `GameSnapshotHeader` metadata probing (256 KiB) so a corrupt
+    /// string-length prefix in a huge file cannot read the entire file into RAM
+    /// when listing saves.
+    const MAX_BROWSER_METADATA_BYTES: usize = 256 * 1024;
+
     /// SaveInfo681840/559ED0 needs metadata, not the simulation body. Reuse
     /// the one snapshot parser with a growing prefix: strings can exceed a
     /// fixed page, but ordinary headers must not read a 200 MB saved world.
     pub fn read_browser_metadata(mut reader: impl io::Read) -> io::Result<GameSnapshotHeader> {
         use std::io::Read;
         let mut prefix = Vec::new();
-        let mut next = 64;
+        let mut next = 64u64;
         loop {
-            let added = reader.by_ref().take(next).read_to_end(&mut prefix)?;
+            let remaining = Self::MAX_BROWSER_METADATA_BYTES.saturating_sub(prefix.len());
+            if remaining == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "snapshot header exceeds maximum browser metadata size",
+                ));
+            }
+            let added = reader
+                .by_ref()
+                .take(next.min(remaining as u64))
+                .read_to_end(&mut prefix)?;
             match GameSnapshot::read_metadata(&prefix) {
                 Ok(header) => return Ok(header),
                 Err(SnapshotError::DeserializeFailed(
                     crate::util::save_codec::Error::UnexpectedEnd,
-                )) if added != 0 => next = prefix.len() as u64,
+                )) if added != 0 && prefix.len() < Self::MAX_BROWSER_METADATA_BYTES => {
+                    next = prefix.len() as u64;
+                }
                 Err(error) => {
                     return Err(io::Error::new(io::ErrorKind::InvalidData, error));
                 }

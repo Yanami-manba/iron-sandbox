@@ -36,7 +36,7 @@ const FILE_LIMIT: u64 = 8 * 1024 * 1024;
 /// beside them, the files a launcher writes for a match, VERA's settings,
 /// and Red Alert 2's own. The selected mod's declared root and catalog names
 /// are supplied by the process asset owner rather than listed here.
-const GAME_INIS: [&str; 17] = [
+const GAME_INIS: [&str; 18] = [
     "langrule.ini",
     "tmcj4f.ini",
     "spawn.ini",
@@ -50,6 +50,7 @@ const GAME_INIS: [&str; 17] = [
     "eva.ini",
     "theme.ini",
     "battle.ini",
+    "battleclient.ini",
     "rmg.ini",
     "temperat.ini",
     "snow.ini",
@@ -88,7 +89,10 @@ impl MapAdditions {
         map: &str,
         mode: &crate::skirmish_launch::SkirmishLaunchMode,
     ) -> Result<Option<Self>, String> {
-        let Some(client) = assets.client_install() else {
+        let Some(client) = assets
+            .client_install()
+            .filter(|client| client.skirmish_authoritative())
+        else {
             return Ok(None);
         };
         let Some(map) = client

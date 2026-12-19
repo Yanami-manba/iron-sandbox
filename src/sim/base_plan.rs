@@ -1,3 +1,4 @@
+// Modified for IronSandbox (2026-12-17) — GPLv3-only
 //! Ordered House `BaseClass` plan state and its bounded lifecycle mutations.
 //!
 //! The vector is independent of production's ready queues. Ordinary planning,
@@ -89,8 +90,11 @@ impl BasePlanState {
     }
 
     /// The ordered insert at `index`: the node there and the rest shift up.
+    /// Clamps `index` to `self.nodes.len()` so an empty campaign base plan can
+    /// never panic on an out-of-bounds insert.
     pub fn insert(&mut self, index: usize, node: BasePlanNode) {
-        self.nodes.insert(index, node);
+        let clamped = index.min(self.nodes.len());
+        self.nodes.insert(clamped, node);
     }
 
     /// The site search stores its cell in node `index`; a node that may
@@ -120,6 +124,17 @@ impl BasePlanState {
         {
             next.type_or_control = defense_type;
             next.packed_cell = packed_cell;
+        }
+    }
+
+    /// Rebind an existing node whose placed structure converted in-place to a
+    /// different `BuildingType` at `packed_cell`, without touching neighboring slots.
+    pub fn rebind_placed(&mut self, index: usize, type_index: i32, packed_cell: u32) {
+        if let Some(node) = self.nodes.get_mut(index) {
+            node.type_or_control = type_index;
+            node.packed_cell = packed_cell;
+            node.filled = true;
+            node.retry_count = 0;
         }
     }
 
@@ -295,7 +310,8 @@ impl BasePlanState {
     /// right after node `index`. The vector grows by 10 (`0x0042E709`), so
     /// the insert never fails.
     pub fn insert_after(&mut self, index: usize, node: BasePlanNode) {
-        self.nodes.insert(index + 1, node);
+        let at = index.saturating_add(1).min(self.nodes.len());
+        self.nodes.insert(at, node);
     }
 
     /// The ordered shift-left removal every caller inlines (`DynamicVector`
@@ -567,5 +583,31 @@ mod tests {
         plan.move_ahead(9, 0);
         let order: Vec<i32> = plan.nodes.iter().map(|node| node.type_or_control).collect();
         assert_eq!(order, vec![3, 1, 2]);
+    }
+
+    #[test]
+    fn insert_past_end_on_empty_base_plan_clamps_without_panicking() {
+        let mut plan = BasePlanState::default();
+        assert!(plan.nodes.is_empty());
+        plan.insert(1, node(42, 10, 20, false, 0));
+        assert_eq!(plan.nodes.len(), 1);
+        assert_eq!(plan.nodes[0].type_or_control, 42);
+        plan.insert(99, node(77, 12, 24, false, 0));
+        assert_eq!(plan.nodes.len(), 2);
+        assert_eq!(plan.nodes[1].type_or_control, 77);
+    }
+
+    #[test]
+    fn insert_after_past_end_clamps_without_panicking() {
+        let mut plan = BasePlanState::default();
+        plan.insert_after(0, node(5, 1, 1, false, 0));
+        assert_eq!(plan.nodes.len(), 1);
+        plan.insert_after(usize::MAX, node(6, 2, 2, false, 0));
+        plan.insert_after(40, node(7, 3, 3, false, 0));
+        let order: Vec<i32> = plan.nodes.iter().map(|n| n.type_or_control).collect();
+        assert_eq!(order, vec![5, 6, 7]);
+        plan.insert_after(0, node(8, 4, 4, false, 0));
+        let order: Vec<i32> = plan.nodes.iter().map(|n| n.type_or_control).collect();
+        assert_eq!(order, vec![5, 8, 6, 7]);
     }
 }

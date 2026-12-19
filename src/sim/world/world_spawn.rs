@@ -1,3 +1,4 @@
+// Modified for IronSandbox (2026-12-17) — GPLv3-only
 //! Entity spawning for the Simulation.
 //!
 //! Handles spawning entities from map data (`spawn_from_map`) and from
@@ -14,7 +15,7 @@ mod wall_unlimbo;
 pub use construction::TypeFacts;
 pub(in crate::sim) use construction::TypeProjectionWrite;
 pub(crate) use construction::{CrushableFacts, MoverFacts};
-pub(crate) use mcv_deploy::deploy_origin_from_unit_cell;
+pub use mcv_deploy::deploy_origin_from_unit_cell;
 use mcv_deploy::undeploy_unit_cell;
 
 use crate::sim::house_tracking::HouseTracking;
@@ -3705,7 +3706,7 @@ impl Simulation {
                 registry,
                 yard,
                 origin,
-                None,
+                Some(owner_id),
                 None,
                 None,
             )
@@ -3718,7 +3719,13 @@ impl Simulation {
             && !owner_is_human(&self.session, &self.houses, owner_id)
             && let Some(yard) = yard
         {
-            crate::sim::build_site::flush_for_placement(
+            let allow_ruins = crate::sim::cheats::trainer_build_on_ruins_for(
+                &self.session,
+                &self.debug_tools,
+                &self.houses,
+                owner_id,
+            );
+            crate::sim::build_site::flush_for_placement_with_ruins(
                 self.playfield_bounds(),
                 self.playfield_size_height(),
                 &self.substrate.occupancy,
@@ -3733,6 +3740,11 @@ impl Simulation {
                 yard,
                 origin,
                 owner_id,
+                crate::sim::build_site::RuinPlacementGuard::from_flags(
+                    allow_ruins,
+                    &self.trigger_runtime,
+                    &self.debug_tools.protected_entity_ids,
+                ),
             );
             self.apply_call_follow_ups(rules, frame_effects);
         }
@@ -3766,7 +3778,7 @@ impl Simulation {
             registry,
         );
         if !placeable {
-            log::info!("MCV deploy blocked at origin {origin:?}");
+            log::debug!("MCV deploy blocked at origin {origin:?}");
             // `0x007394E0..0x0073950A`: EVA CannotDeployHere only for the
             // local player's (`IsHumanPlayer`, carried by the event's owner)
             // non-`ResourceGatherer=` unit; a blocked Slave Miner is silent.
@@ -3797,6 +3809,18 @@ impl Simulation {
         }
         // An admitted foundation lies on real cells, so the origin is on the map.
         let (rx, ry) = (origin.0 as u16, origin.1 as u16);
+        if source_facing == deploy_facing
+            && let Some(yard) = yard
+        {
+            self.trainer_clear_ruins_under_footprint(
+                owner_id,
+                yard,
+                origin,
+                rules,
+                registry,
+                frame_effects,
+            );
+        }
 
         if source_facing != deploy_facing {
             // `0x007395EF..0x0073965F`: Do_Turn unless already turning, OVER_OUT

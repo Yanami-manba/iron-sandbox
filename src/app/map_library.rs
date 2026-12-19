@@ -452,7 +452,12 @@ fn append_rows(
     // A selected client install supplies its own scenario list. Only ordinary
     // map discovery adopts an unrelated loose file without a player choosing it.
     let discover_loose = assets
-        .and_then(|assets| assets.client_install().zip(assets.mod_dir()))
+        .and_then(|assets| {
+            assets
+                .client_install()
+                .filter(|client| client.skirmish_authoritative())
+                .zip(assets.mod_dir())
+        })
         .is_none();
     let mut taken: HashMap<String, usize> = records
         .iter()
@@ -1004,6 +1009,8 @@ mod tests {
                     maps: vec![],
                     modes: vec![],
                     theme: Default::default(),
+                    root: dir.path().to_path_buf(),
+                    owns_skirmish: true,
                 })),
                 ..Default::default()
             });

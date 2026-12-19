@@ -38,3 +38,9 @@ tools/spatial_oracle/ground_transport_deploy.json -text
 tools/rules_oracle/session_country_starting_ownership.json -text
 tools/rules_oracle/country_veterancy.json -text
 tools/spatial_oracle/no_manual_fire.json -text
+# Windows launcher scripts & packaging manifests preserve exact CRLF (and UTF-8 BOM on .ps1) across checkouts and git archive zipballs.
+packaging/*.ps1 -text
+packaging/*.bat text eol=crlf
+packaging/*.ini text eol=crlf
+packaging/*.txt text eol=crlf
+packaging/*.py text eol=lf

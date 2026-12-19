@@ -1,3 +1,4 @@
+// Modified for IronSandbox (2026-12-17) — GPLv3-only
 //! LAN BB app boundary: original lobby owner005DC350, proc005DDBD0,
 //! join validation005DF410 and receive005E00B0. Transport supplies discovery
 //! and replies here; only MatchSession owns admitted participants/setup.
@@ -1863,7 +1864,7 @@ mod tests {
         let csf = crate::assets::csf_file::test_csf(&[("TXT_REQUEST_DENIED", "Request denied")]);
         assert_eq!(
             crate::i18n::label(Some(&csf), denial_modal(8, false).unwrap(), ""),
-            "VERA20k build or enabled gameplay features differ."
+            "IronSandbox build or enabled gameplay features differ."
         );
         assert_eq!(
             crate::i18n::label(Some(&csf), "TXT_REQUEST_DENIED", ""),

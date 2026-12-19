@@ -744,6 +744,14 @@ fn voxel_palette_demand(
         // active house carries, so their ramp rows must be uploaded up front
         // like the relation bands' are.
         colors.extend(rules.enemy_team_palette.entries().iter().copied());
+        // Pre-upload every valid `[Colors]` scheme row below `RELATION_SELF` so
+        // dynamic single-player sandbox houses spawned mid-match never sample
+        // an uninitialized zero (pitch-black) row in `voxel_house_ramp_tex`.
+        let max_scheme = rules
+            .color_schemes
+            .len()
+            .min(usize::from(crate::rules::house_colors::RELATION_SELF.0));
+        colors.extend((0..max_scheme).map(|idx| HouseColorIndex(idx as u8)));
         colors.extend(
             rules
                 .projectiles_iter()
@@ -1098,4 +1106,24 @@ fn voxel_palette_demand_keeps_kirov_type_color_without_a_matching_house() {
         colors.contains(&gold),
         "Bullet type Color must be uploaded without a LightGold house"
     );
+}
+
+#[test]
+fn voxel_palette_demand_preloads_all_valid_color_schemes_for_dynamic_ai() {
+    use crate::rules::house_colors::HouseColorIndex;
+    use crate::rules::ini_parser::IniFile;
+    use crate::rules::ruleset::RuleSet;
+
+    let rules = RuleSet::from_ini(&IniFile::from_str(
+        "[Colors]\nGold=28,225,225\nRed=0,255,220\nGreen=85,220,210\nCyan=128,220,220\n",
+    ))
+    .expect("color rules");
+    let houses = HouseColorMap::from([("Player".to_owned(), HouseColorIndex(0))]);
+    let colors = voxel_palette_demand(&houses, Some(&rules));
+    for idx in 0..rules.color_schemes.len() {
+        assert!(
+            colors.contains(&HouseColorIndex(idx as u8)),
+            "color scheme {idx} must be pre-uploaded in voxel_house_ramp_tex for dynamic AI houses"
+        );
+    }
 }

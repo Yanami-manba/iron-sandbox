@@ -238,6 +238,22 @@ impl AresWarheadVerses {
         }
     }
 
+    /// Fill any custom armor slots registered in `catalog` after this warhead's
+    /// last read pass (e.g., late-allocated `[CombatDamage] C4Warhead=` entries),
+    /// preserving the exact Ares default-inheritance semantics.
+    pub fn extend_missing_armors(&mut self, catalog: &ArmorCatalog) {
+        for (index, armor) in catalog.armors.iter().enumerate() {
+            if index == self.entries.len() {
+                let inherited = armor
+                    .default_index
+                    .and_then(|idx| self.entries.get(idx.index()))
+                    .copied()
+                    .unwrap_or(armor.default_verses);
+                self.entries.push(inherited);
+            }
+        }
+    }
+
     pub fn interaction(&self, armor: ArmorId) -> ArmorInteraction {
         self.entries
             .get(armor.index())

@@ -1,3 +1,4 @@
+// Modified for IronSandbox (2026-12-17) — GPLv3-only
 //! The `TechnoClass::AI_Update` common body the per-category shell runs for
 //! each live Techno: veterancy promotion, house and self heal, the target
 //! drops and reach checks, the pre/post-mission bracket around the `+0xC4`
@@ -274,6 +275,12 @@ fn phobos_house_self_heal_step(
     if amount == 0 {
         return false;
     }
+    let heal_mult = houses
+        .get(&entity.owner())
+        .map_or(1, |h| h.trainer_heal_rate_multiplier()) as i32;
+    if amount > 0 && heal_mult > 1 {
+        amount = amount.saturating_mul(heal_mult);
+    }
     if amount >= deficit {
         amount = deficit;
     }
@@ -360,7 +367,14 @@ fn house_heal_arm(
     } else {
         rules.general.self_heal_unit_amount
     };
-    let step = amount.wrapping_mul(count);
+    let heal_mult = houses
+        .get(&entity.owner())
+        .map_or(1, |h| h.trainer_heal_rate_multiplier()) as i32;
+    let step = if amount > 0 && heal_mult > 1 {
+        amount.wrapping_mul(count).saturating_mul(heal_mult)
+    } else {
+        amount.wrapping_mul(count)
+    };
     let Some(entity) = substrate.entities.get_mut(id) else {
         return;
     };
@@ -520,6 +534,7 @@ fn heal_upgraded_riders(
 /// Original corpus: building_art_transition.json. After non-Greater health,
 /// virtual1C8 is Object GetHeight5F5F40, which also retires smoke below -10
 /// leptons relative to the live ground surface and explicit OnBridge offset.
+#[cfg(test)]
 pub(super) fn self_heal_step(
     interner: &StringInterner,
     session: &ScenarioSession,
@@ -527,6 +542,18 @@ pub(super) fn self_heal_step(
     resolved_terrain: &Option<ResolvedTerrainGrid>,
     id: u64,
     rules: &RuleSet,
+) -> bool {
+    self_heal_step_with_mult(interner, session, substrate, resolved_terrain, id, rules, 1)
+}
+
+pub(super) fn self_heal_step_with_mult(
+    interner: &StringInterner,
+    session: &ScenarioSession,
+    substrate: &mut ObjectSubstrate,
+    resolved_terrain: &Option<ResolvedTerrainGrid>,
+    id: u64,
+    rules: &RuleSet,
+    trainer_heal_mult: u32,
 ) -> bool {
     // VERA's Extra Upgrade Crates heal their Healing crates' share every
     // `HEAL_PERIOD` frames. Riders in limbo (garrison occupants,
@@ -549,7 +576,7 @@ pub(super) fn self_heal_step(
     };
     // Ares 3.0 1004B820 (hook 0x6FA743) adds GetSelfHealAmount (10044E80)
     // in place of the eligibility virtual and its `+1`.
-    let amount = if rules.ares() {
+    let mut amount = if rules.ares() {
         crate::sim::combat::veterancy::ares_self_heal_amount(
             entity,
             object,
@@ -571,6 +598,23 @@ pub(super) fn self_heal_step(
                 ),
         )
     };
+    let overcap_mult = entity.veterancy.overcap_self_heal_multiplier();
+    if amount == 0 && overcap_mult > 1 {
+        let interval =
+            crate::sim::combat::veterancy::self_heal_interval_frames(rules.general.repair_rate_minutes);
+        let hp = entity.health.current();
+        if hp > 0
+            && hp < object.strength
+            && (session.binary_frame() as i32).checked_rem(interval) == Some(0)
+        {
+            amount = 1;
+        }
+    }
+    let combined_mult = overcap_mult.saturating_mul(trainer_heal_mult.max(1));
+    if amount > 0 && combined_mult > 1 {
+        let missing = object.strength.saturating_sub(entity.health.current()).max(0);
+        amount = amount.saturating_mul(combined_mult as i32).min(missing);
+    }
     let crate_heal = if crate_heal_frame {
         entity.seldom.crate_multipliers.heal_amount(object.strength)
     } else {
@@ -2010,19 +2054,25 @@ pub(super) fn techno_after_acquisition(
     }
     // Ares 3.0 1004B820 (hook 0x6FA743): a crashing or sinking techno skips
     // both pulses, resuming at the cloak tick (0x6FA941).
+    let entity_owner = entity.owner();
     let heals = if rules.ares() {
         !entity.crash.is_crashing() && !entity.sinking.is_active()
     } else {
         !quiet
     };
     if heals {
-        if self_heal_step(
+        let trainer_heal_mult = sim
+            .houses
+            .get(&entity_owner)
+            .map_or(1, |h| h.trainer_heal_rate_multiplier());
+        if self_heal_step_with_mult(
             &sim.interner,
             &sim.session,
             &mut sim.substrate,
             &sim.map.resolved_terrain,
             id,
             rules,
+            trainer_heal_mult,
         ) {
             // Phobos bugfix 0x6FA781, the stock `SelfHealing=yes` tail: a
             // building that crosses ConditionYellow or keeps Height < -10
@@ -2777,7 +2827,7 @@ pub(super) fn techno_common_post(
     );
     // Installed Ares6FAF0D ->10053DF0, after the ordinary Techno tail.
     // No global frame sweep: limbo/skipped/dead visits never reach this slot.
-    if rules.ares() {
+    if rules.ares() || sim.entity_needs_offline_ares_emp_tick(id) {
         sim.tick_ares_emp(id, rules, effects);
     }
 }

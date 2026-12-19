@@ -204,6 +204,18 @@ impl VxlFile {
         let native_body: std::sync::Arc<[u8]> = std::sync::Arc::from(body);
 
         // Parse each limb: header + tailer + voxel data.
+        const MAX_VXL_LIMBS: usize = 512;
+        const MAX_VXL_DECODED_VOXELS: usize = 50_000_000;
+        if (limb_count as usize) > MAX_VXL_LIMBS {
+            return Err(AssetError::ParseError {
+                format: "VXL".to_string(),
+                detail: format!(
+                    "VXL limb count {} exceeds file limit ({MAX_VXL_LIMBS})",
+                    limb_count
+                ),
+            });
+        }
+        let mut decoded_voxels: usize = 0;
         let mut limbs: Vec<VxlLimb> = Vec::with_capacity(limb_count as usize);
         for i in 0..limb_count as usize {
             let limb: VxlLimb = parse_limb(
@@ -215,6 +227,15 @@ impl VxlFile {
                 tailers_start,
                 &native_body,
             )?;
+            decoded_voxels = decoded_voxels
+                .checked_add(limb.voxels.len())
+                .filter(|&total| total <= MAX_VXL_DECODED_VOXELS)
+                .ok_or_else(|| AssetError::ParseError {
+                    format: "VXL".to_string(),
+                    detail: format!(
+                        "Decoded VXL voxel count exceeds file budget ({MAX_VXL_DECODED_VOXELS})"
+                    ),
+                })?;
             limbs.push(limb);
         }
 
@@ -316,10 +337,11 @@ fn parse_limb(
         .and_then(SectionTailer::parse)
         .ok_or_else(past_the_file)?;
 
-    // Decode voxels from body data using span offsets.
+    // Decode voxels from the authoritative `native_body` slice (matching `native_spans`).
+    let _ = body_start;
     let voxels: Vec<VxlVoxel> = vxl_decode::decode_limb_voxels(
-        data,
-        body_start,
+        native_body.as_ref(),
+        0,
         span_start_off,
         span_end_off,
         data_span_off,

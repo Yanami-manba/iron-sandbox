@@ -25,15 +25,38 @@ impl PersistenceState {
     /// (`RetailOptionsProfile::save_compression`): retail saves stay
     /// byte-for-byte unless the player opts in.
     pub fn new(save_compression: bool) -> Self {
+        Self::new_with_directory(None, save_compression)
+    }
+
+    /// Construct persistence state anchored to an explicit `saves/` directory
+    /// inside IronSandbox's own `settings_dir` when available, guaranteeing zero
+    /// writes to the player's read-only game installation directory.
+    pub fn new_with_directory(directory: Option<PathBuf>, save_compression: bool) -> Self {
         let storage = if save_compression {
             save_storage::StorageMode::Zlib
         } else {
             save_storage::StorageMode::Plain
         };
+        let repository = match directory {
+            Some(dir) => SaveRepository::at(dir).with_storage(storage),
+            None => {
+                #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+                {
+                    SaveRepository::at(
+                        crate::util::config::active_settings_dir_for_runtime().join("saves"),
+                    )
+                    .with_storage(storage)
+                }
+                #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+                {
+                    SaveRepository::new().with_storage(storage)
+                }
+            }
+        };
         Self {
             initial_campaign_save_attempted: false,
             pending_load: None,
-            repository: SaveRepository::new().with_storage(storage),
+            repository,
             autosave: Autosave::default(),
         }
     }

@@ -6,7 +6,7 @@ lang: en
 
 # Ghidra working notes
 
-[AGENTS.md](../../AGENTS.md) defines evidence and delivery. These notes cover tool
+[CONTRIBUTING.md](../../CONTRIBUTING.md) defines evidence and delivery. These notes cover tool
 behavior and recurring interpretation errors; choose the investigation method yourself.
 
 For repeatable static byte reads, disassembly, direct caller candidates and field

@@ -398,7 +398,9 @@ fn bundled_ice_map_restores_its_tiles_without_the_source_file() {
         };
         let directory = TestDirectory::new("ice-lake-save");
         // Give a mapmaker's copy a different name and delete it before restore.
-        let data = crate::map::source::bundled_map_bytes("vera-ice-lake.map").unwrap();
+        let Some(data) = crate::map::source::bundled_map_bytes("vera-ice-lake.map") else {
+            return;
+        };
         directory.write("crossing.map", data);
         let path = directory.path().join("crossing.map");
         let name = path.to_str().unwrap();

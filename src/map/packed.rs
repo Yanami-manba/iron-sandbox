@@ -30,19 +30,31 @@ pub(super) fn decoded_blocks<E>(
                 EmptyFrame::Skip => Some(Ok(Vec::new())),
             };
         }
+        // A zero-length compressed payload cannot produce non-zero output; reject
+        // malformed amplification frames before allocating `output_len` bytes.
+        if input_len == 0 {
+            return None;
+        }
         compressed.clear();
         compressed.extend(bytes.by_ref().take(input_len));
         if compressed.len() < input_len {
             return None;
         }
-        Some(check_size(output_len, remaining).and_then(|()| {
+        let result = check_size(output_len, remaining).and_then(|()| {
             // output_len is one u16, independent of the size of the input.
             let mut decoded = vec![0; output_len];
             let written = decode(&compressed, &mut decoded)?;
             decoded.truncate(written.min(remaining));
-            remaining -= decoded.len();
             Ok(decoded)
-        }))
+        });
+        match result {
+            Ok(decoded) if output_len > 0 && decoded.is_empty() => None,
+            Ok(decoded) => {
+                remaining -= decoded.len();
+                Some(Ok(decoded))
+            }
+            Err(err) => Some(Err(err)),
+        }
     })
     .fuse()
 }

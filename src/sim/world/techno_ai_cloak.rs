@@ -993,7 +993,14 @@ pub(crate) fn uncloak_on_sensor_neighbour_after_cell_entry(
         }
         let detects = interner
             .object_type(other.type_ref(), rules)
-            .is_some_and(|object| object.sensors);
+            .is_some_and(|object| {
+                object.sensors
+                    || has_weapon_ability(
+                        rank_from_u16(other.veterancy.rank()),
+                        object,
+                        Ability::Sensors,
+                    )
+            });
         if !detects {
             continue;
         }

@@ -1,3 +1,4 @@
+// Modified for IronSandbox (2026-12-17) — GPLv3-only
 //! A building's mission work in `BuildingClass::Update` (`0x0043FB20`),
 //! around and inside `TechnoClass::AI_Update`:
 //!
@@ -101,7 +102,9 @@
 //! - Part of sim/; sim/ never depends on render/, ui/, audio/, net/.
 
 use super::ObjectAiCtx;
-use super::target_scan::{can_fire_at, fire_error_at, select_weapon, weapon_at_index};
+use super::target_scan::{
+    can_fire_at, fire_error_at, fire_error_at_for_trainer, select_weapon, weapon_at_index,
+};
 use crate::map::entities::EntityCategory;
 use crate::rules::ruleset::RuleSet;
 use crate::sim::ammo::TechnoAmmo;
@@ -1465,7 +1468,7 @@ fn mission_attack(
     let Some((target, weapon)) = prelude else {
         return 1;
     };
-    let mut code = fire_error_at(
+    let mut code = fire_error_at_for_trainer(
         &sim.substrate.occupancy,
         &sim.substrate.entities,
         &sim.bombs,
@@ -1480,6 +1483,7 @@ fn mission_attack(
         sim.map.resolved_terrain.as_ref(),
         sim.map.overlay_grid.as_ref(),
         &sim.power_states,
+        Some(&sim.debug_tools),
         rules,
         id,
         Some(target),
@@ -1498,7 +1502,7 @@ fn mission_attack(
             target,
         )
     {
-        code = fire_error_at(
+        code = fire_error_at_for_trainer(
             &sim.substrate.occupancy,
             &sim.substrate.entities,
             &sim.bombs,
@@ -1513,6 +1517,7 @@ fn mission_attack(
             sim.map.resolved_terrain.as_ref(),
             sim.map.overlay_grid.as_ref(),
             &sim.power_states,
+            Some(&sim.debug_tools),
             rules,
             id,
             Some(target),
@@ -2606,6 +2611,7 @@ pub(super) fn process_delayed_fire(
         &sim.houses,
         &sim.map,
         &sim.power_states,
+        Some(&sim.debug_tools),
         id,
         rules,
     ) {
@@ -2632,6 +2638,7 @@ fn stock_delayed_fire(
     houses: &Houses,
     map: &WorldMap,
     power_states: &PowerStates,
+    debug_tools: Option<&crate::sim::world::gated::DebugTools>,
     id: u64,
     rules: &RuleSet,
 ) -> Option<crate::sim::combat::world_fire::FireVisit> {
@@ -2648,7 +2655,7 @@ fn stock_delayed_fire(
         DelayedFire::Weapon(slot) => {
             let target = entity.attack_target.target()?;
             let weapon = slot.index();
-            let fires = fire_error_at(
+            let fires = fire_error_at_for_trainer(
                 occupancy,
                 entities,
                 bombs,
@@ -2663,6 +2670,7 @@ fn stock_delayed_fire(
                 map.resolved_terrain.as_ref(),
                 map.overlay_grid.as_ref(),
                 power_states,
+                debug_tools,
                 rules,
                 id,
                 Some(target),

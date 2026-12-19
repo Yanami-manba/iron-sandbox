@@ -482,6 +482,66 @@ impl Simulation {
 /// gamemd does not take, which desyncs. The `Smoke` producer below is a
 /// different function (`TechnoClass::ReceiveDamage @ 0x00701900`) and is
 /// not affected.
+/// High-load decorative particle system / particle emission soft & hard caps.
+/// Applied ONLY to particle systems proven by
+/// [`RuleSet::particle_system_presentation_only`] to have zero gameplay hooks
+/// (purely decorative Smoke/Spark with `Damage=0`, no `Warhead=`, no `AlphaImage=`,
+/// no Gas/Fire/Web/Railgun behavior) and ONLY under high battle load.
+const DECORATIVE_PSYS_ENTITY_THRESHOLD: usize = 256;
+const DECORATIVE_PSYS_SOFT_CAP: usize = 16;
+const DECORATIVE_PSYS_HARD_CAP: usize = 32;
+const DECORATIVE_PARTICLE_SOFT_CAP: usize = 96;
+const DECORATIVE_PARTICLE_HARD_CAP: usize = 192;
+
+/// True when spawning a new purely decorative particle system should be
+/// deterministically throttled under high battle load.
+/// Never throttles damaging, warhead, gas, fire, web, railgun, or alpha-glow
+/// particle systems, nor non-presenting or small battles (< 256 live entities).
+pub(crate) fn should_throttle_decorative_particle_system(
+    substrate: &mut ObjectSubstrate,
+    rules: &RuleSet,
+    type_id: ParticleSystemTypeId,
+) -> bool {
+    if !rules.particle_system_presentation_only(type_id) {
+        return false;
+    }
+    if !substrate.particle_systems.presenting()
+        || substrate.entities.len() < DECORATIVE_PSYS_ENTITY_THRESHOLD
+    {
+        return false;
+    }
+    let counts = substrate.particle_systems.counts();
+    if counts.systems >= DECORATIVE_PSYS_HARD_CAP || counts.particles >= DECORATIVE_PARTICLE_HARD_CAP
+    {
+        return true;
+    }
+    if counts.systems >= DECORATIVE_PSYS_SOFT_CAP || counts.particles >= DECORATIVE_PARTICLE_SOFT_CAP
+    {
+        let ticket = substrate.particle_systems.next_decorative_throttle_ticket();
+        return (ticket & 3) != 0;
+    }
+    false
+}
+
+/// True when emitting additional decorative child particles (smoke puffs /
+/// non-damaging sparks) inside an already-live system should be skipped under
+/// high battle load. Existing particles and system lifetime still advance.
+pub(crate) fn should_throttle_decorative_particle_emission(
+    substrate: &ObjectSubstrate,
+    rules: &RuleSet,
+    type_id: ParticleSystemTypeId,
+) -> bool {
+    if !rules.particle_system_presentation_only(type_id) {
+        return false;
+    }
+    if !substrate.particle_systems.presenting()
+        || substrate.entities.len() < DECORATIVE_PSYS_ENTITY_THRESHOLD
+    {
+        return false;
+    }
+    substrate.particle_systems.counts().particles >= DECORATIVE_PARTICLE_HARD_CAP
+}
+
 pub(crate) fn spawn_particle_system(
     substrate: &mut ObjectSubstrate,
     interner: &StringInterner,
@@ -501,6 +561,9 @@ pub(crate) fn spawn_particle_system(
     owner_house: Option<InternedId>,
     rules: &RuleSet,
 ) -> Option<u64> {
+    if should_throttle_decorative_particle_system(substrate, rules, type_id) {
+        return None;
+    }
     let pst = rules.particle_system_type(type_id);
     // Original62DC50 calls Abstract410230 -> Scenario68BCB0 before
     // registration. The native numeric identity is not the Rust handle.

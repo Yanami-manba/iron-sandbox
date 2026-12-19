@@ -1,3 +1,4 @@
+// Modified for IronSandbox (2026-12-17) — GPLv3-only
 //! Drive4B0F20/Ship6A0980 world execution for every retained track. The retained cursor belongs
 //! to the locomotor; TrackProcess owns just this call's paid budget and raw
 //! descriptor. Every world receiver ends the entity borrow before continuing.

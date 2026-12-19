@@ -55,7 +55,7 @@ fn effective_music_volume(score_volume: f64, own_linear: i32, focus_output_scale
 /// of at most 32768 samples, as it cut the whole-song buffer this stream
 /// replaced, so its rate converter restarts at the same points and
 /// `Player::get_pos` stays exact. VERA-owned, not native.
-const SPAN_SAMPLES: usize = 32_768;
+const SPAN_SAMPLES: usize = 8_192 * 2;
 
 const STEREO: NonZero<u16> = NonZero::new(2).unwrap();
 

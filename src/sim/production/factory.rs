@@ -1,3 +1,4 @@
+// Modified for IronSandbox (2026-12-17) — GPLv3-only
 //! Per-(house, category) factories and their deterministic registry: the
 //! authoritative production state.
 //!
@@ -157,6 +158,11 @@ pub struct Factory {
     /// Native: basic-factory-output-event-admission-research (active gamemd).
     #[serde(default)]
     changed: bool,
+    /// Optional per-build percentage scale (`0`/`100` = normal `100%`; e.g. `20` = `-80%`
+    /// build time for offline dynamic AI `defense_build_time_pct`), stacking cleanly with
+    /// `AiProdSpeed` across 0-frame rate refreshes.
+    #[serde(default)]
+    build_time_pct: u16,
 }
 
 impl Default for Factory {
@@ -175,6 +181,7 @@ impl Default for Factory {
             queue: Default::default(),
             insertion_seq: 0,
             changed: false,
+            build_time_pct: 0,
         }
     }
 }
@@ -325,6 +332,10 @@ impl Factory {
             entry.type_id.hash(hasher);
             entry.enqueue_order.hash(hasher);
         }
+        if self.build_time_pct != 0 && self.build_time_pct != 100 {
+            b"factory-build-time-pct-v1".hash(hasher);
+            self.build_time_pct.hash(hasher);
+        }
     }
 
     /// One read-only projection for House and Building holders. All queue,
@@ -333,6 +344,7 @@ impl Factory {
         FactoryView {
             construction_order: self.insertion_seq,
             step_rate_frames: self.step_rate_frames,
+            build_time_pct: self.build_time_pct,
             progress: self.progress,
             on_hold: self.on_hold,
             suspended: self.suspended,
@@ -347,7 +359,8 @@ impl Factory {
     /// computes it at `0x004C9EEF..0x004C9F28`; the house power pass
     /// (`0x004CA6E0`, from `0x00508D88`) rewrites only this rate.
     fn set_rate(&mut self, time_to_build: i32) {
-        self.step_rate_frames = build_step_rate(time_to_build);
+        self.step_rate_frames =
+            build_step_rate(scale_time_to_build_pct(time_to_build, self.build_time_pct));
     }
 
     /// FactoryResume4C9EA0 for represented Techno-held builds. Admission
@@ -495,6 +508,7 @@ impl Factory {
         self.progress = 0;
         self.suspended = true;
         self.changed = true;
+        self.build_time_pct = 0;
         Some(abandoned)
     }
 
@@ -623,6 +637,10 @@ pub const fn factory_kind_bit(category: ProductionCategory) -> u8 {
     }
 }
 
+/// Factory kind bits for structures (`Building | Defense`).
+pub const BUILDING_FACTORY_KINDS: u8 = 0b00_0011;
+/// Factory kind bits for mobile units (`Infantry | Vehicle | Ship | Aircraft`).
+pub const UNIT_FACTORY_KINDS: u8 = 0b11_1100;
 /// Every factory kind bit set for instant production across all lines.
 pub const ALL_FACTORY_KINDS: u8 = 0b11_1111;
 
@@ -630,6 +648,16 @@ pub const ALL_FACTORY_KINDS: u8 = 0b11_1111;
 pub fn build_step_rate(time_to_build: i32) -> u16 {
     let per_step = time_to_build / i32::from(PRODUCTION_STEPS);
     per_step.clamp(i32::from(STEP_RATE_MIN), i32::from(STEP_RATE_MAX)) as u16
+}
+
+#[inline]
+fn scale_time_to_build_pct(time_to_build: i32, pct: u16) -> i32 {
+    if pct == 0 || pct == 100 {
+        time_to_build
+    } else {
+        (i64::from(time_to_build).saturating_mul(i64::from(pct)) / 100)
+            .clamp(0, i64::from(i32::MAX)) as i32
+    }
 }
 
 /// `TechnoClass::Time_To_Build @ 0x006F47A0`: the frames an object takes to
@@ -851,6 +879,7 @@ pub enum EnqueueOutcome {
 pub struct FactoryView<'a> {
     construction_order: u64,
     step_rate_frames: u16,
+    build_time_pct: u16,
     pub progress: u16,
     pub on_hold: bool,
     pub suspended: bool,
@@ -874,7 +903,7 @@ impl<'a> FactoryView<'a> {
         let duration = self
             .object
             .map_or(0, |held| ctx.held_time_to_build(rules, held));
-        build_step_rate(duration)
+        build_step_rate(scale_time_to_build_pct(duration, self.build_time_pct))
     }
 
     /// Select6AAE01/6AAE0D and6AB2A9/6AB2B5, plus Draw6A9E9C/6A9EB0,
@@ -1411,6 +1440,7 @@ impl FactoryRegistry {
             f.step_rate_frames = 0;
             f.step_timer = CdTimer::default();
             f.balance = seeded_balance(cost);
+            f.build_time_pct = 0;
             f.object = Some(PendingObject {
                 type_id,
                 entity_id: None,
@@ -1448,6 +1478,7 @@ impl FactoryRegistry {
                 queue: VecDeque::new(),
                 insertion_seq: enqueue_order,
                 changed: true,
+                build_time_pct: 0,
             },
         );
         EnqueueOutcome::Started
@@ -1501,6 +1532,28 @@ impl FactoryEdit<'_> {
     pub fn update_build_rate(&mut self, holder: FactoryHolder, time_to_build: i32) {
         if let Some(factory) = self.registry.factories.get_mut(&holder) {
             factory.set_rate(time_to_build);
+        }
+    }
+
+    /// Set a per-build percentage duration multiplier (`0`/`100` = normal `100%`; e.g.
+    /// `20` = `-80%` build time for dynamic AI `defense_build_time_pct`), optionally
+    /// refreshing `step_rate_frames` and a freshly-armed step-0 `step_timer`.
+    pub fn set_build_time_pct_with_refresh(
+        &mut self,
+        holder: FactoryHolder,
+        pct: u16,
+        refresh: Option<(i32, u32)>,
+    ) {
+        let Some(factory) = self.registry.factories.get_mut(&holder) else {
+            return;
+        };
+        factory.build_time_pct = if pct == 100 { 0 } else { pct };
+        if let Some((time_to_build, frame)) = refresh {
+            factory.set_rate(time_to_build);
+            if !factory.suspended && factory.progress == 0 {
+                factory.step_timer =
+                    CdTimer::started(frame as i32, i32::from(factory.step_rate_frames));
+            }
         }
     }
 
@@ -1598,6 +1651,7 @@ impl FactoryEdit<'_> {
         factory.changed = true;
         factory.progress = 0;
         factory.step_rate_frames = 0;
+        factory.build_time_pct = 0;
         factory.step_timer.start(frame as i32, 0);
         true
     }

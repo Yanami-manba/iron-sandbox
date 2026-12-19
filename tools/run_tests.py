@@ -1,4 +1,4 @@
-"""Run every repository-owned Python test, including namespace and skill folders.
+"""Run every repository-owned Python test under tools/.
 
 Python >= 3.12; install tools/requirements-test.txt. See tools/README.md.
 No retail executable, GPU or game install is needed for the default suite.
@@ -20,10 +20,9 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def test_files(root: Path) -> list[Path]:
-    """Discover source tests, never generated .claude skill mirrors or caches."""
-    return sorted(path for base in (root / 'tools', root / '.agents' / 'skills')
-                  for path in base.rglob('test_*.py')
-                  if '__pycache__' not in path.parts and 'ghidra-up' not in path.parts)
+    """Discover repository Python test modules under tools/."""
+    return sorted(path for path in (root / 'tools').rglob('test_*.py')
+                  if '__pycache__' not in path.parts)
 
 
 def load_suite(root: Path, paths: list[Path]) -> tuple[unittest.TestSuite, list[tuple[str, int]]]:

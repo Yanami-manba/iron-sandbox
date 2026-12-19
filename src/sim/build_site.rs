@@ -1,3 +1,4 @@
+// Modified for IronSandbox (2026-12-17) — GPLv3-only
 //! Whether a building may stand on a cell, and on its whole foundation.
 //!
 //! The one owner of `CellClass::Is_Clear_To_Build @ 0x0047C620` and the
@@ -59,6 +60,66 @@ use crate::sim::world::map_cell_in_bounds;
 const FLAG_HIGH_BRIDGE: u32 = 0x100;
 /// CellClass+0x140 bit `0x400`, the bridge body/ramp marker.
 const FLAG_BRIDGE_BODY: u32 = 0x400;
+/// Union of all high-bridge structural, anchor, transition, body/destroyed, and
+/// flanking span bits from `crate::map::bridge_facts` that automated placement
+/// or clutter cleanup must never bulldoze or overwrite.
+pub(crate) const FLAG_ANY_BRIDGE_INFRASTRUCTURE: u32 =
+    crate::map::bridge_facts::BRIDGE_FLAG_ANCHOR_SELF
+        | crate::map::bridge_facts::BRIDGE_FLAG_STRUCTURAL
+        | crate::map::bridge_facts::BRIDGE_FLAG_TRANSITION
+        | crate::map::bridge_facts::BRIDGE_FLAG_DESTROYED_OR_RAMP
+        | crate::map::bridge_facts::BRIDGE_FLAG_FORWARD_SIDE
+        | crate::map::bridge_facts::BRIDGE_FLAG_EXTRA_SIDE;
+
+/// Read-only infrastructure veto shared by dynamic-AI / build-on-ruins site
+/// admission and `trainer_clear_ruins_under_footprint`: returns true when
+/// `(rx, ry)` carries ANY high-bridge flag (intact or destroyed), low-bridge
+/// overlay, auto-low-bridge tube cell, or live `BridgeRepairHut=yes` building.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn cell_is_protected_bridge_infrastructure(
+    terrain: Option<&ResolvedTerrainGrid>,
+    overlays: Option<&OverlayGrid>,
+    occupancy: &OccupancyGrid,
+    entities: &EntityStore,
+    interner: &StringInterner,
+    rules: &RuleSet,
+    rx: u16,
+    ry: u16,
+) -> bool {
+    if let Some(t) = terrain {
+        let query = NativeCellQuery::canonical(t);
+        let cell = query.lookup((rx as i16, ry as i16));
+        if query.flags(cell) & FLAG_ANY_BRIDGE_INFRASTRUCTURE != 0 {
+            return true;
+        }
+        if t.cell(rx, ry)
+            .is_some_and(|c| c.is_low_bridge_tube_cell())
+        {
+            return true;
+        }
+    }
+    if let Some(grid) = overlays
+        && grid
+            .cell(rx, ry)
+            .overlay_id
+            .is_some_and(crate::rules::overlay_types::is_bridge_overlay_index)
+    {
+        return true;
+    }
+    if let Some(cell_occ) = occupancy.get(rx, ry)
+        && cell_occ.iter_layer(MovementLayer::Ground).any(|occ| {
+            entities.get(occ.entity_id).is_some_and(|e| {
+                e.category() == EntityCategory::Structure
+                    && interner
+                        .object_type(e.type_ref(), rules)
+                        .is_some_and(|bt| bt.bridge_repair_hut)
+            })
+        })
+    {
+        return true;
+    }
+    false
+}
 /// CellClass+0x124 bits `0x3F`: infantry sub-cells and a vehicle.
 const OCCUPATION_INFANTRY_OR_VEHICLE: u8 = 0x3F;
 /// Overlay indices the wall arms compare (`0x0047C8B1`, `0x0047C903`):
@@ -71,6 +132,44 @@ const OVERLAY_LASER_FENCE: u8 = 0x7E;
 /// The overlay data a wall reaches once damaged (`0x0047C8D4`, `0x0047C926`):
 /// the high nibble is the damage stage.
 const WALL_DAMAGED_DATA: u8 = 0x10;
+
+/// Whether `existing` is a defense structure (`IsBaseDefense=yes`, `BuildCat=Combat`,
+/// or listed in `preset.ext.defense_queue` / `frontline_defense_anchor_types`) owned by
+/// an offline dynamic AI house with `preset.ext.defense_crawl == true`, allowing
+/// `BaseNormal=no` towers to act as valid `Adjacent=` stepping-stone build-area anchors.
+pub(crate) fn is_defense_crawl_anchor_for_house(
+    debug_tools: &DebugTools,
+    houses: &Houses,
+    owner: InternedId,
+    existing: &ObjectType,
+) -> bool {
+    if existing.category != crate::rules::object_type::ObjectCategory::Building
+        || existing.wall
+        || existing.gate
+    {
+        return false;
+    }
+    let Some(preset) =
+        crate::sim::ai_base_defense::dynamic_ai_preset(debug_tools, houses, owner)
+    else {
+        return false;
+    };
+    if !preset.ext.defense_crawl {
+        return false;
+    }
+    existing.is_base_defense
+        || existing.build_cat == Some(crate::rules::object_type::BuildCategory::Combat)
+        || preset
+            .ext
+            .defense_queue
+            .iter()
+            .any(|item| item.type_id.eq_ignore_ascii_case(&existing.id))
+        || preset
+            .ext
+            .frontline_defense_anchor_types
+            .iter()
+            .any(|id| id.eq_ignore_ascii_case(&existing.id))
+}
 
 /// The SpeedType a building type carries into Is_Clear_To_Build.
 /// `BuildingTypeClass::ReadINI` overwrites TechnoType+0x67C with
@@ -315,6 +414,13 @@ pub(crate) fn is_clear_to_build(
     };
     let canonical = NativeCellQuery::canonical(terrain);
     let cells = native_cells.unwrap_or(&canonical);
+    let is_dynamic_ai = house.is_some_and(|h| {
+        crate::sim::cheats::trainer_is_hyper_ai_house(debug_tools, h)
+    });
+    let build_on_ruins = is_dynamic_ai
+        || house.is_some_and(|h| {
+            crate::sim::cheats::trainer_build_on_ruins_for(session, debug_tools, houses, h)
+        });
     if let Some(ty) = ty
         && !objects_admit(
             occupancy,
@@ -322,12 +428,14 @@ pub(crate) fn is_clear_to_build(
             entities,
             interner,
             terrain_objects,
+            houses,
             rules,
             terrain,
             cell,
             ty,
             house,
             lifted,
+            build_on_ruins,
         )
     {
         return false;
@@ -345,6 +453,7 @@ pub(crate) fn is_clear_to_build(
     }
     let flags = cells.flags(cell);
     let slope = cells.ground_fields(cell).1;
+    let mut cleared_ruin_overlay = false;
     if let NativeCellIdentity::Real(index) = cell {
         let (rx, ry) = (terrain.cells()[index].rx, terrain.cells()[index].ry);
         if let Some(overlay) = overlays.map(|grid| *grid.cell(rx, ry))
@@ -353,7 +462,7 @@ pub(crate) fn is_clear_to_build(
             let house_side = house
                 .and_then(|id| houses.get(&id))
                 .map(|house| house.side_index());
-            return overlay_admits(
+            if overlay_admits(
                 rules,
                 registry,
                 overlay_id,
@@ -364,7 +473,36 @@ pub(crate) fn is_clear_to_build(
                 house_side,
                 flags,
                 slope,
-            );
+            ) {
+                return true;
+            }
+            let is_bridge_cell = flags & FLAG_ANY_BRIDGE_INFRASTRUCTURE != 0
+                || crate::rules::overlay_types::is_bridge_overlay_index(overlay_id)
+                || terrain.cells()[index].is_low_bridge_tube_cell();
+            if is_dynamic_ai && !is_bridge_cell {
+                // Dynamic Helper/Warlord AI automatically bulldozes ALL non-bridge overlays
+                // (including Ore/Tiberium, rubble, walls, fences) so ore fields & urban
+                // clutter never stall base expansion.
+                cleared_ruin_overlay = true;
+            } else if build_on_ruins && !is_bridge_cell && slope == 0 {
+                let effective_registry = registry.or_else(|| Some(rules.overlay_registry()));
+                let confirmed_non_ore = effective_registry
+                    .and_then(|reg| {
+                        reg.tiberium_type_for_overlay(&rules.tiberium_types, overlay_id)
+                            .ok()
+                    })
+                    .is_some_and(|tib| tib.is_none());
+                if confirmed_non_ore {
+                    // Building rubble (`0xEF` / `LeaveRubble=yes`) and walls overwrite
+                    // `land_type` to `Rock`/`Wall`. Remember that this flat non-ore cell
+                    // carries a bulldozeable overlay so the ground check admits it.
+                    cleared_ruin_overlay = true;
+                } else {
+                    return false;
+                }
+            } else {
+                return false;
+            }
         }
     }
     // 0x0047C9CD: the ground itself. A LandType section missing from every
@@ -373,16 +511,39 @@ pub(crate) fn is_clear_to_build(
     // skips it); a missing key reads 1.0 or false.
     let land = cells.land_type(cell) as u8;
     let semantics = rules.terrain_rules.semantics_for_land_type(land);
+    if (is_dynamic_ai || build_on_ruins)
+        && (flags & FLAG_ANY_BRIDGE_INFRASTRUCTURE != 0
+            || matches!(
+                cell,
+                NativeCellIdentity::Real(index)
+                    if terrain.cells()[index].is_low_bridge_tube_cell()
+            ))
+    {
+        return false;
+    }
     match speed {
         None => {
-            if flags & (FLAG_HIGH_BRIDGE | FLAG_BRIDGE_BODY) != 0 || slope != 0 {
+            if flags & (FLAG_HIGH_BRIDGE | FLAG_BRIDGE_BODY) != 0 {
                 return false;
             }
+            let is_water = land == crate::rules::terrain_rules::LandType::Water.as_index()
+                || terrain.native_cell_is_water_set_tile(cell);
             if ty.is_some_and(|ty| ty.naval) {
                 // `0x0047CA0F..0x0047CA25`: a Naval type needs a WaterSet tile.
-                terrain.native_cell_is_water_set_tile(cell)
+                slope == 0 && terrain.native_cell_is_water_set_tile(cell)
+            } else if is_dynamic_ai {
+                // Cheat-level dynamic AI cross-cliff/cramped-terrain placement:
+                // accept any non-water, non-bridge land cell (still blocking ore,
+                // live buildings, and bounds checked above).
+                !is_water
             } else {
+                if slope != 0 {
+                    return false;
+                }
                 semantics.is_some_and(|land| land.buildable)
+                    || (build_on_ruins
+                        && (land == crate::rules::terrain_rules::LandType::Rough.as_index()
+                            || (cleared_ruin_overlay && !is_water)))
             }
         }
         // The LandType's float speed for this SpeedType is not 0.0
@@ -438,6 +599,76 @@ pub(crate) fn flush_for_placement(
     origin: (i16, i16),
     house: InternedId,
 ) -> Flush {
+        flush_for_placement_with_ruins(
+            playfield_bounds,
+            playfield_size_height,
+            occupancy,
+            entities,
+            call_follow_ups,
+            interner,
+            terrain_objects,
+            alliances,
+            houses,
+            overlays,
+            rules,
+            ty,
+            origin,
+            house,
+            RuinPlacementGuard::Disabled,
+        )
+}
+
+/// Optional ruins/decorative-car clearing guard passed to [`flush_for_placement_with_ruins`].
+#[derive(Clone, Copy)]
+pub(crate) enum RuinPlacementGuard<'a> {
+    Disabled,
+    Enabled {
+        triggers: Option<&'a crate::sim::trigger_runtime::TriggerRuntime>,
+        protected_ids: Option<&'a std::collections::BTreeSet<u64>>,
+    },
+}
+
+impl<'a> RuinPlacementGuard<'a> {
+    pub(crate) fn from_flags(
+        allow_ruins: bool,
+        triggers: &'a crate::sim::trigger_runtime::TriggerRuntime,
+        protected_ids: &'a std::collections::BTreeSet<u64>,
+    ) -> Self {
+        if allow_ruins {
+            Self::Enabled {
+                triggers: Some(triggers),
+                protected_ids: Some(protected_ids),
+            }
+        } else {
+            Self::Disabled
+        }
+    }
+}
+
+pub(crate) fn flush_for_placement_with_ruins(
+    playfield_bounds: Option<PlayfieldBounds>,
+    playfield_size_height: Option<i32>,
+    occupancy: &OccupancyGrid,
+    entities: &EntityStore,
+    call_follow_ups: &mut CallFollowUps,
+    interner: &StringInterner,
+    terrain_objects: &TerrainObjectStore,
+    alliances: &HouseAlliances,
+    houses: &Houses,
+    overlays: Option<&OverlayGrid>,
+    rules: &RuleSet,
+    ty: &ObjectType,
+    origin: (i16, i16),
+    house: InternedId,
+    ruins: RuinPlacementGuard<'_>,
+) -> Flush {
+    let (allow_ruins, ruin_triggers, ruin_protected) = match ruins {
+        RuinPlacementGuard::Disabled => (false, None, None),
+        RuinPlacementGuard::Enabled {
+            triggers,
+            protected_ids,
+        } => (true, triggers, protected_ids),
+    };
     if origin == (0, 0) {
         return Flush::Clear;
     }
@@ -457,7 +688,11 @@ pub(crate) fn flush_for_placement(
             continue;
         };
         let overlay = overlays.and_then(|grid| grid.cell(rx, ry).overlay_id);
-        if overlay.is_some_and(|overlay| !(wall_tower && overlay == OVERLAY_GAWALL)) {
+        if overlay.is_some_and(crate::rules::overlay_types::is_bridge_overlay_index) {
+            return Flush::Blocked;
+        }
+        if !allow_ruins && overlay.is_some_and(|overlay| !(wall_tower && overlay == OVERLAY_GAWALL))
+        {
             return Flush::Blocked;
         }
         let Some(first) =
@@ -466,6 +701,9 @@ pub(crate) fn flush_for_placement(
             continue;
         };
         let CellObjectMember::Entity(id) = first else {
+            if allow_ruins {
+                continue;
+            }
             return Flush::Blocked;
         };
         let Some(object) = entities.get(id) else {
@@ -475,10 +713,35 @@ pub(crate) fn flush_for_placement(
         if object.category() == EntityCategory::Structure {
             // Flush45EF68..45EF7B skips this host, then scans the remaining
             // foundation cells. Overlay admission above still applies.
-            if can_install_building_upgrade(entities, interner, id, ty, house, rules) {
+            if can_install_building_upgrade(entities, interner, id, ty, house, rules)
+                || (allow_ruins
+                    && crate::sim::cheats::is_clearable_ruin_entity_guarded(
+                        entities,
+                        interner,
+                        houses,
+                        ruin_triggers,
+                        ruin_protected,
+                        rules,
+                        id,
+                    ))
+            {
                 continue;
             }
             return Flush::Blocked;
+        }
+        if allow_ruins
+            && object.category() == EntityCategory::Unit
+            && crate::sim::cheats::is_clearable_ruin_entity_guarded(
+                entities,
+                interner,
+                houses,
+                ruin_triggers,
+                ruin_protected,
+                rules,
+                id,
+            )
+        {
+            continue;
         }
         if !allied {
             return Flush::Blocked;
@@ -520,12 +783,14 @@ fn objects_admit(
     entities: &EntityStore,
     interner: &StringInterner,
     terrain_objects: &TerrainObjectStore,
+    houses: &Houses,
     rules: &RuleSet,
     terrain: &ResolvedTerrainGrid,
     cell: NativeCellIdentity,
     ty: &ObjectType,
     house: Option<InternedId>,
     lifted: Option<&LiftedUnit>,
+    build_on_ruins: bool,
 ) -> bool {
     let lifted_id = lifted.map(|lifted| lifted.id);
     let members: Vec<CellObjectMember> = match cell {
@@ -538,6 +803,17 @@ fn objects_admit(
                 MovementLayer::Ground,
             )
             .filter(|member| Some(*member) != lifted_id.map(CellObjectMember::Entity))
+            .filter(|member| {
+                if !build_on_ruins {
+                    return true;
+                }
+                match *member {
+                    CellObjectMember::Terrain(_) => false,
+                    CellObjectMember::Entity(id) => !crate::sim::cheats::is_clearable_ruin_entity(
+                        entities, interner, houses, rules, id,
+                    ),
+                }
+            })
             .collect()
         }
         // The shared dummy carries no object list.

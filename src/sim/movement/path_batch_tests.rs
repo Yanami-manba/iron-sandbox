@@ -2289,6 +2289,7 @@ fn move_together_keeps_equal_speeds_free_and_drops_a_stalled_pacesetter() {
             &sim.interner,
             &sim.houses,
             Some(&grid),
+            Some(&sim.debug_tools),
             frame,
             &rules,
         );

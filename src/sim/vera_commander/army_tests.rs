@@ -4690,6 +4690,36 @@ fn nighthawk_crossing_aborts_on_live_aa_home_emergency_and_lift_seats_needed() {
         "must not train drop infantry before at least 1 Nighthawk exists at home"
     );
 
+    // Transports away from home (outside home_radius) must NOT generate seat demand,
+    // and moving 1 then 2 lifts home (holding infantry constant at 0) scales demand 0 -> 10 -> 15
+    // (with `lift_wanted = true` adding +1 planned lift).
+    let mut view_away_lifts = huts_view(
+        12_000,
+        vec![
+            nighthawk_own(1, shad_ty, Kind::Transport, (58, 58), 175, EntityCategory::Unit),
+            nighthawk_own(2, shad_ty, Kind::Transport, (59, 58), 175, EntityCategory::Unit),
+        ],
+        Vec::new(),
+    );
+    view_away_lifts.base_center = (10, 10);
+    assert_eq!(
+        lift_seats_needed(&view_away_lifts, &mem_base, &profiles, &tuning, &empty_state),
+        0,
+        "transports far from home must not create aerial seat demand"
+    );
+    view_away_lifts.own[0].cell = (11, 10);
+    assert_eq!(
+        lift_seats_needed(&view_away_lifts, &mem_base, &profiles, &tuning, &empty_state),
+        10,
+        "mixed 1-home + 1-away fleet with lift_wanted=true must count only the 1 home lift + 1 wanted"
+    );
+    view_away_lifts.own[1].cell = (12, 10);
+    assert_eq!(
+        lift_seats_needed(&view_away_lifts, &mem_base, &profiles, &tuning, &empty_state),
+        15,
+        "2 home lifts with lift_wanted=true must request 3x5=15 seats"
+    );
+
     let two_lifts_and_mix = vec![
         nighthawk_own(1, shad_ty, Kind::Transport, (10, 10), 175, EntityCategory::Unit),
         nighthawk_own(2, shad_ty, Kind::Transport, (11, 10), 175, EntityCategory::Unit),
@@ -4733,3 +4763,150 @@ fn nighthawk_crossing_aborts_on_live_aa_home_emergency_and_lift_seats_needed() {
         0
     );
 }
+
+#[test]
+fn iron_curtain_shifts_past_infantry_chronosphere_rejects_in_place_and_siege_targets_buildings() {
+    use crate::map::entities::EntityCategory;
+    use crate::sim::arena_fixture::{clear_ground_ini, rival_arena_with_size};
+    use crate::sim::command::Command;
+    use crate::sim::vera_commander::view::Remembered;
+
+    let rules = RuleSet::from_ini(&clear_ground_ini(
+        "[Countries]\n0=Russians\n1=Americans\n\
+         [SuperWeaponTypes]\n0=IronCurtainSpecial\n1=ChronoSphereSpecial\n2=ChronoWarpSpecial\n\
+         [IronCurtainSpecial]\nType=IronCurtain\nRechargeTime=5\n\
+         [ChronoSphereSpecial]\nType=ChronoSphere\nAction=ChronoSphere\nPreClick=yes\nRechargeTime=5\n\
+         [ChronoWarpSpecial]\nType=ChronoWarp\nAction=ChronoWarp\nPostClick=yes\nPreDependent=ChronoSphere\nRechargeTime=1\n\
+         [Warheads]\n0=AP\n[AP]\nVerses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%\n\
+         [Gun]\nDamage=60\nROF=40\nRange=5.5\nWarhead=AP\nProjectile=SHELL\n\
+         [SiegeGun]\nDamage=140\nROF=70\nRange=10\nWarhead=AP\nProjectile=SHELL\n\
+         [SHELL]\nAG=yes\n[InfantryTypes]\n0=E1\n[VehicleTypes]\n0=HTNK\n1=SREF\n\
+         [BuildingTypes]\n0=GAWEAP\n1=GACNST\n\
+         [E1]\nStrength=125\nCost=100\nSpeed=4\nPrimary=Gun\n\
+         [HTNK]\nStrength=400\nCost=900\nSpeed=6\nPrimary=Gun\n\
+         [SREF]\nStrength=200\nCost=1200\nSpeed=5\nPrimary=SiegeGun\n\
+         [GAWEAP]\nStrength=1000\nCost=2000\nFactory=UnitType\nPower=-50\n\
+         [GACNST]\nStrength=1000\nCost=3000\nConstructionYard=yes\nPower=0\n",
+    ))
+    .unwrap();
+    let mut sim = rival_arena_with_size(&rules, 8, 60);
+    sim.intern_rule_type_ids(&rules);
+    sim.resolve_type_handles(&rules);
+    let owner = sim.interner().get("Russians").unwrap();
+    let enemy = sim.interner().get("Americans").unwrap();
+    for sw in ["IronCurtainSpecial", "ChronoSphereSpecial", "ChronoWarpSpecial"] {
+        let sw_id = sim.interner().get(sw).unwrap();
+        let mut inst = crate::sim::superweapon::SuperWeaponInstance::new(sw_id, owner, 0);
+        inst.set_is_active_for_test(true);
+        inst.set_is_ready_for_test(true);
+        crate::sim::commander_bridge::fixtures::insert_super_weapon(&mut sim, owner, sw_id, inst);
+    }
+    let profiles = Profiles::new(sim.interner(), &rules);
+    let (htnk, sref, e1) = (
+        sim.interner().get("HTNK").unwrap(),
+        sim.interner().get("SREF").unwrap(),
+        sim.interner().get("E1").unwrap(),
+    );
+    let (gaweap, gacnst) = (
+        sim.interner().get("GAWEAP").unwrap(),
+        sim.interner().get("GACNST").unwrap(),
+    );
+    let mk_veh = |id: u64, ty, hp: i32, cell: (u16, u16)| Own {
+        type_id: ty,
+        kind: Kind::Vehicle,
+        hp,
+        category: EntityCategory::Unit,
+        ..engineer_at(id, cell)
+    };
+    let mk_seen = |id: u64, ty, kind: Kind, cell: (u16, u16), hp: i32| Seen {
+        id,
+        owner: enemy,
+        type_id: ty,
+        kind,
+        cell,
+        hp,
+        on_bridge: false,
+        cargo: Vec::new(),
+        invulnerable: false,
+    };
+
+    // 1) Iron Curtain fires in Mode::Gather and shifts 1 cell away from friendly infantry at (19, 20).
+    let ic_own = vec![
+        mk_veh(1, htnk, 400, (20, 20)),
+        mk_veh(2, htnk, 400, (21, 20)),
+        Own {
+            type_id: e1,
+            kind: Kind::Infantry,
+            hp: 125,
+            category: EntityCategory::Infantry,
+            ..engineer_at(3, (19, 20))
+        },
+    ];
+    let ic_main: Vec<&Own> = ic_own.iter().filter(|u| u.kind == Kind::Vehicle).collect();
+    let mut ic_view = huts_view(500, ic_own.clone(), Vec::new());
+    ic_view.owner = owner;
+    ic_view.map_size = (60, 60);
+    ic_view.seen.push(mk_seen(500, htnk, Kind::Vehicle, (26, 20), 400));
+    let mut ic_state = ArmyState { mode: Mode::Gather, ..ArmyState::default() };
+    let mut ic_orders = Orders::new(owner, 500, 500);
+    superweapons::try_iron_curtain_for_test(&sim, &rules, &ic_view, &profiles, &mut ic_state, &mut ic_orders, &ic_main);
+    let ic_cell = ic_orders
+        .groups
+        .iter()
+        .flatten()
+        .find_map(|env| match &env.payload {
+            Command::LaunchSuperWeapon { target_rx, target_ry, .. } => Some((i32::from(*target_rx), i32::from(*target_ry))),
+            _ => None,
+        })
+        .expect("Iron Curtain must shift 1 cell away from friendly infantry and shield the 2 tanks");
+    assert!((ic_cell.0 - 19).abs() > 1 || (ic_cell.1 - 20).abs() > 1, "IC center {ic_cell:?} overlapped (19, 20)");
+
+    // 2) Chronosphere refuses short/in-place warps (< 8 cells) and launches when >= 8 cells away.
+    let near_tanks: Vec<Own> = (10..=12u64).map(|id| mk_veh(id, htnk, 400, (6, 6))).collect();
+    let near_refs: Vec<&Own> = near_tanks.iter().collect();
+    let mut near_view = huts_view(600, near_tanks.clone(), Vec::new());
+    near_view.owner = owner;
+    near_view.map_size = (13, 13);
+    let mut mem = Memory { explored_width: 8, explored: vec![u64::MAX; 8], ..Memory::default() };
+    let tuning = BrainTuning { multi_tactics: true, ..BrainTuning::default() };
+    let mk_rem = |cell: (u16, u16)| Remembered {
+        owner: enemy, type_id: gacnst, cell, hp: 1000, seen: 600, building: true, lost: false, cargo: Vec::new(),
+    };
+    mem.objects.insert(700, mk_rem((6, 6)));
+    let mut cs_state = ArmyState::default();
+    let mut cs_orders_near = Orders::new(owner, 600, 600);
+    let warped_near = superweapons::try_chronosphere_for_test(
+        &sim, &rules, &near_view, &mem, &profiles, &tuning, &mut cs_state, &mut cs_orders_near, &near_refs, &[(700, (6, 6), gacnst)],
+    );
+    assert!(warped_near.is_empty() && cs_orders_near.groups.is_empty(), "Chronosphere must reject <8-cell warp");
+
+    let cs_tanks: Vec<Own> = (10..=12u64).map(|id| mk_veh(id, htnk, 400, (20, 20))).collect();
+    let cs_refs: Vec<&Own> = cs_tanks.iter().collect();
+    let mut cs_view = huts_view(600, cs_tanks.clone(), Vec::new());
+    cs_view.owner = owner;
+    cs_view.map_size = (60, 60);
+    mem.objects.clear();
+    mem.objects.insert(701, mk_rem((48, 48)));
+    let mut cs_orders_far = Orders::new(owner, 600, 600);
+    let warped_far = superweapons::try_chronosphere_for_test(
+        &sim, &rules, &cs_view, &mem, &profiles, &tuning, &mut cs_state, &mut cs_orders_far, &cs_refs, &[(701, (48, 48), gacnst)],
+    );
+    assert_eq!(warped_far.len(), 3, "Chronosphere must warp 3 tanks to distant backdoor");
+
+    // 3) focus_siege_standoff locks siege unit onto enemy War Factory instead of chasing infantry.
+    let siege_unit = mk_veh(50, sref, 200, (20, 20));
+    let mut siege_view = huts_view(700, vec![siege_unit.clone()], Vec::new());
+    siege_view.owner = owner;
+    siege_view.seen.push(mk_seen(801, e1, Kind::Infantry, (23, 20), 125));
+    siege_view.seen.push(mk_seen(802, gaweap, Kind::Building, (29, 20), 1000));
+    let mut siege_state = ArmyState::default();
+    let mut siege_orders = Orders::new(owner, 700, 700);
+    let handled = tactics::focus_siege_standoff(&sim, &siege_view, &profiles, &tuning, &mut siege_state, &mut siege_orders, &[&siege_unit]);
+    assert_eq!(handled, vec![50], "siege unit must lock onto enemy War Factory in standoff reach");
+}
+
+#[path = "army_tests_phase3.rs"]
+mod phase3_tests;
+
+#[path = "army_large_perf_tests.rs"]
+mod large_perf_tests;

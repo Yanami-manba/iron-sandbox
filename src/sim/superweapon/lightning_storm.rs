@@ -1,3 +1,4 @@
+// Modified for IronSandbox (2026-12-17) — GPLv3-only
 //! The Lightning Storm: `SuperClass::Launch @ 0x006CC390` case 2
 //! (`0x006CCD3F..0x006CCDBA`), `LightningStorm::Start @ 0x00539EB0`,
 //! `LightningStorm::Process @ 0x0053A6C0`, `LightningStorm::CreateCloudBolt
@@ -259,20 +260,36 @@ impl Default for LightningStorm {
 
 impl LightningStorm {
     /// The storm's house, `0x00A9FACC`, while a storm counts down or rages:
-    /// the first instance's that has one.
+    /// the first occupied instance's owner.
     pub(crate) fn first_owner(&self) -> Option<InternedId> {
-        self.owner
-            .or_else(|| self.more.iter().find_map(|storm| storm.owner))
+        self.occupied()
+            .then_some(self.owner)
+            .flatten()
+            .or_else(|| {
+                self.more
+                    .iter()
+                    .find_map(|storm| storm.occupied().then_some(storm.owner).flatten())
+            })
     }
 
-    /// CurrentLightningStorm's `Light.*`, none without one: the first
-    /// instance's with an Ares Super.
+    /// CurrentLightningStorm's `Light.*`, none without one: prefers an actively
+    /// raging Ares storm before falling back to a deferred Ares instance.
     pub(crate) fn ares_light(
         &self,
     ) -> Option<crate::rules::superweapon_type::AresSuperWeaponLighting> {
         std::iter::once(self)
             .chain(&self.more)
-            .find_map(|storm| storm.ares_super.and(storm.ares_light))
+            .find_map(|storm| {
+                storm
+                    .active
+                    .then(|| storm.ares_super.and(storm.ares_light))
+                    .flatten()
+            })
+            .or_else(|| {
+                std::iter::once(self)
+                    .chain(&self.more)
+                    .find_map(|storm| storm.ares_super.and(storm.ares_light))
+            })
     }
 
     /// `LightningStorm::HasDeferment @ 0x0053A0E0` for this instance alone:
@@ -324,22 +341,27 @@ impl LightningStorm {
     }
 
     /// The instance a new storm starts on under `cap`: the retail globals
-    /// while they are free, else the first free extra one, else a new one
-    /// while fewer than `cap` exist; `None` when all are occupied.
+    /// while they are free, else the first completely vacant extra slot in place
+    /// (never compacting mid-`process` so active slot indices stay stable),
+    /// else a new one while fewer than `cap` occupied/pending slots exist;
+    /// `None` when `cap` active storms are already occupied.
     fn reserve_slot(&mut self, cap: i32) -> Option<usize> {
+        if self.count_occupied() >= cap {
+            return None;
+        }
         if !self.occupied() {
             return Some(0);
         }
-        self.retain_unfinished();
-        if let Some(index) = self.more.iter().position(|storm| !storm.occupied()) {
+        if let Some(index) = self.more.iter().position(|storm| {
+            !storm.occupied()
+                && storm.clouds_present.is_empty()
+                && storm.clouds_manifesting.is_empty()
+        }) {
             return Some(index + 1);
         }
-        let instances = self.instance_count();
-        if instances >= usize::try_from(cap).unwrap_or(0) {
-            return None;
-        }
+        let next = self.instance_count();
         self.more.push(LightningStorm::default());
-        Some(instances)
+        Some(next)
     }
 
     /// The instance a call that names no storm (a trigger's cloud, the
@@ -404,10 +426,55 @@ pub(super) fn launch(
     sw_type: InternedId,
     (rx, ry): (u16, u16),
 ) -> bool {
+    launch_with_cap(
+        playfield_bounds,
+        playfield_size_height,
+        interner,
+        session,
+        rng,
+        alliances,
+        sounds,
+        lighting_sources,
+        houses,
+        terrain,
+        power_states,
+        super_weapons,
+        lightning_storm,
+        psychic_dominator,
+        rules,
+        owner,
+        sw_type,
+        (rx, ry),
+        rules.general.lightning_storm_max_concurrent,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn launch_with_cap(
+    playfield_bounds: Option<PlayfieldBounds>,
+    playfield_size_height: Option<i32>,
+    interner: &StringInterner,
+    session: &mut ScenarioSession,
+    rng: &mut SimRng,
+    alliances: &HouseAlliances,
+    sounds: &mut FrameChannel<SimSoundEvent>,
+    lighting_sources: &mut LightingSources,
+    houses: &mut Houses,
+    terrain: Option<&crate::map::resolved_terrain::ResolvedTerrainGrid>,
+    power_states: &mut PowerStates,
+    super_weapons: &SuperWeapons,
+    lightning_storm: &mut crate::sim::superweapon::lightning_storm::LightningStorm,
+    psychic_dominator: &PsychicDominatorState,
+    rules: &RuleSet,
+    owner: InternedId,
+    sw_type: InternedId,
+    (rx, ry): (u16, u16),
+    cap: i32,
+) -> bool {
     if !super::is_charged(super_weapons, owner, sw_type) {
         return false;
     }
-    start(
+    if !start_with_cap(
         playfield_bounds,
         playfield_size_height,
         interner,
@@ -426,7 +493,10 @@ pub(super) fn launch(
         rules.general.lightning_deferment,
         (rx as i16, ry as i16),
         Some(owner),
-    );
+        cap,
+    ) {
+        return false;
+    }
     // This case plays no positional cue: the target cell's centre, with no
     // Map lookup (a lookup off the map would stamp the shared Dummy).
     let world = crate::sim::components::DriveCoord::cell(rx, ry, 0).into();
@@ -476,14 +546,58 @@ pub(crate) fn start(
     cell: (i16, i16),
     owner: Option<InternedId>,
 ) {
+    start_with_cap(
+        playfield_bounds,
+        playfield_size_height,
+        interner,
+        session,
+        rng,
+        alliances,
+        sounds,
+        lighting_sources,
+        houses,
+        terrain,
+        power_states,
+        lightning_storm,
+        psychic_dominator,
+        rules,
+        duration,
+        deferment,
+        cell,
+        owner,
+        rules.general.lightning_storm_max_concurrent,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn start_with_cap(
+    playfield_bounds: Option<PlayfieldBounds>,
+    playfield_size_height: Option<i32>,
+    interner: &StringInterner,
+    session: &mut ScenarioSession,
+    rng: &mut SimRng,
+    alliances: &HouseAlliances,
+    sounds: &mut FrameChannel<SimSoundEvent>,
+    lighting_sources: &mut LightingSources,
+    houses: &mut Houses,
+    terrain: Option<&crate::map::resolved_terrain::ResolvedTerrainGrid>,
+    power_states: &mut PowerStates,
+    lightning_storm: &mut crate::sim::superweapon::lightning_storm::LightningStorm,
+    psychic_dominator: &PsychicDominatorState,
+    rules: &RuleSet,
+    duration: i32,
+    deferment: i32,
+    cell: (i16, i16),
+    owner: Option<InternedId>,
+    cap: i32,
+) -> bool {
     // The Ares current storm takes the start (a trigger's storm attaches to
     // it); otherwise the first free instance under the cap.
-    let ares_slot = if rules.ares_form() {
+    let ares_slot = if rules.ares_form() && cap <= 1 {
         ares::current_instance(interner, &*lightning_storm, rules).map(|(slot, _)| slot)
     } else {
         None
     };
-    let cap = rules.general.lightning_storm_max_concurrent;
     let slot = match ares_slot {
         Some(slot) => slot,
         // Retail: the one globals, including Start's writes to a raging storm.
@@ -491,7 +605,7 @@ pub(crate) fn start(
         None => match lightning_storm.reserve_slot(cap) {
             Some(slot) => slot,
             // Over the cap nothing changes: no empty-cell draw either.
-            None => return,
+            None => return false,
         },
     };
     start_on(
@@ -515,6 +629,7 @@ pub(crate) fn start(
         cell,
         owner,
     );
+    true
 }
 
 /// [`start`] on the instance at `slot` (see [`LightningStorm::instance`]),
@@ -586,8 +701,9 @@ fn start_on(
     if storm.active {
         return;
     }
-    if deferment != 0 {
-        if storm.deferment == 0 || storm.deferment >= deferment {
+    let deferment = deferment.max(0);
+    if deferment > 0 {
+        if storm.deferment <= 0 || storm.deferment >= deferment {
             storm.deferment = deferment;
         }
         storm.duration = duration;
@@ -743,7 +859,8 @@ pub(super) fn process(
             let frame = sim.session.binary_frame() as i32;
             let storm = sim.lightning_storm.instance(slot);
             if storm.active && !storm.time_to_end {
-                if storm.duration != -1 && storm.start_frame.wrapping_add(storm.duration) < frame {
+                let elapsed = (frame.wrapping_sub(storm.start_frame)) as u32;
+                if storm.duration != -1 && elapsed > storm.duration.max(0) as u32 {
                     sim.lightning_storm.instance_mut(slot).time_to_end = true;
                     break 'instance;
                 }
@@ -1631,9 +1748,7 @@ impl LightningStorm {
         }
     }
 
-    pub fn globals_for_test(
-        &self,
-    ) -> (bool, bool, i32, i32, i32, (i16, i16), Option<InternedId>) {
+    pub fn globals_for_test(&self) -> (bool, bool, i32, i32, i32, (i16, i16), Option<InternedId>) {
         (
             self.active,
             self.time_to_end,

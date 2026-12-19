@@ -645,6 +645,15 @@ impl Simulation {
         registry: Option<&OverlayTypeRegistry>,
         frame_effects: &mut FrameEffects<'_>,
     ) -> Result<(), TiberiumImageError> {
+        if self.substrate.entities.get(master).is_some_and(|e| {
+            crate::sim::cheats::trainer_uses_campaign_quantitative_economy(
+                &self.debug_tools,
+                &self.session,
+                e.owner(),
+            )
+        }) {
+            return Ok(());
+        }
         let now = Self::now_frame(&self.session);
         // 0x006AF5FD..0x006AF625: the timer's first write is its restart.
         if !self
@@ -1090,6 +1099,13 @@ impl Simulation {
         let Some(owner) = self.substrate.entities.get(master) else {
             return Ok(());
         };
+        if crate::sim::cheats::trainer_uses_campaign_quantitative_economy(
+            &self.debug_tools,
+            &self.session,
+            owner.owner(),
+        ) {
+            return Ok(());
+        }
         let building = owner.category() == EntityCategory::Structure;
         let unit = owner.category() == EntityCategory::Unit;
         let driving = owner.navigation.nav_com().is_some();

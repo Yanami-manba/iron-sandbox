@@ -1,3 +1,4 @@
+// Modified for IronSandbox (2026-12-17) — GPLv3-only
 //! The Psychic Dominator (`psychic_dominator`): its native comparisons
 //! against `tools/superweapon_oracle.json` (`psydom_process`,
 //! `psydom_start`, `update_lighting`, `ambient_step`,
@@ -258,7 +259,7 @@ fn retail_process_steps_match_native() {
             &mut crate::sim::world::FrameEffects::default(),
         );
 
-        let state = sim.psychic_dominator;
+        let state = sim.psychic_dominator.clone();
         assert_eq!(i32::from(state.status_number()), status_after, "{row}");
         let (x, y) = pair(&row["coords_after"]);
         assert_eq!(state.cell(), (x as i16, y as i16), "{row}");

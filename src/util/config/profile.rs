@@ -83,10 +83,17 @@ impl<'a> StartupIni<'a> {
             return Ok(None);
         };
         let raw = if let Some(quoted) = raw.strip_prefix(b"\"") {
-            quoted
-                .rsplitn(2, |b| *b == b'"')
-                .nth(1)
-                .with_context(|| format!("[{section}] {key}: unterminated quote"))?
+            let close = quoted
+                .iter()
+                .position(|&b| b == b'"')
+                .with_context(|| format!("[{section}] {key}: unterminated quote"))?;
+            let (inner, rest) = quoted.split_at(close);
+            let after_quote = rest.get(1..).unwrap_or_default().trim_ascii_start();
+            ensure!(
+                after_quote.is_empty() || after_quote.starts_with(b";"),
+                "[{section}] {key}: unexpected trailing text after closing quote"
+            );
+            inner
         } else {
             raw.split(|b| *b == b';')
                 .next()
@@ -199,6 +206,15 @@ pub(super) fn new_profile() -> Vec<u8> {
 #[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
 pub fn publish_profile(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    if is_self_or_ancestor_game_or_mod_dir(dir) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "refusing to write VERA profile inside a game or mod folder: {}",
+                dir.display()
+            ),
+        ));
+    }
     fs::create_dir_all(dir)?;
     fs::write_staged(dir, bytes, |stage| fs::rename(stage, path))
 }
@@ -230,7 +246,8 @@ impl PathsConfig {
 /// Edit the selected profile without re-encoding unrelated sections.
 pub fn profile_for_game(directory: &Path, game: &Path) -> Result<Vec<u8>> {
     ensure!(
-        !resolved_directory(directory).starts_with(resolved_directory(game)),
+        !resolved_directory(directory).starts_with(resolved_directory(game))
+            && !is_self_or_ancestor_game_or_mod_dir(directory),
         "VERA settings must be outside the game folder"
     );
     let path = profile_path(directory);
@@ -252,7 +269,8 @@ pub fn profile_for_game(directory: &Path, game: &Path) -> Result<Vec<u8>> {
 #[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
 pub fn select_game_folder(directory: &Path, game: &Path) -> Result<()> {
     ensure!(
-        !resolved_directory(directory).starts_with(resolved_directory(game)),
+        !resolved_directory(directory).starts_with(resolved_directory(game))
+            && !is_self_or_ancestor_game_or_mod_dir(directory),
         "VERA settings must be outside the game folder"
     );
     // Resolve a locator before checking the destination. A read-only asset
@@ -260,7 +278,8 @@ pub fn select_game_folder(directory: &Path, game: &Path) -> Result<()> {
     let config =
         GameConfig::read_explicit(directory, game, default_settings_dir().ok().as_deref())?;
     ensure!(
-        !resolved_directory(config.paths.settings_dir()).starts_with(resolved_directory(game)),
+        !resolved_directory(config.paths.settings_dir()).starts_with(resolved_directory(game))
+            && !is_self_or_ancestor_game_or_mod_dir(config.paths.settings_dir()),
         "VERA settings must be outside the game folder"
     );
     config.paths.commit_migration()?;

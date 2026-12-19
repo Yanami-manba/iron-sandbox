@@ -1170,4 +1170,137 @@ mod tests {
         cam.camera_pos = [f32::NAN, 0.0];
         assert!(!camera_supports_replay(&cam));
     }
+
+    /// Synthetic 3,000-piece overlapping combat benchmark for translucent SHPs
+    /// (smoke/explosions across 3 atlas pages) and destination-edit waves across
+    /// `zoom = 1.0`, `0.5`, `0.20`, and irrational wheel zoom `0.5946`.
+    #[test]
+    fn mass_battle_translucent_and_edit_scheduling_benchmark() {
+        use crate::render::terrain_draw::{DestinationEditCommand, TerrainPiece};
+        use crate::render::terrain_draw::batching::{TerrainBatches, TerrainCommand};
+        use std::time::Instant;
+
+        let viewport = [1600u32, 900u32];
+        let mut seed = 0x1A2B_3C4Du32;
+        let mut next = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            seed
+        };
+
+        // 1,500 overlapping translucent puffs clustered in 6 active battle fronts across 3 atlas pages.
+        let mut puffs = Vec::with_capacity(1500);
+        for i in 0..1500u32 {
+            let front = (next() % 6) as u32;
+            let cx = 220 + (front % 3) * 520;
+            let cy = 220 + (front / 3) * 420;
+            let x = (cx + (next() % 280)).saturating_sub(140);
+            let y = (cy + (next() % 200)).saturating_sub(100);
+            let w = 24 + (next() % 48);
+            let h = 24 + (next() % 48);
+            let atlas_slot = 1 + (next() % 3) as usize;
+            puffs.push((cmd(i, atlas_slot), [x, y, w, h]));
+        }
+
+        // 1,500 overlapping ReadWrite / ReadOnly destination edits (trees + unit/anim shadows).
+        let mut edits = Vec::with_capacity(1500);
+        for i in 0..1500u32 {
+            let front = (next() % 6) as u32;
+            let cx = 220 + (front % 3) * 520;
+            let cy = 220 + (front / 3) * 420;
+            let x = (cx + (next() % 300)).saturating_sub(150);
+            let y = (cy + (next() % 220)).saturating_sub(110);
+            let w = 28 + (next() % 44);
+            let h = 20 + (next() % 36);
+            let is_ro = i % 3 != 0;
+            let draw = DestinationEditCommand {
+                index: i,
+                piece: if is_ro {
+                    TerrainPiece::Shadow
+                } else {
+                    TerrainPiece::Body
+                },
+                render_z: if is_ro {
+                    RenderZPolicy::ReadOnly
+                } else {
+                    RenderZPolicy::ReadWrite
+                },
+                atlas_slot: 1 + (i as usize % 2),
+            };
+            edits.push((draw, [x, y, w, h]));
+        }
+
+        for zoom in [1.0f32, 0.5, 0.20, 0.59460354] {
+            let cam = CameraUniform {
+                screen_size: [viewport[0] as f32, viewport[1] as f32],
+                camera_pos: [0.0, 0.0],
+                zoom,
+                world_origin_y: 0.0,
+                world_height: 1.0,
+                _pad: 0.0,
+                native_z_origin_y: 0.0,
+                native_z_pan: 0.0,
+            };
+            let replayable = camera_supports_replay(&cam);
+            let mut tb = TranslucentBatches::default();
+            let t0 = Instant::now();
+            let iters = 10;
+            for _ in 0..iters {
+                tb.begin_span(viewport);
+                for &(draw, rect) in &puffs {
+                    assert!(tb.push(draw, rect, replayable));
+                }
+            }
+            let translucent_ms = t0.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+            let translucent_waves = tb.wave_count;
+            let translucent_passes = translucent_waves * 2;
+
+            // Simulate draw_span_tail ReadWrite / ReadOnly interleaving splits.
+            let mut edit_batches = TerrainBatches::default();
+            let mut rw_waves = 0usize;
+            let mut rw_passes = 0usize;
+            let mut ro_splits = 0usize;
+            let t1 = Instant::now();
+            for _ in 0..iters {
+                edit_batches.begin_span(viewport);
+                rw_waves = 0;
+                rw_passes = 0;
+                ro_splits = 0;
+                let mut ro_pending = 0usize;
+                for &(draw, rect) in &edits {
+                    if draw.render_z == RenderZPolicy::ReadOnly {
+                        if edit_batches.stats().pieces != 0 {
+                            let s = edit_batches.stats();
+                            rw_waves += s.waves;
+                            rw_passes += if s.waves > 1 { 3 } else { s.waves * 2 };
+                            edit_batches.begin_span(viewport);
+                        }
+                        ro_pending += 1;
+                    } else {
+                        if ro_pending > 0 {
+                            ro_splits += 1;
+                            ro_pending = 0;
+                        }
+                        let can_replay = zoom == 1.0;
+                        assert!(edit_batches.push_replaying(
+                            TerrainCommand::new(draw, rect),
+                            |a, b| can_replay && a.atlas_slot == b.atlas_slot
+                        ));
+                    }
+                }
+                if edit_batches.stats().pieces != 0 {
+                    let s = edit_batches.stats();
+                    rw_waves += s.waves;
+                    rw_passes += if s.waves > 1 { 3 } else { s.waves * 2 };
+                }
+                if ro_pending > 0 {
+                    ro_splits += 1;
+                }
+            }
+            let edit_ms = t1.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+            let total_edit_passes = rw_passes + ro_splits * 3;
+            eprintln!(
+                "[RENDER-BENCH zoom={zoom:.4}] replayable={replayable} | translucent: waves={translucent_waves}, passes={translucent_passes}, cpu={translucent_ms:.3}ms | edits: rw_waves={rw_waves}, ro_splits={ro_splits}, passes={total_edit_passes}, cpu={edit_ms:.3}ms"
+            );
+        }
+    }
 }

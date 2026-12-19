@@ -1477,6 +1477,7 @@ fn hash_super_weapons(
             inst.hash_building_charges(hasher);
             inst.hash_paid_selection(hasher);
             inst.hash_ares_launch_history(hasher);
+            inst.hash_trainer_state(hasher);
             if let Some(id) = inst.native_unique_id() {
                 b"super-native-identity-v1".hash(hasher);
                 id.hash(hasher);

@@ -1,3 +1,4 @@
+// Modified for IronSandbox (2026-12-17) — GPLv3-only
 //! Action42 on the authored ALL06/SOV03 records through the live dispatcher.
 //! The authored records and Weapon ordinals are native goldens
 //! (trigger_action_values --do-explosion); the body's calls follow
@@ -176,4 +177,87 @@ fn authored_waypoint_explosions_detonate_the_selected_weapon_at_the_waypoint() {
             "{map_name} RNG streams"
         );
     }
+}
+
+/// With sandbox compatibility enabled, `TAction 42` uses direct
+/// `MapClass::DamageArea` without Ares EMP or other detonation hooks.
+#[test]
+fn sandbox_action42_damage_area_does_not_apply_ares_emp() {
+    let _ares = crate::rules::ares_switch::read_ares_way(true);
+    let ini = crate::sim::arena_fixture::clear_ground_ini(
+        "[Countries]\n0=Americans\n1=Russians\n\
+         [InfantryTypes]\n0=TANY\n\
+         [WeaponTypes]\n0=TimeFreezeWeapon\n\
+         [Warheads]\n0=TimeFreezeWH\n\
+         [TimeFreezeWeapon]\nDamage=0\nRange=1\nROF=100\nWarhead=TimeFreezeWH\n\
+         [TimeFreezeWH]\nCellSpread=20\nPercentAtMax=1\n\
+         Verses=3%,3%,3%,3%,3%,3%,3%,3%,3%,3%,3%\n\
+         EMP.Duration=615\nEMP.Cap=615\n\
+         AttachEffect.Duration=615\nAttachEffect.SpeedMultiplier=0\n\
+         [TANY]\nStrength=600\nArmor=none\nSpeed=10\n\
+         Locomotor={4A582744-9839-11d1-B709-00A024DDAFD1}\n",
+    );
+    let rules = crate::rules::ruleset::RuleSet::from_ini(&ini).expect("rules");
+    let weapon_index = (0..rules.weapon_array_len())
+        .find(|&idx| {
+            rules
+                .weapon_by_array_index(idx as i32)
+                .is_some_and(|w| w.id.eq_ignore_ascii_case("TimeFreezeWeapon"))
+        })
+        .expect("TimeFreezeWeapon in weapon_array") as i32;
+
+    let mut sim = crate::sim::arena_fixture::rival_arena(&rules, 0x42_E3);
+    sim.set_debug_session_context(crate::sim::cheats::DebugSessionContext::Offline);
+    intern_rule_type_ids(&mut sim.interner, &rules);
+    sim.resolve_type_handles(&rules);
+    let waypoints = std::collections::HashMap::from([(
+        0u32,
+        crate::map::waypoints::Waypoint {
+            index: 0,
+            rx: 20,
+            ry: 20,
+        },
+    )]);
+    sim.session.install_waypoints(&waypoints);
+    let tanya = sim
+        .spawn_object("TANY", "Americans", 22, 20, 0, &rules)
+        .expect("spawn TANY");
+
+    let entry = crate::map::actions::ActionEntry {
+        kind: 42,
+        params: vec![
+            "0".to_string(),
+            weapon_index.to_string(),
+            "0".to_string(),
+            "0".to_string(),
+            "0".to_string(),
+            "0".to_string(),
+        ],
+        waypoint_index: Some(0),
+    };
+    let action = RuntimeDefinitions::default().resolve_action(entry, None, None, None);
+    let context = TriggerActionContext {
+        live_index: None,
+        incoming_house: None,
+        input: TagEventInput::default(),
+    };
+    let returned = sim.apply_live_trigger_action(
+        &action,
+        context,
+        &mut Vec::new(),
+        &rules,
+        None,
+        &mut FrameEffects::default(),
+    );
+    assert!(returned, "Action 42 executes cleanly");
+    let entity = sim.entities().get(tanya).expect("TANY alive");
+    assert_eq!(
+        entity.emp_remaining(),
+        0,
+        "Action 42 MapClass::DamageArea must not trigger Ares EMP"
+    );
+    assert!(
+        !entity.deactivated.is_offline(),
+        "Action 42 must not deactivate units via Ares EMP"
+    );
 }

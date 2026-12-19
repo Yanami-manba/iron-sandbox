@@ -434,6 +434,10 @@ pub struct ArmyState {
     /// the carrier, and when it was sent.
     #[serde(default)]
     pub boarding: BTreeMap<u64, (u64, u32)>,
+    /// `(unit_id, carrier_id)` pairs whose boarding attempt timed out recently
+    /// and the frame they timed out, preventing infinite re-boarding loops.
+    #[serde(default)]
+    pub failed_boarding: BTreeMap<(u64, u64), u32>,
     /// The frame each carrier began to wait at home for the infantry it
     /// fires with (`fill_carriers`): a carrier waits once.
     #[serde(default)]

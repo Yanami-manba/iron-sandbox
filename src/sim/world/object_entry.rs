@@ -2095,9 +2095,9 @@ fn full_foot_entry<'a>(
             }
             continue;
         }
-        let (blocker_slot, b) = live
-            .blocker(blocker_id, blocker_slot)
-            .ok_or_else(|| format!("repair list has retired blocker {blocker_id} at cell {p:?}"))?;
+        let Some((blocker_slot, b)) = live.blocker(blocker_id, blocker_slot) else {
+            continue;
+        };
         if victim_cell.is_some_and(|cell| cell == crate::sim::movement::coord_cell(b.position())) {
             return Ok(0);
         }

@@ -28,18 +28,17 @@ pub const NETWORK_PLAYER_SLOT_COUNT: usize = 30;
 pub use crate::rules::native_processing::SKIRMISH_MAX_SLOT_COUNT;
 /// Neutral and Special — the two non-player Houses native always constructs.
 pub const SKIRMISH_NEUTRAL_HOUSE_COUNT: usize = 2;
-/// Slots reserved for mods/future use. They exist in the 128-wide House space
-/// but no Skirmish row or selector may claim them.
-pub const SKIRMISH_RESERVED_HOUSE_COUNT: usize = 6;
-/// Every addressable House slot. Fills the `i8` positive half and the 128-bit
-/// reservation word exactly; the compile-time checks below keep that true.
-pub const SKIRMISH_HOUSE_SLOT_COUNT: usize = 128;
+/// Slots reserved for mods/future use inside the 256-wide House space.
+pub const SKIRMISH_RESERVED_HOUSE_COUNT: usize = 14;
+/// Every addressable House slot. Fills the 256-bit reservation word (`[u64; 4]`)
+/// and fits cleanly inside `u8` (0..=255) for massive 200+ AI matches.
+pub const SKIRMISH_HOUSE_SLOT_COUNT: usize = 256;
 const _: () = assert!(
     SKIRMISH_MAX_SLOT_COUNT + SKIRMISH_NEUTRAL_HOUSE_COUNT + SKIRMISH_RESERVED_HOUSE_COUNT
         == SKIRMISH_HOUSE_SLOT_COUNT
 );
-const _: () = assert!(SKIRMISH_HOUSE_SLOT_COUNT == i8::MAX as usize + 1);
-const _: () = assert!(SKIRMISH_HOUSE_SLOT_COUNT == u128::BITS as usize);
+const _: () = assert!(SKIRMISH_HOUSE_SLOT_COUNT == u8::MAX as usize + 1);
+const _: () = assert!(SKIRMISH_HOUSE_SLOT_COUNT == 4 * u64::BITS as usize);
 /// YR's eight lobby colours, priorities 0..=7. The colours a lobby lists
 /// beyond them are [`SkirmishColorMode::lobby_priorities`].
 pub const HOUSE_COLOR_COUNT: usize = crate::rules::skirmish_colors::RETAIL_COLOR_COUNT;
@@ -2049,7 +2048,7 @@ mod tests {
         );
         assert_eq!(shared.personal_rules().unwrap().superweapon_limit(), 7);
         let past_the_end = HostRules {
-            superweapon_limit: 200,
+            superweapon_limit: u8::MAX,
             ..HostRules::default()
         };
         let played = past_the_end.personal_rules().unwrap();

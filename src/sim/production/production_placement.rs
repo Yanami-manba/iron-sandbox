@@ -1,3 +1,4 @@
+// Modified for IronSandbox (2026-12-17) — GPLv3-only
 //! Building placement validation, sell/repair, and producer focus management.
 //!
 //! Handles placement preview, build area checks, sell refunds with crew ejection,
@@ -562,6 +563,16 @@ pub fn place_production_with_overlays<'k>(
                         ),
                     });
             }
+            if !is_building && exit == BuildingExit::Placed {
+                sim.trainer_chrono_exit_unit(
+                    owner_id,
+                    producer,
+                    entity_id,
+                    rules,
+                    overlay_registry,
+                    effects,
+                );
+            }
             super::factory_lifecycle::release_delivered_mobile(
                 sim,
                 rules,
@@ -834,6 +845,14 @@ pub fn place_production_with_overlays<'k>(
             );
             return Err(CommandRefusal::CannotPlace);
         }
+        sim.trainer_clear_ruins_under_footprint(
+            owner_id,
+            obj,
+            (rx as i16, ry as i16),
+            rules,
+            overlay_registry,
+            effects,
+        );
         let Some(new_sid) = sim.reveal_constructed_object_at_height(
             held.entity_id(),
             rx,
@@ -1299,7 +1318,9 @@ impl Simulation {
                 entity,
                 &self.interner,
                 &self.session,
+                &self.debug_tools,
                 &self.house_alliances,
+                &self.houses,
                 rules,
                 owner_name,
             ) {
@@ -1435,7 +1456,9 @@ fn entity_provides_build_area(
     entity: &crate::sim::game_entity::GameEntity,
     interner: &StringInterner,
     session: &ScenarioSession,
+    debug_tools: &DebugTools,
     alliances: &HouseAlliances,
+    houses: &Houses,
     rules: &RuleSet,
     owner: &str,
 ) -> bool {
@@ -1454,22 +1477,30 @@ fn entity_provides_build_area(
     let Some(existing) = entity_object_type(interner, entity, rules) else {
         return false;
     };
+    let crawl_anchor = provider_owner.eq_ignore_ascii_case(owner)
+        && crate::sim::build_site::is_defense_crawl_anchor_for_house(
+            debug_tools,
+            houses,
+            entity.owner(),
+            existing,
+        );
     // Ares skips the own-base flag on a delivery with `Deliver.BaseNormal=no`.
     // The following BuildOffAlly check still considers the provider, since
     // a house counts itself as an ally.
     if ares {
         let own = provider_owner.eq_ignore_ascii_case(owner);
         if own && entity.unit_delivery_provides_base_space() {
-            existing.base_normal
+            existing.base_normal || crawl_anchor
         } else {
-            session.game_options().build_off_ally
-                && existing.eligibile_for_ally_building
-                && (own || is_allied_with(alliances.as_map(), provider_owner, owner))
+            (own && crawl_anchor)
+                || (session.game_options().build_off_ally
+                    && existing.eligibile_for_ally_building
+                    && (own || is_allied_with(alliances.as_map(), provider_owner, owner)))
         }
     } else if provider_owner.eq_ignore_ascii_case(owner) {
         // Retail also checks BuildOffAlly for own buildings with BaseNormal=no.
         // Stock types eligible for allied building already have BaseNormal=yes.
-        existing.base_normal
+        existing.base_normal || crawl_anchor
     } else {
         session.game_options().build_off_ally
             && existing.eligibile_for_ally_building
@@ -1506,7 +1537,16 @@ pub fn is_within_build_area(
         return false;
     }
     for e in entities.values() {
-        if !entity_provides_build_area(e, interner, session, alliances, rules, owner) {
+        if !entity_provides_build_area(
+            e,
+            interner,
+            session,
+            debug_tools,
+            alliances,
+            houses,
+            rules,
+            owner,
+        ) {
             continue;
         }
         //4A8F21..4A8FB9 uses declared dimensions for the placed ring;

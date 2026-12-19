@@ -1,3 +1,4 @@
+// Modified for IronSandbox (2026-12-17) — GPLv3-only
 //! The Unit's Mech locomotor uses the shared Foot route, a cell-centred
 //! head and a turning hull. UnitClass owns any transit after direction 8.
 
@@ -195,6 +196,7 @@ pub(crate) fn process_mech_head(
     fog: &FogState,
     lifecycle_test_events: &mut LifecycleTestEvents,
     houses: &mut Houses,
+    debug_tools: Option<&crate::sim::world::gated::DebugTools>,
     map: &mut WorldMap,
     power_states: &mut PowerStates,
     triggers: &TriggerRuntime,
@@ -231,6 +233,7 @@ pub(crate) fn process_mech_head(
         actor.foot_speed.native_applied_fraction(),
         actor.effect_speed_multiplier(),
     );
+    let speed = super::foot_speed::apply_trainer_refit_speed(speed, debug_tools, id, frame);
     let facing = crate::util::direction_tables::facing16_from_delta(
         head.x.wrapping_sub(current.x),
         head.y.wrapping_sub(current.y),

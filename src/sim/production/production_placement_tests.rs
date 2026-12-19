@@ -1453,3 +1453,72 @@ fn npatch_manual_place_holds_an_unfinished_war_factory_product() {
 fn fix_original_bugs_manual_place_holds_an_unfinished_war_factory_product() {
     npatch_manual_place_holds_an_unfinished_war_factory_product_with(false, true);
 }
+
+#[test]
+fn dock_only_auxiliary_helipad_receives_aircraft_when_airfield_is_full() {
+    let mut rules = RuleSet::from_ini(&crate::sim::arena_fixture::clear_ground_ini(
+        "[General]\nPadAircraft=ORCA\n\
+         [Countries]\n0=Americans\n[InfantryTypes]\n[VehicleTypes]\n[AircraftTypes]\n0=ORCA\n\
+         [BuildingTypes]\n0=GAAIRC\n1=AUX_PAD\n\
+         [ORCA]\nCost=1200\nStrength=150\nSpeed=14\nTechLevel=1\nOwner=Americans\nAmmo=1\n\
+         Landable=yes\nAirportBound=yes\nFighter=yes\nPrimary=TestGun\nDock=GAAIRC,AUX_PAD\n\
+         Locomotor={4A582746-9839-11D1-B709-00A024DDAFD1}\n\
+         [GAAIRC]\nOwner=Americans\nStrength=1000\nFactory=AircraftType\nHelipad=yes\nNumberOfDocks=1\n\
+         [AUX_PAD]\nOwner=Americans\nStrength=800\nHelipad=yes\nNumberOfDocks=2\n\
+         [TestGun]\nDamage=10\nRange=6\nROF=60\nProjectile=TestShot\nWarhead=TestWH\n\
+         [TestShot]\nROT=0\n[TestWH]\nVerses=100%\n",
+    ))
+    .expect("rules");
+    rules.install_art_data(ArtRegistry::from_ini(&IniFile::from_str(
+        "[GAAIRC]\nFoundation=2x2\nDockingOffset0=0,0,0\n\
+         [AUX_PAD]\nFoundation=2x2\nDockingOffset0=-64,0,0\nDockingOffset1=64,0,0\n",
+    )));
+    let mut sim = placement_sim();
+    let owner = sim.interner.intern("Americans");
+    sim.houses
+        .register(crate::sim::house_state::HouseState::new(
+            owner, 0, None, true, 50_000, 10,
+        ));
+    let airfield = sim
+        .spawn_object("GAAIRC", "Americans", 16, 16, 0, &rules)
+        .expect("airfield");
+    let aux_pad = sim
+        .spawn_object("AUX_PAD", "Americans", 22, 16, 0, &rules)
+        .expect("aux pad");
+    let orca = rules
+        .object_in_category(crate::rules::object_type::ObjectCategory::Aircraft, "ORCA")
+        .unwrap();
+    let mut effects = crate::sim::world::FrameEffects::empty();
+
+    // Exit first aircraft onto the primary airfield's only dock.
+    let first = sim
+        .construct_resolved_object_limbo_at_height(orca, owner, 16, 16, 0, 0, &rules, &mut effects)
+        .expect("first orca");
+    let exit1 = super::exit_produced_object(
+        &mut sim, &rules, airfield, first, (0, 0), None, &mut effects,
+    );
+    assert_eq!(exit1, crate::sim::ai_base_building::BuildingExit::Placed);
+    assert!(sim.substrate.entities.get(airfield).unwrap().seldom.radio_contacts.first_free().is_none());
+
+    // Primary airfield is now full, yet `find_factory(..., skip_busy_airfield=false)` must still
+    // admit it because `AUX_PAD` (dock-only `Helipad=yes`, no `Factory=`) has free docks.
+    assert_eq!(
+        sim.find_factory(&rules, owner, orca, false, true, true),
+        Some(airfield),
+        "main airfield must remain eligible while dock-only auxiliary helipad has open bays"
+    );
+
+    // Exiting a second aircraft through the full primary airfield must overflow onto `AUX_PAD`.
+    let second = sim
+        .construct_resolved_object_limbo_at_height(orca, owner, 16, 16, 0, 0, &rules, &mut effects)
+        .expect("second orca");
+    let exit2 = super::exit_produced_object(
+        &mut sim, &rules, airfield, second, (0, 0), None, &mut effects,
+    );
+    assert_eq!(exit2, crate::sim::ai_base_building::BuildingExit::Placed);
+    assert_eq!(
+        sim.substrate.entities.get(aux_pad).unwrap().seldom.radio_contacts.slot(0),
+        Some(second),
+        "overflow aircraft must link and dock on the free auxiliary helipad"
+    );
+}

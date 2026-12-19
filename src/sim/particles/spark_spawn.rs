@@ -85,6 +85,13 @@ pub(super) fn spark_spawn_pass(
     if sys.spark_spawn_frames <= 0 {
         return Ok(());
     }
+    if super::spawn::should_throttle_decorative_particle_emission(substrate, rules, sys.type_id) {
+        sys.spark_spawn_frames -= 1;
+        if sys.spark_spawn_frames <= 0 {
+            sys.done_spawning = true;
+        }
+        return Ok(());
+    }
 
     let pst = rules.particle_system_type(sys.type_id);
     let particle_cap = pst.particle_cap;

@@ -27,6 +27,10 @@ const COMPRESSED_MARKER: &[u8; 8] = b"VERAZL1\0";
 /// an order of magnitude more time for roughly one percent more space.
 const COMPRESSION_LEVEL: u32 = 1;
 
+/// Hard cap on uncompressed compressed-save body size (512 MiB) so malformed
+/// `.sav` files cannot trigger unbounded zlib decompression OOM.
+pub const MAX_SAVE_UNCOMPRESSED_BYTES: u64 = 512 * 1024 * 1024;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StorageMode {
     /// The exact bytes `GameSnapshot::serialize` produced; the original path.
@@ -43,6 +47,8 @@ pub enum Error {
     Body(#[from] std::io::Error),
     #[error("compressed save has no body length")]
     MissingLength,
+    #[error("compressed save body exceeds maximum size ({declared} > {limit} bytes)")]
+    BodyTooLarge { declared: u64, limit: u64 },
     #[error("compressed save body length: declared {declared}, decoded {decoded}")]
     LengthMismatch { declared: u64, decoded: usize },
 }
@@ -88,9 +94,15 @@ pub fn decode(bytes: &[u8]) -> Result<Vec<u8>, Error> {
         .ok_or(Error::MissingLength)?;
     cursor = &cursor[size_of::<u64>()..];
     let declared = u64::from_le_bytes(length);
-    let mut decoder = ZlibDecoder::new(cursor);
+    if declared > MAX_SAVE_UNCOMPRESSED_BYTES {
+        return Err(Error::BodyTooLarge {
+            declared,
+            limit: MAX_SAVE_UNCOMPRESSED_BYTES,
+        });
+    }
+    let decoder = ZlibDecoder::new(cursor);
     let mut body = Vec::new();
-    decoder.read_to_end(&mut body)?;
+    decoder.take(declared.saturating_add(1)).read_to_end(&mut body)?;
     if body.len() as u64 != declared {
         return Err(Error::LengthMismatch {
             declared,

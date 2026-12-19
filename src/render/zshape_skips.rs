@@ -25,8 +25,9 @@ use crate::render::sprite_atlas::{ShpSpriteEntry, ShpSpriteKey, SpriteAtlas};
 /// overshoot below them. Retail building frames are a few hundred rows.
 pub const SKIP_TABLE_ROWS: u32 = 1024;
 /// Slots, the table's height: the bodies one picture can cut at its left
-/// edge; any more keep no overshoot.
-pub const SKIP_TABLE_SLOTS: u32 = 32;
+/// edge; any more keep no overshoot. Sized at 256 so 0.20x strategic zoom on
+/// dense bases never clips building depth slopes.
+pub const SKIP_TABLE_SLOTS: u32 = 256;
 
 #[derive(Default)]
 pub struct ZShapeSkips {

@@ -19,6 +19,9 @@ pub fn reset_session(
         server.set_debug_session(None);
     }
     if let Some(runtime) = sim_runtime.write_sim(SimWrite::Debug) {
+        let _ = runtime
+            .simulation
+            .revoke_persisted_trainer_super_grants_when_disabled(&runtime.resources.rules);
         runtime.simulation.clear_debug_tools();
     }
 }

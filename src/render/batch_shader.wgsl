@@ -148,6 +148,17 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4f {
     return shade(input, tactical_a_at(input.position.xy));
 }
 
+// Fast mass-battle no-Z hardware alpha-blended SHP shadow (same linear halving
+// alpha `1 - 0.5^2.2 = 0.782` as the voxel ground-shadow path).
+@fragment
+fn fs_shadow(input: VertexOutput) -> @location(0) vec4f {
+    let index: u32 = textureLoad(source_indices, source_texel(input.uv), 0).r;
+    if (index == 0u) {
+        discard;
+    }
+    return vec4f(0.0, 0.0, 0.0, 0.782 * input.alpha);
+}
+
 // Surface stores at neutral A (the ground marks). The stored color reads no
 // palette row. The line strokes draw through `surface_strokes.wgsl`.
 @fragment

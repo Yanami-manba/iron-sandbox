@@ -1,3 +1,4 @@
+// Modified for IronSandbox (2026-12-17) — GPLv3-only
 //! Per-player game state — identity + economy.
 //!
 //! Split from the monolithic HouseClass into purpose-specific systems. This module
@@ -750,6 +751,16 @@ pub struct HouseState {
     /// a modifier.
     #[serde(skip)]
     module_build_time: Option<i64>,
+    /// Optional trainer scope for `module_build_time`: `0=Both, 1=Buildings only, 2=Units only`.
+    #[serde(skip)]
+    module_build_time_scope: u8,
+    /// Offline trainer heal & repair multiplier (`1`, `2`, `3`, `5`, `10`). Skipped in serialization.
+    #[serde(skip)]
+    trainer_heal_rate_mult: u32,
+    /// Dynamic Ally Helper / Independent Warlord AI exemption from `[AI] Paranoid=yes`
+    /// alliance rewrites so helper AIs never betray the player and FFA warlords never team up.
+    #[serde(skip)]
+    paranoid_exempt: bool,
     /// Tech Hospital self-heal capacity — `HouseClass+0x164`.
     ///
     /// `BuildingClass::OnConstructionComplete` adds the built type's
@@ -2639,10 +2650,51 @@ impl HouseState {
         self.module_build_time.unwrap_or(1 << 16)
     }
 
+    /// Scoped `BuildTimeMultiplier` honoring trainer `build_speed_scope` (`0=Both, 1=Buildings, 2=Units`).
+    pub fn module_build_time_factor_for(&self, is_building: bool) -> i64 {
+        let applies = match self.module_build_time_scope {
+            1 => is_building,
+            2 => !is_building,
+            _ => true,
+        };
+        if applies {
+            self.module_build_time.unwrap_or(1 << 16)
+        } else {
+            1 << 16
+        }
+    }
+
     /// Sets the composed module `BuildTimeMultiplier`: only the modifier
     /// owner writes it.
     pub(crate) fn set_module_build_time(&mut self, factor: Option<i64>) {
         self.module_build_time = factor;
+        self.module_build_time_scope = 0;
+    }
+
+    /// Sets `module_build_time` with a trainer category scope (`0=Both, 1=Buildings, 2=Units`).
+    pub(crate) fn set_module_build_time_scoped(&mut self, factor: Option<i64>, scope: u8) {
+        self.module_build_time = factor;
+        self.module_build_time_scope = scope.min(2);
+    }
+
+    /// Offline trainer heal & repair multiplier (`1`, `2`, `3`, `5`, `10`).
+    pub fn trainer_heal_rate_multiplier(&self) -> u32 {
+        self.trainer_heal_rate_mult.max(1)
+    }
+
+    /// Sets the offline trainer heal & repair multiplier (`1` = stock).
+    pub(crate) fn set_trainer_heal_rate_multiplier(&mut self, mult: u32) {
+        self.trainer_heal_rate_mult = mult.max(1);
+    }
+
+    /// Whether this dynamic AI house is exempt from `[AI] Paranoid=yes` diplomacy rewrites.
+    pub fn is_paranoid_exempt(&self) -> bool {
+        self.paranoid_exempt
+    }
+
+    /// Marks this dynamic AI house exempt from `[AI] Paranoid=yes` diplomacy rewrites.
+    pub(crate) fn mark_paranoid_exempt(&mut self) {
+        self.paranoid_exempt = true;
     }
 
     /// Shared House+1FC writer. Constructor4F5746 requests the first tail;
@@ -2945,6 +2997,22 @@ impl HouseState {
         grid: crate::sim::house_threat::HouseSpatialThreat,
     ) {
         self.spatial_threat = grid;
+    }
+
+    /// Lend the VERA AI commander state out, leaving none (for
+    /// `Simulation::presentation_copy`: only gameplay reads it).
+    pub(crate) fn take_vera_commander(
+        &mut self,
+    ) -> Option<Box<crate::sim::commander_state::CommanderState>> {
+        self.vera_commander.take()
+    }
+
+    /// Give back the commander state [`Self::take_vera_commander`] lent out.
+    pub(crate) fn restore_vera_commander(
+        &mut self,
+        commander: Option<Box<crate::sim::commander_state::CommanderState>>,
+    ) {
+        self.vera_commander = commander;
     }
 
     pub(crate) fn configure_spatial_threat_grid(&mut self, grid: crate::map::cell_index::CellGrid) {
@@ -3506,6 +3574,9 @@ impl HouseState {
             tracking: Default::default(),
             tech_recheck: true,
             module_build_time: None,
+            module_build_time_scope: 0,
+            trainer_heal_rate_mult: 1,
+            paranoid_exempt: false,
             self_heal_infantry: 0,
             self_heal_units: 0,
             base_center: None,

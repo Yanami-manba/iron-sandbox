@@ -184,17 +184,62 @@ pub(super) fn object_attack_is_admitted(
         Some(sim.house_alliances()),
     )
     .and_then(|(_, weapon)| weapon);
+    let target_type = sim
+        .interner()
+        .object_type_in_category(target.type_ref(), target.category().into(), rules)
+        .or_else(|| sim.interner().object_type(target.type_ref(), rules));
     let ivan_transport = weapon
         .as_ref()
         .is_some_and(|weapon| weapon.warhead.ivan_bomb)
-        && sim
-            .interner()
-            .object_type(target.type_ref(), rules)
-            .is_some_and(|target| target.passengers > 0);
+        && target_type.is_some_and(|target| target.passengers > 0);
+    // Passive unselectable target markers (e.g. `Deliver.Owner=neutral`
+    // artillery beacons with `Selectable=no`, `Insignificant=yes`,
+    // `LegalTarget=yes`, custom `Armor=target`) remain attackable without Ctrl
+    // by units carrying a weapon with `Verses > 0%` against that armor even on
+    // campaign/custom maps where the player house is allied with `Neutral`.
+    let passive_marker_admitted = is_passive_target_marker_entity(sim, rules, target_id)
+        && target.owner() != actor.owner()
+        && target_type.is_some_and(|tt| {
+            weapon.as_ref().is_some_and(|w| {
+                let interaction = w.warhead.interaction(tt.armor_id());
+                interaction.can_fire() && f64::from_bits(interaction.multiplier().bits()) > 0.0
+            })
+        });
     (kind.attack_cursor_on_friendlies && !ivan_transport)
+        || passive_marker_admitted
         || (weapon.as_ref().is_some_and(|weapon| weapon.warhead.sonic)
             && target.category() != EntityCategory::Structure
             && target.parasite.is_infested())
+}
+
+/// Whether `target_id` is a `MultiplayPassive` unselectable, insignificant,
+/// non-immune `LegalTarget=yes` target-designation marker (such as a delivered
+/// neutral artillery beacon). `Selectable=no` blocks selecting the marker
+/// itself, never targeting it with a compatible weapon.
+pub(in crate::app::input) fn is_passive_target_marker_entity(
+    sim: &crate::sim::world::Simulation,
+    rules: &crate::rules::ruleset::RuleSet,
+    target_id: u64,
+) -> bool {
+    let Some(target) = sim.entities().get(target_id) else {
+        return false;
+    };
+    if sim.session().current_house() == Some(target.owner()) {
+        return false;
+    }
+    if !sim
+        .houses()
+        .get(&target.owner())
+        .is_some_and(|house| house.multiplay_passive())
+    {
+        return false;
+    }
+    sim.interner()
+        .object_type_in_category(target.type_ref(), target.category().into(), rules)
+        .or_else(|| sim.interner().object_type(target.type_ref(), rules))
+        .is_some_and(|tt| {
+            !tt.selectable && tt.insignificant && tt.legal_target && !tt.immune
+        })
 }
 
 /// What_Action_OnObject's attack rung without Ctrl (`0x00700400..0x0070043E`)
@@ -706,7 +751,31 @@ pub(super) fn shrouded_object_action(
     actor_id: u64,
     object: u64,
 ) -> Option<crate::sim::world::MoveAction> {
+    if sim.debug_reveal_map() {
+        return None;
+    }
     let player = sim.session().current_house()?;
+    if let (Some(target), Some(grid)) = (sim.entities().get(object), sim.resolved_terrain()) {
+        let cell = (target.position.rx(), target.position.ry());
+        if grid
+            .native_fixed_cell_index(cell.0 as i16, cell.1 as i16)
+            .is_some()
+        {
+            let (first, next) = crate::sim::vision::cell_shroud_lattice(grid, cell);
+            let has_real_lattice_cell = matches!(
+                first,
+                crate::map::cell_index::NativeCellIdentity::Real(_)
+            ) || next.is_some_and(|next| {
+                matches!(
+                    next,
+                    crate::map::cell_index::NativeCellIdentity::Real(_)
+                )
+            });
+            if !has_real_lattice_cell && sim.fog().is_cell_revealed(player, cell.0, cell.1) {
+                return None;
+            }
+        }
+    }
     let shrouded = sim.foot_object_shroud_action(player, actor_id, object, rules)?;
     let viewer = context_actor_viewer(sim, sim.entities().get(actor_id)?.owner())?;
     Some(sim.foot_object_class_action_with(control, viewer, actor_id, object, shrouded, rules))

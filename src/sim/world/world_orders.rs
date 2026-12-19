@@ -2511,6 +2511,25 @@ impl Simulation {
             return None;
         }
         let object = self.object_type(target.type_ref(), rules)?;
+        if object.is_1x1_with_undeploy() {
+            return None;
+        }
+        if object.bridge_repair_hut {
+            if !object.repairable {
+                return None;
+            }
+            let coord = crate::sim::movement::ground_pose::object_get_coords(
+                target,
+                self.map.resolved_terrain.as_ref(),
+            );
+            //51E52F..51E547: signed truncation by256 then packed-word narrowing.
+            return Some(EngineerBuildingAction::Repair(
+                crate::sim::world::bridge_orchestrator::bridge_hut_can_repair(
+                    self,
+                    ((coord.x / 256) as u16, (coord.y / 256) as u16),
+                ),
+            ));
+        }
         // Ares 3.0 10014850 (hook 0x51E4ED): `EngineerRepairable`, default
         // `Repairable=`.
         let repairable = if rules.ares() {
@@ -2520,10 +2539,10 @@ impl Simulation {
         } else {
             object.repairable
         };
-        if object.is_1x1_with_undeploy() || !repairable {
+        if !repairable {
             return None;
         }
-        if !object.bridge_repair_hut {
+        {
             let allied =
                 self.house_alliances
                     .is_allied(&self.interner, actor.owner(), target.owner());
@@ -2603,17 +2622,6 @@ impl Simulation {
                 EngineerBuildingAction::Repair(false)
             });
         }
-        let coord = crate::sim::movement::ground_pose::object_get_coords(
-            target,
-            self.map.resolved_terrain.as_ref(),
-        );
-        //51E52F..51E547: signed truncation by256 then packed-word narrowing.
-        Some(EngineerBuildingAction::Repair(
-            crate::sim::world::bridge_orchestrator::bridge_hut_can_repair(
-                self,
-                ((coord.x / 256) as u16, (coord.y / 256) as u16),
-            ),
-        ))
     }
 
     /// `InfantryClass::What_Action_OnObject`'s infiltration arm
@@ -3899,6 +3907,290 @@ mod repair_notification_tests {
             sim.sound_events.last(),
             Some(SimSoundEvent::BridgeRepaired { radar: Some(_), .. })
         ));
+    }
+
+    #[test]
+    fn ares_non_immune_bridge_repair_hut_survives_bridge_ground_c4_and_admits_engineer_action() {
+        let _ares = crate::rules::ares_switch::read_ares_way(true);
+        let ini = crate::rules::ini_parser::IniFile::from_str(
+            "\
+[Countries]
+0=Americans
+1=Neutral
+[ArmorTypes]
+bridge_armor=0%
+[Warheads]
+0=Super
+[Super]
+Verses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%
+[InfantryTypes]
+0=ENGI
+[ENGI]
+Strength=90
+Speed=6
+Engineer=yes
+Owner=Americans
+Locomotor={4A582744-9839-11d1-B709-00A024DDAFD1}
+[BuildingTypes]
+0=BRIDGE_HUT
+[BRIDGE_HUT]
+Strength=2000
+Armor=bridge_armor
+Immune=no
+Repairable=true
+EngineerRepairable=no
+BridgeRepairHut=yes
+Insignificant=yes
+TechLevel=-1
+",
+        );
+        let art = crate::rules::ini_parser::IniFile::from_str("[BRIDGE_HUT]\nFoundation=1x1\n");
+        let mut base = crate::sim::arena_fixture::clear_ground_ini("");
+        base.merge(&ini);
+        let processed = crate::rules::native_processing::RulesLayerStack::new(base)
+            .process_with_fixed_art(&art)
+            .unwrap();
+        let mut rules = RuleSet::from_processed_rules(&processed).unwrap();
+        rules.install_art_data(crate::rules::art_data::ArtRegistry::from_ini(&art));
+
+        let mut sim = crate::sim::arena_fixture::rival_arena(&rules, 41);
+        crate::sim::world::intern_rule_type_ids(&mut sim.interner, &rules);
+        sim.resolve_type_handles(&rules);
+        let us = sim.interner.intern("Americans");
+        let neutral = sim.interner.intern("Neutral");
+        sim.houses
+            .register(crate::sim::house_state::HouseState::new(neutral, 2, None, false, 0, 10));
+        sim.session.set_current_house_for_test(Some(us));
+
+        let hut = sim
+            .spawn_object_at_height("BRIDGE_HUT", "Neutral", 10, 10, 0, 0, &rules)
+            .unwrap();
+        let engi = sim
+            .spawn_object_at_height("ENGI", "Americans", 12, 10, 0, 0, &rules)
+            .unwrap();
+
+        // BlowUpBridge ground fallout must spare non-immune BridgeRepairHut=yes under Ares.
+        crate::sim::world::bridge_orchestrator::apply_ground_fallout_for_test(
+            &mut sim,
+            &rules,
+            10,
+            10,
+        );
+        assert_eq!(
+            sim.entities().get(hut).unwrap().health.current(),
+            2000,
+            "Ares non-immune BridgeRepairHut=yes must survive BlowUpBridge ground C4 fallout"
+        );
+
+        // Even with EngineerRepairable=no, BridgeRepairHut=yes must take the bridge-hut action branch.
+        assert_eq!(
+            sim.engineer_building_action(engi, hut, &rules),
+            Some(EngineerBuildingAction::Repair(false))
+        );
+    }
+
+    #[test]
+    fn ares_zero_rad_desolator_pulses_wood_aoe_to_cut_trees_and_auto_emps_custom_armor_drone() {
+        let _ares = crate::rules::ares_switch::read_ares_way(true);
+        let ini = crate::rules::ini_parser::IniFile::from_str(
+            "\
+[Countries]
+0=Americans
+1=Russians
+[Guard]
+Rate=.016
+[Attack]
+Rate=.016
+[Unload]
+Rate=.016
+[ArmorTypes]
+drone_custom=special_1
+[Projectiles]
+0=InvisElev
+1=InvisWork
+[InvisElev]
+Inviso=yes
+SubjectToElevation=yes
+[InvisWork]
+Inviso=yes
+SubjectToCliffs=yes
+SubjectToElevation=yes
+SubjectToWalls=yes
+SubjectToBuildings=yes
+[Warheads]
+0=PulseEmpWH
+1=QuakeWoodWH
+[PulseEmpWH]
+EMP.Duration=360
+EMP.Cap=360
+CellSpread=2
+Wood=no
+Wall=no
+Verses=0%,0%,0%,3%,3%,3%,0%,0%,0%,3%,0%
+[QuakeWoodWH]
+CellSpread=9
+PercentAtMax=.22
+Wall=yes
+Wood=yes
+Verses=20%,20%,15%,100%,100%,90%,45%,80%,35%,100%,0%
+[WeaponTypes]
+0=HeroEmpBeam
+1=SeismicPulse
+[HeroEmpBeam]
+Damage=1
+ROF=60
+Range=12
+MinimumRange=3
+Speed=100
+Projectile=InvisElev
+Warhead=PulseEmpWH
+IsLaser=true
+[SeismicPulse]
+Damage=240
+ROF=40
+Range=2
+Speed=1
+AreaFire=yes
+Projectile=InvisWork
+Warhead=QuakeWoodWH
+[TerrainTypes]
+0=TREE01
+[TREE01]
+Strength=200
+Armor=wood
+Immune=no
+TemperateOccupationBits=7
+[InfantryTypes]
+0=QUAKE_HERO
+[QUAKE_HERO]
+Strength=200
+Armor=flak
+Speed=6
+Sight=9
+Primary=HeroEmpBeam
+Secondary=SeismicPulse
+Deployer=yes
+DeployFire=yes
+IsDesolator=yes
+DamageSelf=yes
+ImmuneToRadiation=yes
+Owner=Americans,Russians
+Locomotor={4A582744-9839-11d1-B709-00A024DDAFD1}
+[VehicleTypes]
+0=SCOUT_DRONE
+[SCOUT_DRONE]
+Strength=140
+Armor=drone_custom
+Speed=8
+Sight=5
+EMP.Threshold=no
+Owner=Americans,Russians
+Locomotor={4A582741-9839-11d1-B709-00A024DDAFD1}
+",
+        );
+        let art = crate::rules::ini_parser::IniFile::from_str(
+            "[QUAKE_HERO]\nSequence=HeroSeq\n\
+             [HeroSeq]\nReady=0,1,1\nGuard=0,1,1\nWalk=0,1,1\nFireUp=0,1,1\n\
+             Deploy=0,1,0\nDeployed=0,1,0\nDeployedFire=0,1,0\nDeployedIdle=0,1,0\nUndeploy=0,1,0\n",
+        );
+        let mut base = crate::sim::arena_fixture::clear_ground_ini("");
+        base.merge(&ini);
+        let processed = crate::rules::native_processing::RulesLayerStack::new(base)
+            .process_with_fixed_art(&art)
+            .unwrap();
+        let mut rules = RuleSet::from_processed_rules(&processed).unwrap();
+        rules.install_art_data(crate::rules::art_data::ArtRegistry::from_ini(&art));
+
+        let mut sim = crate::sim::arena_fixture::rival_arena(&rules, 53);
+        crate::sim::world::intern_rule_type_ids(&mut sim.interner, &rules);
+        sim.resolve_type_handles(&rules);
+        let us = sim.interner.intern("Americans");
+        sim.session.set_current_house_for_test(Some(us));
+        sim.houses
+            .get_mut(&us)
+            .unwrap()
+            .set_player_control_for_test(true);
+
+        // 1. Standing hero on Guard passively acquires custom-armor drone at range 6 and EMPs it!
+        let hero = sim
+            .spawn_object_at_height("QUAKE_HERO", "Americans", 14, 14, 0, 0, &rules)
+            .unwrap();
+        assert!(sim.apply_command(
+            "Americans",
+            &crate::sim::command::Command::Stop { entity_id: hero },
+            Some(&rules),
+        ));
+        let drone = sim
+            .spawn_object_at_height("SCOUT_DRONE", "Russians", 20, 14, 0, 0, &rules)
+            .unwrap();
+        sim.substrate
+            .entities
+            .get_mut(drone)
+            .unwrap()
+            .seldom
+            .discovery
+            .set_discovered_by_current_house_for_test(true);
+
+        // Greatest_Threat's Guard scan admits the 3% (> 0.02 passive floor)
+        // EMP warhead against the custom-armor drone even though Damage=1 x 3%
+        // rounds to zero health damage.
+        assert_eq!(
+            sim.greatest_threat_represented_with_bridge_state(
+                &rules,
+                None,
+                hero,
+                crate::sim::combat::ScanMission::Guard,
+                None,
+            ),
+            Some(crate::sim::combat::TargetKind::Entity(drone))
+        );
+        for _ in 0..150 {
+            sim.advance_tick(&[], Some(&rules), None, None, 66);
+            if sim.entities().get(drone).unwrap().emp_remaining() > 0 {
+                break;
+            }
+        }
+        assert!(
+            sim.entities().get(drone).unwrap().emp_remaining() > 0,
+            "standing hero with Damage=1, Verses[special_1]=3%, EMP.Duration=360 must auto-acquire and EMP custom-armor drone"
+        );
+
+        // 2. Deployed hero (`IsDesolator=yes`, `RadLevel=0`, `AreaFire=yes`, `Wood=yes`) pulses and destroys nearby trees!
+        let deployed_hero = sim
+            .spawn_object_at_height("QUAKE_HERO", "Americans", 28, 30, 0, 0, &rules)
+            .unwrap();
+        crate::sim::terrain_spawn::seed_terrain_animations(
+            &mut sim,
+            &[crate::map::overlay::TerrainObject {
+                rx: 30,
+                ry: 30,
+                name: "TREE01".to_string(),
+            }],
+            &rules,
+            false,
+        );
+        assert!(
+            sim.terrain_objects().id_at((30, 30)).is_some(),
+            "tree must occupy (30, 30) before deployed hero seismic pulse"
+        );
+
+        assert!(sim.apply_command(
+            "Americans",
+            &crate::sim::command::Command::ToggleInfantryDeploy {
+                entity_id: deployed_hero,
+            },
+            Some(&rules),
+        ));
+        for _ in 0..300 {
+            sim.advance_tick(&[], Some(&rules), None, None, 66);
+            if sim.terrain_objects().id_at((30, 30)).is_none() {
+                break;
+            }
+        }
+        assert!(
+            sim.terrain_objects().id_at((30, 30)).is_none(),
+            "deployed Ares IsDesolator=yes hero with RadLevel=0 and Wood=yes must pulse and cut down surrounding trees"
+        );
     }
 }
 

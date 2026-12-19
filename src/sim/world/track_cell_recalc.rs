@@ -147,7 +147,14 @@ pub(crate) fn recalculate_track_cell(
         match terrain.recalc_resident_bridge_cell(index, overlay, -1, registry, playfield_bounds) {
             Ok(outcome) => outcome,
             Err(error) => {
-                log::warn!("ordinary movement Recalc at {coord:?} is not admitted: {error}");
+                // Log once per `(stamp, cell, overlay)` via a dedicated warning memo
+                // decoupled from `track_recalc_clean` so repeated footsteps over the
+                // same unadmitted bridge tile never spam synchronous log writes, while
+                // keeping `track_recalc_clean` strictly reserved for admitted fixed points.
+                let stamp_after = track_recalc_stamp(playfield_bounds, terrain);
+                if terrain.record_rejected_recalc_warn(stamp_after, index, overlay) {
+                    log::warn!("ordinary movement Recalc at {coord:?} is not admitted: {error}");
+                }
                 return;
             }
         };

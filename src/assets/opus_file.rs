@@ -65,12 +65,21 @@ pub struct OpusAudio {
     pub channels: u16,
 }
 
-/// Decode a whole Ogg Opus file; `None` when it is not one, is surround, or
-/// holds no audio.
+/// Maximum decoded frames for whole-clip SFX (`decode`), equal to 5 minutes at
+/// 48 kHz. Streaming music uses [`OpusStream`] directly and is unaffected.
+pub const MAX_DECODED_SFX_FRAMES: usize = 5 * 60 * OPUS_SAMPLE_RATE as usize;
+
+/// Decode a whole Ogg Opus file; `None` when it is not one, is surround,
+/// exceeds [`MAX_DECODED_SFX_FRAMES`], or holds no audio.
 pub fn decode(data: &[u8]) -> Option<OpusAudio> {
     let mut stream = OpusStream::open(data)?;
+    let max_samples = MAX_DECODED_SFX_FRAMES.saturating_mul(usize::from(stream.channels()));
     let mut samples_i16 = Vec::new();
-    while stream.decode_next(&mut samples_i16) {}
+    while stream.decode_next(&mut samples_i16) {
+        if samples_i16.len() > max_samples {
+            return None;
+        }
+    }
     (!samples_i16.is_empty()).then_some(OpusAudio {
         samples_i16,
         channels: stream.channels(),

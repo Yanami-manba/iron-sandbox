@@ -1,3 +1,4 @@
+// Modified for IronSandbox (2026-12-17) — GPLv3-only
 // Copyright (c) 2026 Halvor Nikolai Rusten and VERA20K contributors.
 // SPDX-License-Identifier: GPL-3.0-only
 // Additional GPLv3 Section 7 terms apply where applicable; see LEGAL.md.
@@ -23,7 +24,7 @@ fn main() {
     if let Some(argument) = game_stack_link_arg(&target_os, &target_env) {
         // Only the game needs the larger startup stack. Leave resource tools,
         // tests, libraries and non-Windows targets at their existing defaults.
-        println!("cargo::rustc-link-arg-bin=vera20k={argument}");
+        println!("cargo::rustc-link-arg-bin=IronSandbox={argument}");
     }
     if target_os == "windows" {
         embed_windows_resources();
@@ -67,9 +68,12 @@ fn multiplayer_build_identity() {
     let root =
         PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("Cargo manifest directory"));
     let mut files = Vec::new();
-    for directory in ["src", "services/relay-protocol/src"] {
-        println!("cargo::rerun-if-changed={directory}");
-        sources(&root.join(directory), &mut files);
+    for directory in ["src", "services/relay-protocol/src", "packaging/profiles"] {
+        let dir_path = root.join(directory);
+        if dir_path.is_dir() {
+            println!("cargo::rerun-if-changed={directory}");
+            sources(&dir_path, &mut files);
+        }
     }
     for file in [
         "Cargo.toml",
@@ -119,41 +123,50 @@ fn source_location() {
         .unwrap_or_default()
         .trim()
         .to_owned();
-    let source = if commit.is_empty() {
-        "github.com/YuriPlanet/vera20k".to_owned()
-    } else {
-        format!("github.com/YuriPlanet/vera20k/tree/{commit}")
-    };
+    let source = std::env::var("PATCH_SOURCE_URL")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| {
+            if commit.is_empty() {
+                "https://github.com/Yanami-manba/iron-sandbox".to_owned()
+            } else {
+                format!("https://github.com/Yanami-manba/iron-sandbox/tree/{commit}")
+            }
+        });
+    println!("cargo::rerun-if-env-changed=PATCH_SOURCE_URL");
     println!("cargo::rustc-env=VERA20K_SOURCE={source}");
     println!("cargo::rustc-env=VERA20K_BUILD_COMMIT={commit}");
 }
 
 /// The game's icon and version details, which Explorer, the Start menu and
-/// Task Manager show for vera20k.exe. `winresource` compiles them with the
+/// Task Manager show for IronSandbox.exe. `winresource` compiles them with the
 /// Windows SDK's resource compiler, which only a Windows host has; a build on
 /// another host leaves them out.
 #[cfg(windows)]
 fn embed_windows_resources() {
-    // Red Alert 2's own icon: the 32-bit images of retail game.exe's icon group.
-    const ICON: &str = r".github\release\windows\vera20k.ico";
+    // Custom shield-and-star icon for this unofficial single-player patch build.
+    const ICON: &str = r"src\app\patch_icon.ico";
     println!("cargo::rerun-if-changed={ICON}");
     let mut resource = winresource::WindowsResource::new();
     resource
         .set_icon(ICON)
-        .set("ProductName", "VERA20k")
-        .set("FileDescription", "VERA20k")
-        .set("OriginalFilename", "vera20k.exe")
+        .set("ProductName", "IronSandbox")
+        .set("FileDescription", "IronSandbox 钢铁沙盒 · VERA20K 非官方单机沙盒分支")
+        .set("OriginalFilename", "IronSandbox.exe")
+        .set("FileVersion", "1.1.0.0")
+        .set("ProductVersion", "1.1.0")
+        .set_version_info(winresource::VersionInfo::FILEVERSION, 0x0001_0001_0000_0000)
+        .set_version_info(winresource::VersionInfo::PRODUCTVERSION, 0x0001_0001_0000_0000)
         .set(
             "LegalCopyright",
-            "Copyright © 2026 Halvor Nikolai Rusten and VERA20k contributors. \
+            "Copyright © 2026 Halvor Nikolai Rusten and VERA20K contributors. \
              Free software under the GNU GPL version 3. \
              Not affiliated with or endorsed by Electronic Arts.",
         );
-    // Only the game, like the stack size. It runs without them, so a missing
-    // resource compiler costs a warning rather than the build; the Release
-    // workflow checks that the shipped program has them.
-    if let Err(error) = resource.compile_for("vera20k") {
-        println!("cargo::warning=vera20k.exe has no icon or version details: {error}");
+    // Fail-closed: Windows release binaries must never ship without the custom
+    // IronSandbox PE icon group and version metadata resources.
+    if let Err(error) = resource.compile_for("IronSandbox") {
+        panic!("Failed to compile Windows PE icon and version resources for IronSandbox.exe: {error}");
     }
 }
 

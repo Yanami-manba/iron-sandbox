@@ -72,7 +72,7 @@ fn map_select_stages(mapsel: &IniFile, side: &str) -> Vec<String> {
     let Some(section) = mapsel.section(side) else {
         return Vec::new();
     };
-    (1..=100)
+    (1u32..)
         .map(|stage: u32| section.read_string(&stage.to_string(), "", MAP_SELECT_VALUE_CAPACITY))
         .take_while(|name| !name.is_empty())
         .collect()

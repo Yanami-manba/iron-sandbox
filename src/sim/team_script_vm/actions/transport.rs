@@ -237,13 +237,17 @@ impl SimTeamTransport for Simulation {
                 || (entity.category() == EntityCategory::Infantry && object.deployer);
             let unloading =
                 entity.mission.effective() == MissionId::from_known(MissionType::Unload);
-            let cell = (entity.position.rx() as i16, entity.position.ry() as i16);
             let owner = entity.owner();
             if let Some(building) = building {
                 deployed = false;
                 if unloading {
                     continue;
                 }
+                let origin = crate::sim::world::world_spawn::deploy_origin_from_unit_cell(
+                    entity.position.rx(),
+                    entity.position.ry(),
+                    &building.foundation,
+                );
                 self.foot_mark_remove(member, rules, registry);
                 let placeable = crate::sim::build_site::can_place_building_at(
                     self.playfield_bounds(),
@@ -261,13 +265,13 @@ impl SimTeamTransport for Simulation {
                     rules,
                     registry,
                     building,
-                    cell,
+                    origin,
                     None,
                     None,
                     None,
                 );
                 if !placeable {
-                    self.flush_for_placement(rules, building, cell, owner);
+                    self.flush_for_placement(rules, building, origin, owner);
                     self.apply_call_follow_ups(rules, frame_effects);
                 }
                 self.foot_mark_put(member, rules, registry);

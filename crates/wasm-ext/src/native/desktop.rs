@@ -45,6 +45,10 @@ pub(super) fn trap_kind(error: &wasmtime::Error) -> TrapKind {
     }
 }
 
+pub(super) fn configure_store(store: &mut Store<Ctx>) {
+    store.limiter(|ctx| &mut ctx.store_limits);
+}
+
 pub(super) fn instantiate(
     linker: &Linker<Ctx>,
     store: &mut Store<Ctx>,

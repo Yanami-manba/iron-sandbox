@@ -987,3 +987,192 @@ fn retail_hornet_launch_move_ignores_an_unmarked_sinking_aegis() {
     assert_eq!(actor.mission.handler_state(), 1);
     assert_eq!(actor.navigation.nav_com(), target);
 }
+
+#[test]
+fn non_mission_ai_aircraft_attacks_targets_inside_human_black_shroud_while_human_respects_shroud() {
+    use crate::sim::house_state::HouseState;
+
+    // `game_mode: 0` (Campaign) enables `uses_local_player_shroud() == true`, `visible: false`
+    // puts the entire map under `CURRENT_HOUSE`'s unexplored black shroud, and `flag_3d4`
+    // defaults to `false` (`is_mission_only() == false`, i.e. factory/airfield-built).
+    let input = json!({
+        "game_mode": 0,
+        "visible": false,
+        "airport_bound": true,
+    });
+
+    // 1. Non-human AI owner (`is_human = false`): ignores `CURRENT_HOUSE` shroud and enters state 3!
+    let (mut ai_sim, rules) = reengagement_fixture(&input);
+    let ai_owner = ai_sim.interner.intern("AIRCRAFT_OWNER");
+    ai_sim
+        .houses
+        .register(HouseState::new(ai_owner, 1, None, false, 0, 10));
+    assert!(!ai_sim.substrate.entities.get(1).unwrap().is_mission_only());
+
+    crate::sim::aircraft::tick_aircraft_missions(&mut ai_sim, &rules);
+    let ai_jet = ai_sim.substrate.entities.get(1).unwrap();
+    assert_eq!(
+        crate::sim::aircraft::attack_state(ai_jet),
+        Some(3),
+        "produced AI aircraft must acquire a firing cell inside human black shroud instead of aborting to state 10"
+    );
+    assert!(
+        ai_jet.navigation.nav_com().is_some(),
+        "produced AI aircraft must assign a firing destination cell"
+    );
+
+    // 2. Human-controlled owner (`is_human = true`): still respects unexplored black shroud!
+    let (mut human_sim, human_rules) = reengagement_fixture(&input);
+    let human_owner = human_sim.interner.intern("AIRCRAFT_OWNER");
+    human_sim
+        .houses
+        .register(HouseState::new(human_owner, 1, None, true, 0, 10));
+
+    crate::sim::aircraft::tick_aircraft_missions(&mut human_sim, &human_rules);
+    let human_jet = human_sim.substrate.entities.get(1).unwrap();
+    assert_eq!(
+        crate::sim::aircraft::attack_state(human_jet),
+        Some(10),
+        "human non-mission aircraft must still abort when all firing cells lie in unexplored black shroud"
+    );
+    assert_eq!(human_jet.navigation.nav_com(), None);
+}
+
+#[test]
+fn non_airport_bound_hovercraft_surrounded_by_ground_melee_tanks_and_navcoms_acquires_sky_firing_cell() {
+    use crate::sim::house_state::HouseState;
+
+    // `airport_bound: false`, `range: 1536` (rings at 1280, 1024, 768, 512 leptons around (64, 64)).
+    let input = json!({
+        "airport_bound": false,
+        "visible": true,
+        "range": 1536,
+    });
+    let (mut sim, rules) = reengagement_fixture(&input);
+    let ai_owner = sim.interner.intern("AIRCRAFT_OWNER");
+    sim.houses
+        .register(HouseState::new(ai_owner, 1, None, false, 0, 10));
+
+    // Saturate every cell in a 15x15 ground melee box around target (64, 64) with marked
+    // ground tanks & infantry plus ground `NavTargetRef::Cell` reservations.
+    let mut next_id = 50u64;
+    for gy in 57..=71i32 {
+        for gx in 57..=71i32 {
+            let cat = if (gx + gy) % 2 == 0 {
+                EntityCategory::Unit
+            } else {
+                EntityCategory::Infantry
+            };
+            insert(
+                &mut sim,
+                next_id,
+                "TARGET",
+                cat,
+                [gx * 256 + 128, gy * 256 + 128, 0],
+                true,
+            );
+            sim.substrate
+                .entities
+                .get_mut(next_id)
+                .unwrap()
+                .navigation
+                .set_nav_com_for_test(Some(NavTargetRef::cell(gx as u16, gy as u16)));
+            next_id += 1;
+        }
+    }
+
+    // Confirm ground-landing search (`aircraft_find_fire_location`) is completely blocked by the melee:
+    let mut rng_probe = sim.scenario_rng.clone();
+    assert_eq!(
+        aircraft_find_fire_location(
+            sim.playfield_bounds(),
+            &sim.substrate.occupancy,
+            &sim.substrate.entities,
+            &sim.substrate.voxel_anims,
+            &sim.interner,
+            &sim.terrain_objects,
+            &sim.session,
+            &mut rng_probe,
+            &sim.fog,
+            sim.map.resolved_terrain.as_ref(),
+            1,
+            Some(NavTargetRef::Object { id: 2 }),
+            &rules,
+        ),
+        None,
+        "vanilla landing-based search is completely blocked when ground tanks cover all 16 ring points"
+    );
+
+    // Live attack dispatch (`aircraft_find_fire_location_for_attack`) ignores ground units/infantry
+    // for airborne firing slots and cleanly enters state 3!
+    crate::sim::aircraft::tick_aircraft_missions(&mut sim, &rules);
+    let chopper = sim.substrate.entities.get(1).unwrap();
+    assert_eq!(
+        crate::sim::aircraft::attack_state(chopper),
+        Some(3),
+        "AirportBound=no hovercraft must acquire a sky firing cell above a dense tank melee"
+    );
+    assert!(chopper.navigation.nav_com().is_some());
+}
+
+#[test]
+fn twenty_four_hovercraft_swarming_single_target_all_acquire_firing_cells_without_aborting() {
+    use crate::sim::house_state::HouseState;
+    use std::collections::BTreeSet;
+
+    // Single ring (`range: 768` -> `radius = 512`, <= 16 distinct cells) + AI owner in Campaign black shroud.
+    let input = json!({
+        "game_mode": 0,
+        "airport_bound": false,
+        "visible": false,
+        "range": 768,
+    });
+    let (mut sim, rules) = reengagement_fixture(&input);
+    let ai_owner = sim.interner.intern("AIRCRAFT_OWNER");
+    sim.houses
+        .register(HouseState::new(ai_owner, 1, None, false, 0, 10));
+
+    let template = sim.substrate.entities.get(1).unwrap().clone();
+    let mut swarm_ids = vec![1u64];
+    for idx in 0..23u64 {
+        let id = 100 + idx;
+        let mut clone = template.clone();
+        clone.set_stable_id_for_test(id);
+        // Offset starting cells so none start stacked on the ring itself.
+        let (sx, sy) = (35 + (idx % 6) as u16, 55 + (idx / 6) as u16);
+        clone.position.set_rx_for_test(sx);
+        clone.position.set_ry_for_test(sy);
+        sim.substrate.entities.insert(clone);
+        swarm_ids.push(id);
+    }
+    set_next_stable_object_id_for_test(&mut sim.substrate.next_stable_object_id, 200);
+    set_logic_order_for_test(
+        &mut sim.substrate,
+        &mut sim.terrain_objects,
+        &mut sim.projectiles,
+        &mut sim.waves,
+        sim.map.smudge_grid.as_ref(),
+        swarm_ids.clone(),
+    );
+
+    crate::sim::aircraft::tick_aircraft_missions(&mut sim, &rules);
+
+    let mut chosen_cells = BTreeSet::new();
+    for &id in &swarm_ids {
+        let chopper = sim.substrate.entities.get(id).unwrap();
+        assert_eq!(
+            crate::sim::aircraft::attack_state(chopper),
+            Some(3),
+            "hovercraft {id} in 24-aircraft swarm must enter attack state 3 instead of aborting to state 10"
+        );
+        let Some(NavTargetRef::Cell { rx, ry }) = chopper.navigation.nav_com() else {
+            panic!("hovercraft {id} must hold a Cell NavCom firing slot");
+        };
+        chosen_cells.insert((rx, ry));
+    }
+    assert!(
+        chosen_cells.len() >= 8,
+        "first wave of hovercraft must spread across distinct sky ring cells, got {} distinct cells",
+        chosen_cells.len()
+    );
+}

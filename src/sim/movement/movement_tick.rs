@@ -1,3 +1,4 @@
+// Modified for IronSandbox (2026-12-17) — GPLv3-only
 //! Ground movement tick — the per-tick state machine for all ground/bridge entities.
 //!
 //! Prepares and resumes one production object visit: rotation, speed inputs
@@ -371,6 +372,7 @@ fn advance_ordinary_mover(
     interner: &crate::sim::intern::StringInterner,
     rules: &crate::rules::ruleset::RuleSet,
     houses: &crate::sim::houses::Houses,
+    debug_tools: Option<&crate::sim::world::gated::DebugTools>,
     effects: &mut MovementPassEffects,
     pace: Option<&super::path_batch::PathBatch>,
     entry: VisitEntry,
@@ -579,6 +581,9 @@ fn advance_ordinary_mover(
     let object = interner.object_type(entity.type_ref(), rules);
     let adjusted_speed =
         super::foot_speed::adjusted_speed(entity, object, rules.general.veteran_speed, houses);
+    let refit_speed_pct = debug_tools.map_or(100, |dt| {
+        crate::sim::cheats::trainer_refit_speed_pct(dt, entity_id, native_frame)
+    });
     super::walk_step::advance(
         entity,
         adjusted_speed,
@@ -588,6 +593,7 @@ fn advance_ordinary_mover(
         native_frame,
         resolved_terrain,
         path_grid,
+        refit_speed_pct,
     );
     if let Some(coord) = movement_step::walk_boundary_crossing(&entity.position) {
         entity.position.copy_from(
@@ -977,6 +983,7 @@ impl PendingMovementPass {
         entities: &mut EntityStore,
         interner: &crate::sim::intern::StringInterner,
         houses: &crate::sim::houses::Houses,
+        debug_tools: Option<&crate::sim::world::gated::DebugTools>,
         path_grid: Option<&PathGrid>,
         terrain: Option<&ResolvedTerrainGrid>,
         binary_frame: u32,
@@ -1003,6 +1010,7 @@ impl PendingMovementPass {
             interner,
             rules,
             houses,
+            debug_tools,
             &mut self.effects,
             pace,
             entry,
@@ -1040,6 +1048,7 @@ pub(crate) fn begin_movement(
     interner: &crate::sim::intern::StringInterner,
     rules: &crate::rules::ruleset::RuleSet,
     houses: &crate::sim::houses::Houses,
+    debug_tools: Option<&crate::sim::world::gated::DebugTools>,
     pace: Option<&super::path_batch::PathBatch>,
 ) -> PendingMovementPass {
     let grids = PassGrids {
@@ -1081,6 +1090,7 @@ pub(crate) fn begin_movement(
             interner,
             rules,
             houses,
+            debug_tools,
             &mut effects,
             pace,
             VisitEntry::Process,

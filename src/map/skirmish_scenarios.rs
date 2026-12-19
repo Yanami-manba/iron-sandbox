@@ -1,3 +1,4 @@
+// Modified for IronSandbox (2026-12-17) — GPLv3-only
 //! Source-ordered scenario records for the Skirmish Choose Map modal.
 //!
 //! Retail Choose Map consumes a scenario-record list in source append order.
@@ -301,7 +302,7 @@ pub fn record_matches_mode(record: &SkirmishScenarioRecord, mode: &SkirmishGameM
         SkirmishScenarioKind::ConcreteMap => record
             .game_modes
             .iter()
-            .any(|game_mode| game_mode == &mode.map_filter),
+            .any(|game_mode| game_mode.eq_ignore_ascii_case(&mode.map_filter)),
     }
 }
 
@@ -413,7 +414,7 @@ mod tests {
         // Pinned to literals on purpose: the capacity used to alias the
         // generated-start quota, which silently capped random maps at 4.
         assert_eq!(RANDOM_MAP_MIN_PLAYERS, 2);
-        assert_eq!(RANDOM_MAP_MAX_PLAYERS, 120, "NumPlayers clamps to 2..120");
+        assert_eq!(RANDOM_MAP_MAX_PLAYERS, 240, "NumPlayers clamps to 2..240");
         assert_ne!(
             RANDOM_MAP_MAX_PLAYERS, RANDOM_MAP_GENERATED_START_QUOTA,
             "capacity must not be re-aliased to the start quota"
@@ -424,7 +425,7 @@ mod tests {
             "Random Map",
             i32::from(RANDOM_MAP_GENERATED_START_QUOTA),
         );
-        assert_eq!(rec.max_players, Some(120));
+        assert_eq!(rec.max_players, Some(240));
     }
 
     #[test]

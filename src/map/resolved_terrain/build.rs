@@ -250,12 +250,16 @@ impl ResolvedTerrainGrid {
                 height: 0,
                 cells: super::terrain_cells::TerrainCells::default(),
                 level_span: LevelSpan::of([]),
+                water_cell_count: 0,
+                #[cfg(any(test, feature = "test-support"))]
+                water_count_unknown: false,
                 land_speed_costs: land_speed_cost_profiles(None),
                 overlay_passability: Default::default(),
                 native_tmp_draw_heights: Default::default(),
                 shared_cell_dummy,
                 mutation_epoch: 0,
                 track_recalc_clean: super::TrackRecalcClean::default(),
+            rejected_recalc_warned: super::TrackRecalcClean::default(),
                 zone_types_cleared_by_user_load: false,
                 native_allocated: materialized_size_diamond.then(|| Vec::new().into()),
                 radar_color_valid: Default::default(),
@@ -974,10 +978,18 @@ impl ResolvedTerrainGrid {
             })
             .collect();
 
+        let water_land = LandType::Water.as_index();
+        let water_cell_count = cells
+            .iter()
+            .filter(|cell| cell.land_type == water_land)
+            .count() as u32;
         let mut grid = Self {
             width,
             height,
             level_span: LevelSpan::of_terrain(cells.iter()),
+            water_cell_count,
+            #[cfg(any(test, feature = "test-support"))]
+            water_count_unknown: false,
             cells: super::terrain_cells::TerrainCells::new(cells),
             land_speed_costs: land_speed_cost_profiles(None),
             overlay_passability: Default::default(),
@@ -985,6 +997,7 @@ impl ResolvedTerrainGrid {
             shared_cell_dummy,
             mutation_epoch: 0,
             track_recalc_clean: super::TrackRecalcClean::default(),
+            rejected_recalc_warned: super::TrackRecalcClean::default(),
             zone_types_cleared_by_user_load: false,
             native_allocated: native_allocated.map(Into::into),
             radar_color_valid: radar_color_valid.into(),

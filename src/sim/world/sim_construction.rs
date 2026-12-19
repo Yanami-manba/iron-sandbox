@@ -548,17 +548,31 @@ impl Simulation {
         let team_script_vm = std::mem::take(&mut self.team_script_vm);
         let movement_pass_cache = std::mem::take(&mut self.movement_pass_cache);
         let reveal_viewers = std::mem::take(&mut self.reveal_viewers);
+        // Gameplay-only per-pass scratch, batch caches, and AI state never read
+        // by presentation: lending them out avoids deep-cloning them every lent
+        // tick on the main thread.
+        let pass_scratch = std::mem::take(&mut self.pass_scratch);
+        let approach_threat_memos = std::mem::take(&mut self.approach_threat_memos);
+        let approach_batch = std::mem::take(&mut self.approach_batch);
+        let scan_batch = std::mem::take(&mut self.scan_batch);
+        let idle_sleep = std::mem::take(&mut self.idle_sleep);
+        let kill_witnesses = std::mem::take(&mut self.kill_witnesses);
+        let fire_answers = std::mem::take(&mut self.fire_answers);
+        let ore_growth_state = std::mem::take(&mut self.ore_growth_state);
+        let auto_death_objects = std::mem::take(&mut self.auto_death_objects);
+        let commander_profiles = std::mem::take(&mut self.commander_profiles);
         // CellClass +0xDC, one word per reserved cell: a city map's thousands
         // of buildings reserve tens of thousands, which cloned took most of
         // the copy. Only the AI's base planning reads them.
         let base_reservations = std::mem::take(&mut self.substrate.base_reservations);
         let structure_navigation_cells = std::mem::take(&mut self.map.structure_navigation_cells);
         // Each House's spatial threat grid (a large map's is 66,564 dwords,
-        // thirty Houses about 8 MB) is AI state only gameplay reads.
-        let spatial_threats: Vec<_> = self
+        // thirty Houses about 8 MB) and VERA AI commander state (memory maps
+        // and army orders) are AI state only gameplay reads.
+        let house_ai_state: Vec<_> = self
             .houses
             .values_mut()
-            .map(HouseState::take_spatial_threat)
+            .map(|house| (house.take_spatial_threat(), house.take_vera_commander()))
             .collect();
         // The other large bodies the copy carries but no draw writes: a House
         // array and the substrate stores whose clone ran on the main thread's
@@ -662,10 +676,11 @@ impl Simulation {
             },
         );
         // Put the live world's House bodies back before restoring their
-        // threat grids and before its sync writes into them.
+        // threat grids and commander state, and before its sync writes into them.
         self.houses = houses;
-        for (house, grid) in self.houses.values_mut().zip(spatial_threats) {
+        for (house, (grid, commander)) in self.houses.values_mut().zip(house_ai_state) {
             house.restore_spatial_threat(grid);
+            house.restore_vera_commander(commander);
         }
         let mut copy = copy.expect("cloned beside the syncs");
         let fog_copy = fog_copy.expect("fog copied beside the clone");
@@ -727,6 +742,16 @@ impl Simulation {
         self.team_script_vm = team_script_vm;
         self.movement_pass_cache = movement_pass_cache;
         self.reveal_viewers = reveal_viewers;
+        self.pass_scratch = pass_scratch;
+        self.approach_threat_memos = approach_threat_memos;
+        self.approach_batch = approach_batch;
+        self.scan_batch = scan_batch;
+        self.idle_sleep = idle_sleep;
+        self.kill_witnesses = kill_witnesses;
+        self.fire_answers = fire_answers;
+        self.ore_growth_state = ore_growth_state;
+        self.auto_death_objects = auto_death_objects;
+        self.commander_profiles = commander_profiles;
         self.substrate.base_reservations = base_reservations;
         self.map.structure_navigation_cells = structure_navigation_cells;
         #[cfg(any(test, feature = "test-support"))]

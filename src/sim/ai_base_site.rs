@@ -1,3 +1,4 @@
+// Modified for IronSandbox (2026-12-17) — GPLv3-only
 //! Where a computer house puts a building: `HouseClass::FindBaseBuildingSite
 //! @ 0x005060B0`. The building exit (`sim::ai_base_building::exit_building`,
 //! `0x00444FE1` and `0x004450BD`) calls it with the ordinary key `0x00505F80`,
@@ -132,6 +133,10 @@ pub(crate) enum SiteKey<'a> {
     /// vt+0x48) of the house's base-or-starting cell (`0x0050DEF0`), or
     /// NullCoord for the empty cell.
     InnerBase { base: [i32; 3] },
+    /// Forward tower-crawl key for `AiTacticalStyle::BunkerCrawlArmorPush`:
+    /// ranks perimeter cells by squared distance to the enemy target so defensive
+    /// structures extend step-by-step toward the enemy frontline!
+    TowardTarget { target: (i16, i16) },
 }
 
 impl SiteKey<'_> {
@@ -140,6 +145,11 @@ impl SiteKey<'_> {
             Self::Ordinary => ordinary_key(index, cell, center),
             Self::Defense { grid, argument } => grid.key(index, cell, center, argument),
             Self::InnerBase { base } => inner_base_key(index, cell, base),
+            Self::TowardTarget { target } => {
+                let dx = i32::from(cell.0) - i32::from(target.0);
+                let dy = i32::from(cell.1) - i32::from(target.1);
+                dx.saturating_mul(dx).saturating_add(dy.saturating_mul(dy))
+            }
         }
     }
 }
@@ -238,31 +248,329 @@ pub(crate) fn find_base_building_site(
         .map(|&packed| unpack_base_plan_cell(packed))
         .collect();
     let (width, height) = foundation_size(ty);
-    let key = inner_base(rules, ty, house, terrain).map_or(key, |base| SiteKey::InnerBase { base });
+    let is_dynamic_ai = crate::sim::cheats::trainer_is_dynamic_ai_house(debug_tools, owner);
+    let dyn_preset = crate::sim::ai_base_defense::dynamic_ai_preset(debug_tools, houses, owner);
+    let is_explicit_defense_crawl = dyn_preset.is_some_and(|p| p.ext.defense_crawl)
+        && crate::sim::build_site::is_defense_crawl_anchor_for_house(debug_tools, houses, owner, ty);
+    let is_bunker_crawl_defense = is_explicit_defense_crawl
+        || (is_dynamic_ai
+            && ty.is_base_defense
+            && dyn_preset.is_some_and(|p| {
+                p.style == crate::sim::ai_doctrine::AiTacticalStyle::BunkerCrawlArmorPush
+            }));
+    let crawl_anchor_ref = signed(house.base_plan_center());
+    let mut resolved_crawl_target: Option<(i16, i16)> = None;
+    let key = if is_bunker_crawl_defense {
+        // Resolve forward target: only AllyHelper reads player GroundAttack beacons;
+        // EnemyReinforcement / IndependentWarlord always crawl toward their nearest enemy structure
+        // (falling back to `enemy_house.base_plan_center()`).
+        let is_helper_ai = crate::sim::cheats::trainer_is_helper_ai_house(debug_tools, owner);
+        let target = is_helper_ai
+            .then(|| {
+                debug_tools
+                    .ai_doctrine()
+                    .beacons_of_kind(crate::sim::ai_doctrine::AiBeaconKind::GroundAttack)
+                    .next()
+                    .map(|b| (b.cell.0 as i16, b.cell.1 as i16))
+            })
+            .flatten()
+            .or_else(|| {
+                nearest_enemy_structure_cell(
+                    entities,
+                    interner,
+                    debug_tools,
+                    houses,
+                    rules,
+                    owner,
+                    house.enemy_house(),
+                    crawl_anchor_ref,
+                )
+            })
+            .or_else(|| {
+                let enemy_id = house.enemy_house()?;
+                let enemy_h = houses.get(&enemy_id)?;
+                let c = enemy_h.base_plan_center();
+                (c != (0, 0)).then_some(signed(c))
+            });
+        resolved_crawl_target = target;
+        match target {
+            Some(t) => SiteKey::TowardTarget { target: t },
+            None => inner_base(rules, ty, house, terrain)
+                .map_or(key, |base| SiteKey::InnerBase { base }),
+        }
+    } else {
+        inner_base(rules, ty, house, terrain).map_or(key, |base| SiteKey::InnerBase { base })
+    };
     let center = if ty.refinery
         && house.commander_expands_bases(rules)
         && house.build_const_order().len() > 1
     {
-        richest_yard_cell(entities, house, terrain)
+        richest_yard_cell(
+            entities,
+            house,
+            terrain,
+            houses.order().len() > 16,
+        )
             .map(signed)
             .unwrap_or_else(|| signed(house.base_plan_center()))
     } else {
         signed(house.base_plan_center())
     };
-    ordinary_site(
+    let is_bug_rush = is_dynamic_ai
+        && debug_tools.ai_doctrine().build_mode.allows_dense_multi_factory();
+    // In Conservative mode without explicit `preset.ext.defense_crawl`, cap forward
+    // BunkerCrawl defense perimeter cells to <= 28 cells from the base center; when
+    // `preset.ext.defense_crawl == true`, allow unbounded stepping-stone crawl all the
+    // way to the enemy base across all build modes!
+    const CONSERVATIVE_BUNKER_CRAWL_MAX_REACH: i32 = 28;
+    let perimeter: Vec<(i16, i16)> = if is_bunker_crawl_defense
+        && !is_explicit_defense_crawl
+        && !is_bug_rush
+        && center != (0, 0)
+    {
+        perimeter
+            .into_iter()
+            .filter(|&(px, py)| {
+                let dx = (i32::from(px) - i32::from(center.0)).abs();
+                let dy = (i32::from(py) - i32::from(center.1)).abs();
+                dx.max(dy) <= CONSERVATIVE_BUNKER_CRAWL_MAX_REACH
+            })
+            .collect()
+    } else {
+        perimeter
+    };
+    let site = ordinary_site(
         &mut world,
         &SiteSearch {
             center,
             origin: signed(house.base_origin()),
             perimeter: &perimeter,
-            spacing: rules.ai_base_spacing,
+            spacing: if is_bug_rush { 0 } else { rules.ai_base_spacing },
             width,
             height,
-            extra_border: ty.protect_with_wall || ty.wants_extra_space,
-            requires_reservation_proximity: session.rule_policy().uses_managed_ai_base(),
+            extra_border: !is_bug_rush && (ty.protect_with_wall || ty.wants_extra_space),
+            requires_reservation_proximity: !is_bug_rush
+                && !is_explicit_defense_crawl
+                && session.rule_policy().uses_managed_ai_base(),
             key,
         },
-    )
+    );
+    if is_explicit_defense_crawl
+        && let Some(target) = resolved_crawl_target
+        && (site == (0, 0) || ty.adjacent >= 3)
+        && let Some(step_site) = forward_defense_crawl_stepping_site(
+            &mut world,
+            entities,
+            interner,
+            debug_tools,
+            houses,
+            terrain,
+            rules,
+            owner,
+            ty,
+            center,
+            target,
+            is_bug_rush,
+        )
+    {
+        if site == (0, 0) {
+            return step_site;
+        }
+        let cur_d2 = {
+            let dx = i32::from(site.0) - i32::from(target.0);
+            let dy = i32::from(site.1) - i32::from(target.1);
+            dx.saturating_mul(dx).saturating_add(dy.saturating_mul(dy))
+        };
+        let step_d2 = {
+            let dx = i32::from(step_site.0) - i32::from(target.0);
+            let dy = i32::from(step_site.1) - i32::from(target.1);
+            dx.saturating_mul(dx).saturating_add(dy.saturating_mul(dy))
+        };
+        if step_d2 < cur_d2 {
+            return step_site;
+        }
+    }
+    site
+}
+
+/// Locate the nearest live enemy structure cell to `from` (preferring `preferred_enemy` when
+/// it still owns structures, otherwise any non-passive non-defeated hostile structure).
+pub(crate) fn nearest_enemy_structure_cell(
+    entities: &EntityStore,
+    interner: &StringInterner,
+    debug_tools: &DebugTools,
+    houses: &Houses,
+    rules: &RuleSet,
+    owner: InternedId,
+    preferred_enemy: Option<InternedId>,
+    from: (i16, i16),
+) -> Option<(i16, i16)> {
+    let owner_is_helper = crate::sim::cheats::trainer_is_helper_ai_house(debug_tools, owner);
+    let owner_is_enemy_reinf =
+        crate::sim::cheats::trainer_is_enemy_reinforcement_ai_house(debug_tools, owner);
+    let is_friendly_or_passive = |other: InternedId| -> bool {
+        if other == owner {
+            return true;
+        }
+        let Some(h) = houses.get(&other) else {
+            return true;
+        };
+        if owner_is_helper
+            && (h.is_human() || crate::sim::cheats::trainer_is_helper_ai_house(debug_tools, other))
+        {
+            return true;
+        }
+        if owner_is_enemy_reinf
+            && crate::sim::cheats::trainer_is_enemy_reinforcement_ai_house(debug_tools, other)
+        {
+            return true;
+        }
+        if h.multiplay_passive() || h.is_defeated() {
+            return true;
+        }
+        rules.country_or_parent_multiplay_passive(interner.resolve(h.house_type_id()))
+            || rules.country_or_parent_multiplay_passive(interner.resolve(h.name()))
+    };
+    let find_for = |filter_enemy: Option<InternedId>| -> Option<(i16, i16)> {
+        let mut best: Option<(i32, (i16, i16))> = None;
+        for e in entities.values() {
+            if e.category() != crate::map::entities::EntityCategory::Structure
+                || !e.lifecycle.object_alive()
+                || e.lifecycle.in_limbo()
+                || e.death.is_dying()
+                || is_friendly_or_passive(e.owner())
+            {
+                continue;
+            }
+            if let Some(pe) = filter_enemy
+                && e.owner() != pe
+            {
+                continue;
+            }
+            let c = (e.position.rx() as i16, e.position.ry() as i16);
+            let dx = i32::from(c.0) - i32::from(from.0);
+            let dy = i32::from(c.1) - i32::from(from.1);
+            let d2 = dx.saturating_mul(dx).saturating_add(dy.saturating_mul(dy));
+            if best.is_none_or(|(bd2, _)| d2 < bd2) {
+                best = Some((d2, c));
+            }
+        }
+        best.map(|(_, c)| c)
+    };
+    if let Some(pe) = preferred_enemy
+        && let Some(found) = find_for(Some(pe))
+    {
+        return Some(found);
+    }
+    find_for(None)
+}
+
+/// Stepping-stone search for `preset.ext.defense_crawl == true`: scans legal `Adjacent=`
+/// foundation origins around `owner`'s forward-most build-area provider structures (both
+/// `BaseNormal=yes` buildings and live owned `defense_crawl` towers), picking the valid
+/// buildable origin closest to `target` (respecting at least 1-cell spacing in Conservative mode
+/// so crawl lines advance cleanly without trapping ground units).
+#[allow(clippy::too_many_arguments)]
+fn forward_defense_crawl_stepping_site(
+    world: &mut impl SiteWorld,
+    entities: &EntityStore,
+    interner: &StringInterner,
+    debug_tools: &DebugTools,
+    houses: &Houses,
+    terrain: Option<&ResolvedTerrainGrid>,
+    rules: &RuleSet,
+    owner: InternedId,
+    ty: &ObjectType,
+    center: (i16, i16),
+    target: (i16, i16),
+    is_bug_rush: bool,
+) -> Option<(i16, i16)> {
+    let terrain = terrain?;
+    if ty.adjacent <= 0 {
+        return None;
+    }
+    let mut providers: Vec<(i32, (u16, u16))> = Vec::new();
+    for e in entities.values() {
+        if e.owner() != owner
+            || e.category() != crate::map::entities::EntityCategory::Structure
+            || !e.lifecycle.object_alive()
+            || e.lifecycle.in_limbo()
+            || e.death.is_dying()
+        {
+            continue;
+        }
+        let Some(ety) = interner.object_type(e.type_ref(), rules) else {
+            continue;
+        };
+        if !(ety.base_normal
+            || crate::sim::build_site::is_defense_crawl_anchor_for_house(
+                debug_tools,
+                houses,
+                owner,
+                ety,
+            ))
+        {
+            continue;
+        }
+        for cell in crate::sim::occupancy::entity_occupancy_cells(e) {
+            let dx = i32::from(cell.0) - i32::from(target.0);
+            let dy = i32::from(cell.1) - i32::from(target.1);
+            let d2 = dx.saturating_mul(dx).saturating_add(dy.saturating_mul(dy));
+            providers.push((d2, cell));
+        }
+    }
+    if providers.is_empty() {
+        return None;
+    }
+    providers.sort_by_key(|&(d2, cell)| (d2, cell.1, cell.0));
+    providers.dedup_by_key(|(_, cell)| *cell);
+    let top_cells: Vec<(u16, u16)> = providers.into_iter().take(16).map(|(_, c)| c).collect();
+    let origins = crate::sim::production::build_area_origin_cells_from_providers(
+        ty,
+        &top_cells,
+        terrain.width(),
+        terrain.height(),
+    );
+    if origins.is_empty() {
+        return None;
+    }
+    let center_level = if center != (0, 0) {
+        world.level(center)
+    } else {
+        0
+    };
+    let (fw, fh) = foundation_size(ty);
+    let border = if is_bug_rush { 0 } else { 1 };
+    let mut ranked: Vec<(i32, (i16, i16))> = origins
+        .into_iter()
+        .filter_map(|(ux, uy)| {
+            let site = (ux as i16, uy as i16);
+            if site == (0, 0) {
+                return None;
+            }
+            let dx = i32::from(site.0) - i32::from(target.0);
+            let dy = i32::from(site.1) - i32::from(target.1);
+            Some((dx.saturating_mul(dx).saturating_add(dy.saturating_mul(dy)), site))
+        })
+        .collect();
+    ranked.sort_by_key(|&(d2, site)| (d2, site.1, site.0));
+    for (_, site) in ranked {
+        if !is_bug_rush && center != (0, 0) && (world.level(site) - center_level).abs() >= 3 {
+            continue;
+        }
+        let rect = CellRect::new(
+            i32::from(site.0).wrapping_sub(border),
+            i32::from(site.1).wrapping_sub(border),
+            fw.wrapping_add(border.wrapping_mul(2)),
+            fh.wrapping_add(border.wrapping_mul(2)),
+        );
+        // Check actual foundation can_place, and in Conservative mode avoid overlapping occupancy.
+        if world.can_place(site) && (is_bug_rush || border == 0 || world.clear(CellRect::new(i32::from(site.0), i32::from(site.1), fw, fh))) {
+            return Some(site);
+        }
+        let _ = rect;
+    }
+    None
 }
 
 /// For VERA commander houses (`ExpandBases=yes`) with multiple Construction
@@ -273,9 +581,11 @@ fn richest_yard_cell(
     entities: &EntityStore,
     house: &crate::sim::house_state::HouseState,
     terrain: Option<&ResolvedTerrainGrid>,
+    coarse_stride: bool,
 ) -> Option<(u16, u16)> {
     let terrain = terrain?;
     let ore = crate::rules::terrain_rules::LandType::Tiberium.as_index();
+    let step = if coarse_stride { 2usize } else { 1usize };
     let mut best: Option<(u32, (u16, u16))> = None;
     for &yard_id in house.build_const_order() {
         let Some(yard) = entities.get(yard_id) else {
@@ -296,8 +606,8 @@ fn richest_yard_cell(
             .1
             .saturating_add(18)
             .min(terrain.height().saturating_sub(1));
-        for y in y0..=y1 {
-            for x in x0..=x1 {
+        for y in (y0..=y1).step_by(step) {
+            for x in (x0..=x1).step_by(step) {
                 let dx = i32::from(x) - i32::from(cell.0);
                 let dy = i32::from(y) - i32::from(cell.1);
                 if dx * dx + dy * dy <= 18 * 18
@@ -633,6 +943,14 @@ impl SiteWorld for SimSiteWorld<'_> {
     }
 
     fn level(&mut self, cell: (i16, i16)) -> i32 {
+        // Only `AiBuildMode::BugRush` allows dynamic AI houses to jump cliffs
+        // and ignore elevation tiers; `AiBuildMode::Conservative` strictly keeps
+        // vanilla elevation checks.
+        if crate::sim::cheats::trainer_is_dynamic_ai_house(self.debug_tools, self.owner)
+            && self.debug_tools.ai_doctrine().build_mode.allows_cliff_jump()
+        {
+            return 0;
+        }
         i32::from(get_cellclass_fallback(self.terrain, cell.0.into(), cell.1.into()).signed_level())
     }
 
@@ -640,7 +958,7 @@ impl SiteWorld for SimSiteWorld<'_> {
         let Some(house_index) = self.house_index else {
             return false;
         };
-        check_occupancy_rect(CellRectOccupancyContext {
+        let ctx = CellRectOccupancyContext {
             native_cells: None,
             rect,
             reservation_arg: house_index,
@@ -650,7 +968,35 @@ impl SiteWorld for SimSiteWorld<'_> {
             resolved_terrain: self.terrain,
             overlay_grid: self.overlays,
             playfield_bounds: self.playfield_bounds,
-        })
+        };
+        let is_dynamic_ai =
+            crate::sim::cheats::trainer_is_dynamic_ai_house(self.debug_tools, self.owner);
+        let allows_bulldoze = is_dynamic_ai
+            && self
+                .debug_tools
+                .ai_doctrine()
+                .build_mode
+                .allows_clutter_bulldoze();
+        if allows_bulldoze
+            || (!is_dynamic_ai
+                && crate::sim::cheats::trainer_build_on_ruins_for(
+                    self.session,
+                    self.debug_tools,
+                    self.houses,
+                    self.owner,
+                ))
+        {
+            crate::sim::cell_rect::check_occupancy_rect_allowing_ruins(
+                ctx,
+                self.entities,
+                self.interner,
+                self.houses,
+                self.rules,
+                allows_bulldoze,
+            )
+        } else {
+            check_occupancy_rect(ctx)
+        }
     }
 
     fn can_place(&mut self, site: (i16, i16)) -> bool {

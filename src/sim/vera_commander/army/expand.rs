@@ -19,7 +19,8 @@
 //!    Construction Yard so new Refineries place right beside the fresh ore.
 
 use super::{
-    ArmyState, Orders, Reach, army_way, ore_fields, reach_at, reach_of, reaches, turns_before_end,
+    ArmyState, Orders, Reach, army_way, ground_reach_near, ore_fields, reach_of, reaches,
+    turns_before_end,
 };
 use crate::rules::locomotor_type::MovementZone;
 use crate::rules::object_type::{ObjectCategory, ObjectType};
@@ -75,7 +76,7 @@ pub(crate) fn count_ore_near(sim: &Simulation, center: (u16, u16), radius: u16) 
         return 0;
     };
     let ore = LandType::Tiberium.as_index();
-    let r = i32::from(radius);
+    let r = i64::from(radius);
     let r_sq = r * r;
     let x0 = center.0.saturating_sub(radius);
     let y0 = center.1.saturating_sub(radius);
@@ -90,8 +91,8 @@ pub(crate) fn count_ore_near(sim: &Simulation, center: (u16, u16), radius: u16) 
     let mut count = 0u32;
     for y in y0..=y1 {
         for x in x0..=x1 {
-            let dx = i32::from(x) - i32::from(center.0);
-            let dy = i32::from(y) - i32::from(center.1);
+            let dx = i64::from(x) - i64::from(center.0);
+            let dy = i64::from(y) - i64::from(center.1);
             if dx * dx + dy * dy <= r_sq && terrain.cell(x, y).is_some_and(|c| c.land_type == ore) {
                 count += 1;
             }
@@ -194,17 +195,19 @@ pub(crate) fn deployable_mcv_cell(
     let width = terrain.width();
     let height = terrain.height();
     let lifted = mcv_id.map(|id| LiftedUnit::of(sim, id));
-    let mut best: Option<(i32, u16, u16)> = None;
-    let min_sq = min_radius * min_radius;
-    let max_sq = max_radius * max_radius;
-    let x0 = i32::from(target.0).saturating_sub(max_radius).max(1) as u16;
-    let y0 = i32::from(target.1).saturating_sub(max_radius).max(1) as u16;
-    let x1 = (i32::from(target.0) + max_radius).min(i32::from(width.saturating_sub(2))) as u16;
-    let y1 = (i32::from(target.1) + max_radius).min(i32::from(height.saturating_sub(2))) as u16;
+    let mut best: Option<(i64, u16, u16)> = None;
+    let min_r = i64::from(min_radius.max(0));
+    let max_r = i64::from(max_radius.max(0));
+    let min_sq = min_r * min_r;
+    let max_sq = max_r * max_r;
+    let x0 = i64::from(target.0).saturating_sub(max_r).max(1) as u16;
+    let y0 = i64::from(target.1).saturating_sub(max_r).max(1) as u16;
+    let x1 = (i64::from(target.0).saturating_add(max_r)).min(i64::from(width.saturating_sub(2))) as u16;
+    let y1 = (i64::from(target.1).saturating_add(max_r)).min(i64::from(height.saturating_sub(2))) as u16;
     for y in y0..=y1 {
         for x in x0..=x1 {
             let cell = (x, y);
-            let d_sq = distance_sq(cell, target);
+            let d_sq = i64::from(distance_sq(cell, target));
             if d_sq < min_sq || d_sq > max_sq {
                 continue;
             }
@@ -234,7 +237,7 @@ fn shipyard_footprint(sim: &Simulation, rules: &RuleSet, owner: InternedId) -> O
         &rules.shipyard_types,
         sim.interner().resolve(country),
         house.side_index(),
-        sim.session().game_options().super_weapons,
+        crate::sim::vera_commander::superweapons_allowed(sim, owner),
     )?;
     let (w, h) = shipyard.foundation.dimensions();
     Some((i32::from(w).wrapping_add(2), i32::from(h).wrapping_add(2)))
@@ -321,6 +324,90 @@ pub(crate) fn coastal_mcv_site(
     max_radius: i32,
     enemy_home: Option<(u16, u16)>,
 ) -> Option<(u16, u16)> {
+    coastal_mcv_site_inner(
+        sim,
+        view,
+        rules,
+        reach,
+        mcv_id,
+        building_ty,
+        anchor,
+        max_radius,
+        enemy_home,
+        false,
+    )
+}
+
+fn terrain_and_structures_allow_yard(
+    sim: &Simulation,
+    view: &View,
+    rules: &RuleSet,
+    building_ty: &ObjectType,
+    cell: (u16, u16),
+) -> bool {
+    let Some(normal_map) = sim
+        .zone_grid()
+        .and_then(|grid| grid.map_for(MovementZone::Normal))
+    else {
+        return false;
+    };
+    let (origin_x, origin_y) = mcv_deploy_origin(cell);
+    if origin_x < 1 || origin_y < 1 {
+        return false;
+    }
+    let (fw, fh) = building_ty.foundation.dimensions();
+    let fw = i32::from(fw.max(1));
+    let fh = i32::from(fh.max(1));
+    let ox = i32::from(origin_x);
+    let oy = i32::from(origin_y);
+    for dy in 0..fh {
+        for dx in 0..fw {
+            let (x, y) = ((ox + dx) as u16, (oy + dy) as u16);
+            if normal_map.zone_at(x, y, MovementLayer::Ground) == ZONE_INVALID {
+                return false;
+            }
+        }
+    }
+    let overlaps_building = |b_cell: (u16, u16), b_ty_id: InternedId| -> bool {
+        let (bw, bh) = sim
+            .interner()
+            .object_type(b_ty_id, rules)
+            .map_or((3i32, 3i32), |ty| {
+                let (w, h) = ty.foundation.dimensions();
+                (i32::from(w.max(1)), i32::from(h.max(1)))
+            });
+        let (bx, by) = (i32::from(b_cell.0), i32::from(b_cell.1));
+        ox < bx + bw && ox + fw > bx && oy < by + bh && oy + fh > by
+    };
+    !view
+        .own
+        .iter()
+        .any(|o| o.kind.building() && overlaps_building(o.cell, o.type_id))
+        && !view
+            .seen
+            .iter()
+            .any(|e| e.kind.building() && overlaps_building(e.cell, e.type_id))
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "explicit coastal site search parameters including mobile-unit waypoint mode"
+)]
+fn coastal_mcv_site_inner(
+    sim: &Simulation,
+    view: &View,
+    rules: &RuleSet,
+    reach: Option<Reach>,
+    mcv_id: Option<u64>,
+    building_ty: &ObjectType,
+    anchor: (u16, u16),
+    max_radius: i32,
+    enemy_home: Option<(u16, u16)>,
+    ignore_mobile_units: bool,
+) -> Option<(u16, u16)> {
+    if sim.zone_grid().is_some() && reach.is_none() {
+        return None;
+    }
     let terrain = sim.resolved_terrain()?;
     let footprint = shipyard_footprint(sim, rules, view.owner)?;
     let width = terrain.width();
@@ -352,85 +439,112 @@ pub(crate) fn coastal_mcv_site(
                 water_zone_at(sim, water_cell)
             });
 
-    let max_sq = max_radius * max_radius;
+    let max_r = i64::from(max_radius.max(0));
+    let max_sq = max_r * max_r;
     let min_x = 2i32;
     let min_y = 2i32;
     let max_x = i32::from(width.saturating_sub(3));
     let max_y = i32::from(height.saturating_sub(3));
-    let origin_x = (i32::from(anchor.0) & !1).clamp(min_x, max_x);
-    let origin_y = (i32::from(anchor.1) & !1).clamp(min_y, max_y);
+    if min_x > max_x || min_y > max_y {
+        return None;
+    }
 
-    let mut best_matching: Option<(i32, u16, u16)> = None;
-    let mut best_any: Option<(i32, u16, u16)> = None;
-    let mut ring = 0i32;
-    while ring <= max_radius + 2 {
-        // Once we found a matching site whose squared distance is strictly
-        // closer than the minimum possible distance of this ring, stop early.
-        if let Some((best_d, _, _)) = best_matching
-            && ring > 2
-            && (ring - 2) * (ring - 2) > best_d
-        {
+    let mut best_matching: Option<(i64, u16, u16)> = None;
+    let mut best_any: Option<(i64, u16, u16)> = None;
+    // Fast 2-cell parity scan first; if no valid coastal site was found on the
+    // even grid (e.g. sole valid cell has odd coordinates), fall back to a
+    // full 1-cell ring scan so no valid coastal site is permanently missed.
+    for step in [2i32, 1i32] {
+        if step == 1 && (best_matching.is_some() || best_any.is_some()) {
             break;
         }
-        let mut consider = |cx: i32, cy: i32| {
-            if cx < min_x || cx > max_x || cy < min_y || cy > max_y {
-                return;
-            }
-            let cell = (cx as u16, cy as u16);
-            let d_sq = distance_sq(cell, anchor);
-            if d_sq > max_sq {
-                return;
-            }
-            let better_match = best_matching.is_none_or(|(d, _, _)| d_sq < d);
-            let better_any = best_matching.is_none() && best_any.is_none_or(|(d, _, _)| d_sq < d);
-            if !better_match && !better_any {
-                return;
-            }
-            if let Some(water_map) = water_map
-                && !box_has_water(water_map, width, height, cell, adj + 2, 3)
-            {
-                return;
-            }
-            if reach.is_some_and(|r| !reaches(sim, r, cell, 1))
-                || !can_deploy_at(sim, rules, building_ty, cell, lifted.as_ref())
-            {
-                return;
-            }
-            let Some(water_cell) = shipyard_water_near(sim, rules, cell, footprint) else {
-                return;
-            };
-            if let Some(zone) = enemy_water_zone
-                && water_zone_at(sim, water_cell) == Some(zone)
-            {
-                if better_match {
-                    best_matching = Some((d_sq, cell.1, cell.0));
-                }
-            } else if better_any {
-                best_any = Some((d_sq, cell.1, cell.0));
-            }
-        };
-
-        if ring == 0 {
-            consider(origin_x, origin_y);
+        let origin_x = if step == 2 {
+            (i32::from(anchor.0) & !1).clamp(min_x, max_x)
         } else {
-            let top = origin_y - ring;
-            let bottom = origin_y + ring;
-            let left = origin_x - ring;
-            let right = origin_x + ring;
-            let mut x = left;
-            while x <= right {
-                consider(x, top);
-                consider(x, bottom);
-                x += 2;
+            i32::from(anchor.0).clamp(min_x, max_x)
+        };
+        let origin_y = if step == 2 {
+            (i32::from(anchor.1) & !1).clamp(min_y, max_y)
+        } else {
+            i32::from(anchor.1).clamp(min_y, max_y)
+        };
+        let ring_limit = max_radius.max(0).saturating_add(step).min(
+            i32::from(width).max(i32::from(height)).saturating_add(step),
+        );
+        let mut ring = 0i32;
+        while ring <= ring_limit {
+            // Once we found a matching site whose squared distance is strictly
+            // closer than the minimum possible distance of this ring, stop early.
+            if let Some((best_d, _, _)) = best_matching
+                && ring > step
+                && i64::from(ring - step) * i64::from(ring - step) > best_d
+            {
+                break;
             }
-            let mut y = top + 2;
-            while y <= bottom - 2 {
-                consider(left, y);
-                consider(right, y);
-                y += 2;
+            let mut consider = |cx: i32, cy: i32| {
+                if cx < min_x || cx > max_x || cy < min_y || cy > max_y {
+                    return;
+                }
+                let cell = (cx as u16, cy as u16);
+                let d_sq = i64::from(distance_sq(cell, anchor));
+                if d_sq > max_sq {
+                    return;
+                }
+                let better_match = best_matching.is_none_or(|(d, _, _)| d_sq < d);
+                let better_any =
+                    best_matching.is_none() && best_any.is_none_or(|(d, _, _)| d_sq < d);
+                if !better_match && !better_any {
+                    return;
+                }
+                if let Some(water_map) = water_map
+                    && !box_has_water(water_map, width, height, cell, adj + 2, 3)
+                {
+                    return;
+                }
+                let deployable = if ignore_mobile_units {
+                    terrain_and_structures_allow_yard(sim, view, rules, building_ty, cell)
+                } else {
+                    can_deploy_at(sim, rules, building_ty, cell, lifted.as_ref())
+                };
+                if reach.is_some_and(|r| !reaches(sim, r, cell, 1)) || !deployable {
+                    return;
+                }
+                let Some(water_cell) = shipyard_water_near(sim, rules, cell, footprint) else {
+                    return;
+                };
+                if let Some(zone) = enemy_water_zone
+                    && water_zone_at(sim, water_cell) == Some(zone)
+                {
+                    if better_match {
+                        best_matching = Some((d_sq, cell.1, cell.0));
+                    }
+                } else if better_any {
+                    best_any = Some((d_sq, cell.1, cell.0));
+                }
+            };
+
+            if ring == 0 {
+                consider(origin_x, origin_y);
+            } else {
+                let top = origin_y - ring;
+                let bottom = origin_y + ring;
+                let left = origin_x - ring;
+                let right = origin_x + ring;
+                let mut x = left;
+                while x <= right {
+                    consider(x, top);
+                    consider(x, bottom);
+                    x += step;
+                }
+                let mut y = top + step;
+                while y <= bottom - step {
+                    consider(left, y);
+                    consider(right, y);
+                    y += step;
+                }
             }
+            ring = ring.saturating_add(step);
         }
-        ring += 2;
     }
     best_matching.or(best_any).map(|(_, y, x)| (x, y))
 }
@@ -580,7 +694,10 @@ pub(crate) fn wants_expansion_mcv(
     let Some(building_ty) = house_yard_type(sim, rules, view) else {
         return false;
     };
-    let reach = reach_at(sim, MovementZone::Normal, view.base_center);
+    let reach = ground_reach_near(sim, MovementZone::Normal, view.base_center);
+    if sim.zone_grid().is_some() && reach.is_none() {
+        return false;
+    }
 
     // 1. Coastal MCV: enemy is across water, no Naval Yard yet, standing yard
     //    cannot reach water, and a reachable coastal deploy site exists.
@@ -748,8 +865,9 @@ pub(super) fn manage_mcv(
             && can_undeploy
             && let Some(yard_ty) = yard_ty
         {
-            let reach = reach_at(sim, MovementZone::Normal, yard.cell);
-            if let Some(site) = coastal_mcv_site(
+            let reach = ground_reach_near(sim, MovementZone::Normal, yard.cell);
+            if (sim.zone_grid().is_none() || reach.is_some())
+                && let Some(site) = coastal_mcv_site(
                 sim,
                 view,
                 rules,
@@ -777,7 +895,8 @@ pub(super) fn manage_mcv(
         let Some(building_ty) = mcv_deploy_building(sim, rules, mcv.type_id) else {
             continue;
         };
-        let reach = reach_of(sim, profiles, mcv);
+        let reach = reach_of(sim, profiles, mcv)
+            .or_else(|| ground_reach_near(sim, MovementZone::Normal, mcv.cell));
         let lifted = LiftedUnit::of(sim, mcv.id);
         let can_here = can_deploy_at(sim, rules, building_ty, mcv.cell, Some(&lifted));
         let here_reaches_water = shipyard_footprint(sim, rules, view.owner)
@@ -791,7 +910,7 @@ pub(super) fn manage_mcv(
                 } else {
                     45
                 };
-                if let Some(site) = coastal_mcv_site(
+                let coastal_site = coastal_mcv_site(
                     sim,
                     view,
                     rules,
@@ -801,7 +920,59 @@ pub(super) fn manage_mcv(
                     mcv.cell,
                     coast_radius,
                     enemy_home,
-                ) {
+                )
+                .or_else(|| {
+                    (view.base_center != mcv.cell).then(|| {
+                        coastal_mcv_site(
+                            sim,
+                            view,
+                            rules,
+                            reach,
+                            Some(mcv.id),
+                            building_ty,
+                            view.base_center,
+                            coast_radius,
+                            enemy_home,
+                        )
+                    })?
+                });
+                // If a standing base packed up its sole yard to drive to the coast, do not
+                // immediately redeploy inland when a passing unit momentarily steps onto the
+                // target coastal cell while the MCV is still > 6 cells en route.
+                let coastal_waypoint = if coastal_site.is_none() && yards.is_empty() && has_buildings {
+                    coastal_mcv_site_inner(
+                        sim,
+                        view,
+                        rules,
+                        reach,
+                        Some(mcv.id),
+                        building_ty,
+                        mcv.cell,
+                        coast_radius,
+                        enemy_home,
+                        true,
+                    )
+                    .or_else(|| {
+                        (view.base_center != mcv.cell).then(|| {
+                            coastal_mcv_site_inner(
+                                sim,
+                                view,
+                                rules,
+                                reach,
+                                Some(mcv.id),
+                                building_ty,
+                                view.base_center,
+                                coast_radius,
+                                enemy_home,
+                                true,
+                            )
+                        })?
+                    })
+                    .filter(|&wp| distance_sq(mcv.cell, wp) > 6 * 6)
+                } else {
+                    None
+                };
+                if let Some(site) = coastal_site.or(coastal_waypoint) {
                     (Some(site), "coastal naval yard")
                 } else if yards.is_empty() {
                     (

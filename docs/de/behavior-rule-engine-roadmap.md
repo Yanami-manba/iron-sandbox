@@ -10,7 +10,7 @@ lang: de
 
 Dieses Dokument behandelt das Design, die INI-Syntax, die Phobos- und Original-Trigger-Integration sowie den schrittweisen Implementierungsplan (`Phase 0 – Phase 6`, Schritte `B01–B20`) für die native Verhaltens- und Regel-Engine von VERA20k. Es löst zwei Probleme: Mods können zeitgesteuerte Effekte, Ereignisauslöser, Rekorder und Parameterüberschreibungen über INI-Regeln erstellen und Auslöser-Hosts über einzelne Objekte hinaus auf die Welt, Häuser, Kartenregionen und Objektgruppen erweitern.
 
-Im aktuellen `main` befindet sich der zugehörige Code an zwei Stellen: Phobos `AttachEffect` befindet sich in den Zeilen [rules/attach_effect.rs](../../src/rules/attach_effect.rs) (`1,644`), in den Zeilen [sim/attach_effect.rs](../../src/sim/attach_effect.rs) (`6,087`) und in den Zeilen [game_entity/attach_effect.rs](../../src/sim/game_entity/attach_effect.rs) (`1,095`), referenziert durch `59`-Dateien in den Produktionsdateien von `src/` (`43`); Original- und Ares-Kartenauslöser leben in [trigger_runtime.rs](../../src/sim/trigger_runtime.rs) (`6,508` Zeilen). Regeln und Einschränkungen stammen von [AGENTS.md](../../AGENTS.md), [Networking.md](Networking.md), [wasm.md](wasm.md), [capabilities.md](capabilities.md) und [architecture_guards.rs](../../src/architecture_guards/mod.rs).
+Im aktuellen `main` befindet sich der zugehörige Code an zwei Stellen: Phobos `AttachEffect` befindet sich in den Zeilen [rules/attach_effect.rs](../../src/rules/attach_effect.rs) (`1,644`), in den Zeilen [sim/attach_effect.rs](../../src/sim/attach_effect.rs) (`6,087`) und in den Zeilen [game_entity/attach_effect.rs](../../src/sim/game_entity/attach_effect.rs) (`1,095`), referenziert durch `59`-Dateien in den Produktionsdateien von `src/` (`43`); Original- und Ares-Kartenauslöser leben in [trigger_runtime.rs](../../src/sim/trigger_runtime.rs) (`6,508` Zeilen). Regeln und Einschränkungen stammen von [CONTRIBUTING.md](../../CONTRIBUTING.md), [Networking.md](Networking.md), [wasm.md](wasm.md), [capabilities.md](capabilities.md) und [architecture_guards.rs](../../src/architecture_guards/mod.rs).
 
 ---
 
@@ -628,6 +628,6 @@ Gemessen über [sim-bench.rs](../../src/bin/sim-bench.rs) mit festen Samen:
 
 ### 7.3 Entwicklungsworkflow
 
-1. Verzweigen Sie kleine Abschnitte aus dem abgerufenen `origin/main` und folgen Sie dabei [AGENTS.md](../../AGENTS.md): Schreiben Sie 1–3 fehlgeschlagene Regressionstests, bevor Sie jeden Abschnitt implementieren.
+1. Verzweigen Sie kleine Abschnitte aus dem abgerufenen `origin/main` und folgen Sie dabei [CONTRIBUTING.md](../../CONTRIBUTING.md): Schreiben Sie 1–3 fehlgeschlagene Regressionstests, bevor Sie jeden Abschnitt implementieren.
 2. Führen Sie Cargo nur über `python -m tools.cargo_run -- <args>` aus und registrieren Sie neue Testmodule mit `python -m tools.group_tests tag` in [Cargo.toml](../../src/Cargo.toml).
 3. Überprüfen Sie [snapshot-layout.rs](../../src/bin/snapshot-layout.rs) bei Snapshot-Bearbeitungen, führen Sie `--release` `sim-bench` vorher/nachher bei Hot-Path-Bearbeitungen aus und führen Sie Retail-Prüfungen mit `VERA20K_REQUIRE_RETAIL_INI=1` und `VERA20K_REQUIRE_RETAIL_ASSETS=1` mit Null `SKIPPED` durch.

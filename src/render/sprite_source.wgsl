@@ -26,15 +26,23 @@
 @group(1) @binding(5) var source_ramps: texture_2d<f32>;
 
 // Whether the page bound is an RGBA HD page: only such a binding binds
-// house ramps bigger than the 1x1 placeholder.
+// house ramps bigger than the 1x1 placeholder (256x16 RAMP_STRIP).
+// A 16x256 texture at binding 5 carries per-house ramps for RGBA overlay walls
+// (`source_rgba_ramps`) without turning the page into an HD premultiplied page.
 fn source_hd() -> bool {
-    return textureDimensions(source_ramps).x > 1u;
+    return textureDimensions(source_ramps).x >= 256u;
 }
 
 // Whether the page bound is an indexed SHP page with VERA's HD art twin at
 // binding 4: the ramps placeholder beside a twin bigger than 1x1.
 fn source_shp_hd() -> bool {
-    return textureDimensions(source_ramps).x <= 1u && textureDimensions(source_house).x > 1u;
+    return textureDimensions(source_ramps).x < 256u && textureDimensions(source_house).x > 1u;
+}
+
+// Whether the page bound is a plain RGBA page with a 16x256 per-house remap
+// ramp texture at binding 5 (used for wall overlays).
+fn source_rgba_ramps() -> bool {
+    return textureDimensions(source_ramps).x == 16u;
 }
 
 // An SHP HD twin texel `twin` (premultiplied by its coverage) at a pixel
@@ -147,13 +155,23 @@ fn loaded_source_color(texel: vec2i, twin_texel: vec2i, index: u32, source_palet
             source_palette,
         );
     }
-    return rgba_source_color(textureLoad(t_sprite, texel, 0));
+    return rgba_source_color_remapped(textureLoad(t_sprite, texel, 0), index, source_palette);
 }
 
-// A plain RGBA page's `color`, encoded. Only HD pages hold picture house
-// colour.
+// A plain RGBA page's `color`, encoded. Wall overlays on a remappable RGBA
+// page remap source palette indices 16..31 through the bound 16x256 house ramp
+// texture when `picture_house(source_palette)` is set.
 fn rgba_source_color(color: vec4f) -> vec4f {
     return vec4f(srgb_encode(color.rgb), color.a);
+}
+
+fn rgba_source_color_remapped(color: vec4f, index: u32, source_palette: u32) -> vec4f {
+    if source_rgba_ramps() && picture_house(source_palette) && index >= 16u && index < 32u {
+        let row = i32(source_palette & 0xFFu);
+        let remapped = textureLoad(source_ramps, vec2i(i32(index - 16u), row), 0).rgb;
+        return vec4f(remapped, color.a);
+    }
+    return rgba_source_color(color);
 }
 
 // `source_color` for blitters that sample `uv`. A plain page has one mip and
@@ -181,5 +199,9 @@ fn sampled_source_color(uv: vec2f, index: u32, source_palette: u32) -> vec4f {
             source_palette,
         );
     }
-    return rgba_source_color(textureSampleLevel(t_sprite, s_sprite, uv, 0.0));
+    return rgba_source_color_remapped(
+        textureSampleLevel(t_sprite, s_sprite, uv, 0.0),
+        index,
+        source_palette,
+    );
 }

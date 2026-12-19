@@ -298,6 +298,7 @@ impl App {
 
     pub(crate) fn retire_finished_scenario(state: &mut AppState) {
         crate::app::match_runtime::sim_tick_driver::finish_threaded_frame(state);
+        crate::app::sw_formation::cancel_all_drags_on_focus_loss();
         if let Some(runtime) = state.match_state.sim_runtime.write_sim(SimWrite::Lifecycle) {
             runtime.simulation.retire_scenario_started();
         }

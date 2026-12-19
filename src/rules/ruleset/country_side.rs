@@ -1,3 +1,4 @@
+// Modified for IronSandbox (2026-12-17) — GPLv3-only
 //! Country (HouseType) and side queries on a `RuleSet`, the Ares side
 //! extensions, and the per-type Phobos rule switches.
 
@@ -30,6 +31,34 @@ impl RuleSet {
     pub fn country_multiplay_passive(&self, id: &str) -> bool {
         self.country_rules(id)
             .is_some_and(|country| country.multiplay_passive)
+    }
+
+    /// Whether `id` or any `ParentCountry=` ancestor (walking up to 4 hops to
+    /// guard against cycles) has `MultiplayPassive=true`.
+    ///
+    /// Used by AI hostility scans so neutral sub-countries inheriting from
+    /// `Special`/`Neutral` (e.g. `Special2` with `ParentCountry=Special`) are
+    /// not attacked as military enemies, while keeping stock
+    /// [`Self::country_multiplay_passive`] and `HouseState::multiplay_passive`
+    /// untouched for victory/garrison/checksum parity.
+    pub fn country_or_parent_multiplay_passive(&self, id: &str) -> bool {
+        if self.country_multiplay_passive(id) {
+            return true;
+        }
+        let mut cur = id;
+        for _ in 0..4 {
+            let Some(parent) = self
+                .country_parent_name(cur)
+                .filter(|p| !p.is_empty() && !p.eq_ignore_ascii_case(cur))
+            else {
+                break;
+            };
+            if self.country_multiplay_passive(parent) {
+                return true;
+            }
+            cur = parent;
+        }
+        false
     }
 
     /// Phobos `HouseTypeExt::DisguiseBlinkingVisibility`, or `None` when the
@@ -342,6 +371,12 @@ impl RuleSet {
         country.build_time_mults[object.factor_slot()]
     }
 
+    /// Country `BuildTimeBuildingsMult=` scalar (1.0 when unset or unknown).
+    pub fn country_build_time_buildings_mult(&self, id: &str) -> NativeF32Bits {
+        self.country_rules(id)
+            .map_or(NativeF32Bits::ONE, |country| country.build_time_mults[3])
+    }
+
     /// Native Country+98 as retained by511850. An unread registered Country
     /// has an empty parent; a missing key in a reached section defaults to its ID.
     pub fn country_parent_name(&self, country: &str) -> Option<&str> {
@@ -491,6 +526,19 @@ impl RuleSet {
     /// VERA AI's built-in values ([docs/en/vera-ai.md]).
     pub fn vera_ai(&self) -> &crate::rules::vera_ai::VeraAiRules {
         &self.vera_ai
+    }
+
+    /// Pre-map base rules tech snapshot (`rules*.ini` / `rulesmd.ini`).
+    pub fn base_tech_manifest(&self) -> &crate::rules::base_tech_manifest::BaseTechManifest {
+        &self.base_tech_manifest
+    }
+
+    /// Replace the pre-map base rules tech snapshot (populated by `process_owner` before map overrides).
+    pub fn set_base_tech_manifest(
+        &mut self,
+        manifest: crate::rules::base_tech_manifest::BaseTechManifest,
+    ) {
+        self.base_tech_manifest = manifest;
     }
 
     /// The AI values a house that plays `profile` reads.

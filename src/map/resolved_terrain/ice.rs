@@ -311,8 +311,10 @@ impl ResolvedTerrainGrid {
             cell.bridge_layer.take(),
             cell.bridge_facts,
         );
+        let old_land = cell.land_type;
         stamp_dynamic_tile_identity(cell, tile, sub_tile, &prototype);
         recalc_dynamic_tile_attributes(cell, &prototype);
+        let new_land = cell.land_type;
         (
             cell.has_bridge_deck,
             cell.bridge_walkable,
@@ -322,6 +324,7 @@ impl ResolvedTerrainGrid {
             cell.bridge_facts,
         ) = bridge;
         let coord = (cell.rx, cell.ry);
+        self.adjust_water_count(old_land, new_land);
         self.radar_color_valid[index] = true;
         self.damaged_radar_metadata[index] = None;
         Some(coord)

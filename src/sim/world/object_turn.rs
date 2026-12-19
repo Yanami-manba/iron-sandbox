@@ -1,3 +1,4 @@
+// Modified for IronSandbox (2026-12-17) — GPLv3-only
 //! One live object turn: AI, locomotor tails and synchronous cell/lifecycle effects.
 //!
 //! The master frame owns phase order. This owner completes one object's effects
@@ -1176,6 +1177,7 @@ impl Simulation {
             &sim.fog,
             &mut sim.lifecycle_test_events,
             &mut sim.houses,
+            Some(&sim.debug_tools),
             &mut sim.map,
             &mut sim.power_states,
             &sim.trigger_runtime,
@@ -1236,6 +1238,7 @@ impl Simulation {
             &sim.interner,
             rules,
             &sim.houses,
+            Some(&sim.debug_tools),
             sim.path_batch.as_ref(),
         );
         // Process_Movement's no-queue request and the Process_Track after it.
@@ -1269,6 +1272,7 @@ impl Simulation {
                         &mut sim.substrate.entities,
                         &sim.interner,
                         &sim.houses,
+                        Some(&sim.debug_tools),
                         sim.map.path_grid.as_deref(),
                         sim.map.resolved_terrain.as_ref(),
                         sim.session.binary_frame(),
@@ -1374,16 +1378,27 @@ impl Simulation {
             .map_err(|cause| frame_error(sim, cause))?
             {
                 Some(fresh_budget) => {
+                    // Scale trainer refit/Avenger speed BEFORE bridge `deck_budget` and
+                    // `group_pace::limit`, matching `parallel_pass.rs` so parallel and
+                    // serial fallback compute identical budgets and never exceed pacing.
+                    let scaled_budget = movement::foot_speed::apply_trainer_refit_speed(
+                        fresh_budget,
+                        Some(&sim.debug_tools),
+                        invocation.entity_id,
+                        sim.session.binary_frame(),
+                    );
                     let budget = if let Some(batch) = sim.path_batch.as_ref() {
                         batch.deck_budget(
                             invocation.entity_id,
-                            fresh_budget,
+                            scaled_budget,
                             &sim.substrate.entities,
                             &sim.substrate.occupancy,
                             movement::SpeedRules::new(rules, &sim.interner, &sim.houses),
+                            Some(&sim.debug_tools),
+                            sim.session.binary_frame(),
                         )
                     } else {
-                        fresh_budget
+                        scaled_budget
                     };
                     sim.try_run_track_points_observed(
                         invocation,
@@ -1438,6 +1453,7 @@ impl Simulation {
                 &mut sim.substrate.entities,
                 &sim.interner,
                 &sim.houses,
+                Some(&sim.debug_tools),
                 sim.map.path_grid.as_deref(),
                 sim.map.resolved_terrain.as_ref(),
                 sim.session.binary_frame(),
@@ -1673,6 +1689,7 @@ impl Simulation {
             .sync_entity_slots(&self.substrate.entities);
         let scans = batched_scans(
             self.scan_batch.as_ref(),
+            &self.substrate.entities,
             self.map.resolved_terrain.as_ref(),
             self.session.binary_frame(),
             rules,
@@ -1719,6 +1736,7 @@ impl Simulation {
                         world.map.resolved_terrain.as_ref(),
                         world.map.overlay_grid.as_ref(),
                         &world.power_states,
+                        Some(&world.debug_tools),
                         &world.planning,
                         index,
                     )
@@ -1759,14 +1777,19 @@ impl Simulation {
                         world.map.resolved_terrain.as_ref(),
                         world.map.overlay_grid.as_ref(),
                         &world.power_states,
+                        Some(&world.debug_tools),
                         &world.planning,
                         index,
                     )
                 })
             }
         };
-        if scans.is_some() {
+        if let Some(scans) = scans {
             self.substrate.entities.begin_pass();
+            super::techno_ai::install_scan_spatial_tiles(
+                &mut self.scan_batch,
+                scans.into_spatial_tiles(),
+            );
             install_scan_answers(
                 &mut self.scan_batch,
                 scanned,
@@ -4036,6 +4059,25 @@ impl Simulation {
                     rules,
                 );
                 sim.apply_call_follow_ups(rules, &mut object_ctx.effects);
+                if category == Some(EntityCategory::Unit)
+                    && sim.debug_tools.offline_sandbox_active()
+                {
+                    crate::sim::miner::miner_system::offline_recover_stalled_ai_harvester(
+                        &mut sim.substrate,
+                        &sim.interner,
+                        &sim.terrain_objects,
+                        &sim.session,
+                        &sim.house_alliances,
+                        &mut sim.lifecycle_test_events,
+                        &sim.houses,
+                        &sim.map,
+                        &sim.ares_tunnels,
+                        &mut sim.debug_tools.offline_harvester_stall,
+                        stable_id,
+                        rules,
+                    );
+                    sim.apply_call_follow_ups(rules, &mut object_ctx.effects);
+                }
             }
             if category == Some(EntityCategory::Aircraft) {
                 aircraft_crash_smoke(

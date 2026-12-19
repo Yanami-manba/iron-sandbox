@@ -121,6 +121,7 @@ impl App {
         // Close out the last frame before retiring its movie hold or
         // returning its transport to the shell.
         crate::app::match_runtime::sim_tick_driver::finish_threaded_frame(state);
+        crate::app::sw_formation::cancel_all_drags_on_focus_loss();
         // Shell return and campaign restart both end the installed match.
         #[cfg(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown"))]
         Self::browser_match_ended(
@@ -375,6 +376,7 @@ impl App {
         match_state.input.clear_hotkey_modifiers();
         platform.modifiers.release_all();
         match_state.input.type_select_mut().clear_held();
+        match_state.input.ferry_mut().release_on_focus_change();
         let (input, mut bus, match_audio, _) = match_state.planning_ctx(
             platform,
             renderer,

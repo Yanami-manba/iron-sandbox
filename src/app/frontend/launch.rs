@@ -644,6 +644,27 @@ fn is_capture_invocation(args: &[OsString]) -> bool {
     })
 }
 
+/// Whether `args` invokes a non-interactive diagnostic, capture, replay, map-picture,
+/// or `-SPAWN` mode whose relative file arguments depend on the caller's working directory.
+pub fn uses_caller_working_dir<I>(args: I) -> bool
+where
+    I: IntoIterator<Item = OsString>,
+{
+    let args: Vec<OsString> = args.into_iter().collect();
+    if crate::app::map_picture::is_invocation(args.iter().cloned()) || is_capture_invocation(&args)
+    {
+        return true;
+    }
+    args.iter().any(|arg| {
+        arg == OsStr::new("--replay")
+            || arg == OsStr::new("--replay-capture")
+            || arg == OsStr::new("--replay-video")
+            || arg
+                .to_str()
+                .is_some_and(|s| s.eq_ignore_ascii_case("-SPAWN"))
+    })
+}
+
 fn parse_tactical_args(args: Vec<OsString>) -> Result<AppLaunchMode> {
     TacticalCaptureRequest::parse_args(args).map(AppLaunchMode::TacticalCapture)
 }

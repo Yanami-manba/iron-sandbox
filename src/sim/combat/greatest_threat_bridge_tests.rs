@@ -1,3 +1,4 @@
+// Modified for IronSandbox (2026-12-17) — GPLv3-only
 //! Native G27 comparisons plus retained-list integration regressions.
 //! Full retail passive-caller comparisons live with techno_ai::target_scan.
 
@@ -352,6 +353,7 @@ fn original_dead_missing_cell_candidate_runs_fire_probe_before_health_rejection(
                 terrain: world.map.resolved_terrain.as_ref(),
                 overlays: world.map.overlay_grid.as_ref(),
                 power_states: &world.power_states,
+                spatial_tiles: None,
             }),
             &snapshot,
         ),
@@ -385,6 +387,7 @@ fn original_dead_missing_cell_candidate_runs_fire_probe_before_health_rejection(
             terrain: world.map.resolved_terrain.as_ref(),
             overlays: world.map.overlay_grid.as_ref(),
             power_states: &world.power_states,
+            spatial_tiles: None,
         }),
         scanner_facts: attacker_facts(firer, obj),
         fixed_weapon: None,
@@ -392,6 +395,7 @@ fn original_dead_missing_cell_candidate_runs_fire_probe_before_health_rejection(
         harvester_unit_ids: Vec::new(),
         frame: 0,
         scanner_web_duration: None,
+        ignore_minimum_range: false,
         area_threat_range: 0,
     };
     let walk = WalkArgs {

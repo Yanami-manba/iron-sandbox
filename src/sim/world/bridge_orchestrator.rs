@@ -27,6 +27,16 @@ pub mod moving_collapse;
 #[path = "bridge_ground.rs"]
 mod ground_fallout;
 
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) fn apply_ground_fallout_for_test(
+    sim: &mut Simulation,
+    rules: &RuleSet,
+    rx: u16,
+    ry: u16,
+) {
+    ground_fallout::apply(sim, rules, None, rx, ry, &mut FrameEffects::default());
+}
+
 #[path = "bridge_publication.rs"]
 pub mod live_publication;
 

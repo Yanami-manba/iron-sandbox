@@ -1528,6 +1528,26 @@ fn queue_context_order(
             // Scroll693271..69328B gives the same picked object to action
             // and release. Re-picking with an empty viewer for Ctrl lost the
             // local shroud and sensor policy; retain the original pick.
+            let passive_marker_attack = hover.as_ref().is_some_and(|target| {
+                matches!(
+                    target.kind,
+                    HoverTargetKind::FriendlyUnit | HoverTargetKind::FriendlyStructure
+                ) && super::action::is_passive_target_marker_entity(
+                    sim,
+                    &resources.rules,
+                    target.stable_id,
+                ) && selected_ids.iter().any(|&actor_id| {
+                    super::action::attack_action_with(
+                        sim,
+                        &control,
+                        &resources.rules,
+                        actor_id,
+                        &TargetKind::Entity(target.stable_id),
+                        false,
+                        Some(overlay_registry),
+                    ) == AttackAction::Attack
+                })
+            });
             let attack_target = hover
                 .as_ref()
                 .filter(|target| {
@@ -1535,6 +1555,11 @@ fn queue_context_order(
                         && (force_fire
                             || (select_friendly_clicks
                                 && friendly_unit_action
+                                && matches!(
+                                    modifier,
+                                    OrderModifier::Normal | OrderModifier::AttackMove
+                                ))
+                            || (passive_marker_attack
                                 && matches!(
                                     modifier,
                                     OrderModifier::Normal | OrderModifier::AttackMove

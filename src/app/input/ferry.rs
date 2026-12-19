@@ -438,6 +438,12 @@ impl FerryState {
         held
     }
 
+    /// Clear the held waypoint modifier when the window loses focus so a missed
+    /// `KeyReleased` cannot leave Ferry clicks stuck in waypoint-append mode.
+    pub fn release_on_focus_change(&mut self) {
+        self.via_key = None;
+    }
+
     /// Whether the waypoint key is held: the armed click adds a waypoint.
     pub fn waypoint_click(&self) -> bool {
         self.armed && self.via_key.is_some()

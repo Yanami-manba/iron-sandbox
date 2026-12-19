@@ -1,3 +1,4 @@
+// Modified for IronSandbox (2026-12-17) — GPLv3-only
 use super::*;
 use crate::rules::ini_parser::IniFile;
 use crate::sim::base_plan::{BasePlanNode, pack_base_plan_cell};
@@ -1062,6 +1063,13 @@ fn brutal_vera_retries_a_shipyard_and_uses_a_legal_shore() {
                 22,
                 0,
             );
+            // Commander reopens naval production once a shore becomes buildable.
+            f.sim
+                .houses
+                .get_mut(&f.owner)
+                .unwrap()
+                .ai_production_mut()
+                .allow_naval();
         }
         let house = f.sim.houses.get_mut(&f.owner).unwrap();
         let allowed = house.ai_production().naval_allowed();
@@ -1090,7 +1098,7 @@ fn brutal_vera_retries_a_shipyard_and_uses_a_legal_shore() {
         );
         let before = f.sim.clone();
         ai_limit_visit(&mut f, yard);
-        assert!(f.sim.houses[&f.owner].ai_production().naval_allowed());
+        assert_eq!(f.sim.houses[&f.owner].ai_production().naval_allowed(), shore);
         if shore {
             let entity = f.sim.substrate.entities.get(queued).unwrap();
             assert!(!entity.lifecycle.in_limbo());

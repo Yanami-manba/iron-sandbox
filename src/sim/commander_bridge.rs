@@ -1,3 +1,4 @@
+// Modified for IronSandbox (2026-12-17) — GPLv3-only
 // Copyright (c) 2026 Halvor Nikolai Rusten and VERA20K contributors.
 // SPDX-License-Identifier: GPL-3.0-only
 // Additional GPLv3 Section 7 terms apply where applicable; see LEGAL.md.
@@ -26,7 +27,7 @@ use crate::sim::find_nearby_cell::{NearbyArgs, NearbyFootprint, PassabilityArgs}
 use crate::sim::game_entity::GameEntity;
 use crate::sim::houses::Houses;
 use crate::sim::intern::{InternedId, StringInterner};
-use crate::sim::production::{ProductionState, buildable_by_player, find_factory};
+use crate::sim::production::{ProductionState, buildable_by_player};
 use crate::sim::scenario_session::ScenarioSession;
 use crate::sim::trigger_runtime::TriggerRuntime;
 use crate::sim::world::gated::DebugTools;
@@ -125,6 +126,23 @@ pub fn is_refinery(rules: &RuleSet, building: &ObjectType) -> bool {
     building.refinery || rules.build_refinery_types.contains(&building.id)
 }
 
+/// Whether `type_id` is referenced as a `Spawns=` child drone/rocket/hornet by any object in `rules`.
+#[inline]
+pub fn is_spawner_child_type(rules: &RuleSet, type_id: &str) -> bool {
+    rules.is_spawner_child_type(type_id)
+}
+
+/// Whether `obj` is a spawner child or autonomous non-army payload (`Spawned=yes`,
+/// `MissileSpawn=yes`, `HunterSeeker=yes`, non-building `Selectable=no`, or referenced by
+/// any object's `Spawns=` key) that must never be trained directly or hijacked as a regular army unit.
+pub fn is_spawner_child_object(rules: &RuleSet, obj: &ObjectType) -> bool {
+    obj.spawned
+        || obj.missile_spawn
+        || obj.hunter_seeker
+        || (obj.category != crate::rules::object_type::ObjectCategory::Building && !obj.selectable)
+        || is_spawner_child_type(rules, &obj.id)
+}
+
 /// A player-rules commander needs an online producer and permission to start
 /// another copy. Historical commanders keep their recorded prerequisite and
 /// factory checks, including the sidebar's treatment of a type at its limit.
@@ -179,7 +197,7 @@ pub fn player_can_build(
         rules,
         owner,
         object,
-    ) && find_factory(
+    ) && crate::sim::production::player_factory_for_new_order(
         entities,
         interner,
         type_tech_levels,
@@ -192,9 +210,6 @@ pub fn player_can_build(
         rules,
         owner,
         object,
-        false,
-        false,
-        false,
     )
     .is_some()
 }
@@ -266,6 +281,24 @@ pub fn base_node_building(sim: &Simulation, owner: InternedId, node: &BasePlanNo
     crate::sim::ai_base_building::node_building(&sim.substrate, owner, node)
 }
 
+/// Whether `owner`'s base plan `node` is satisfied on the map (matching building,
+/// installed `PowersUpBuilding=` upgrade on its host, or built wall overlay).
+pub fn base_node_satisfied(
+    sim: &Simulation,
+    rules: &RuleSet,
+    owner: InternedId,
+    node: &BasePlanNode,
+) -> bool {
+    crate::sim::ai_base_building::node_satisfied(
+        &sim.substrate,
+        sim.map.overlay_grid.as_ref(),
+        rules,
+        owner,
+        node,
+        Some(rules.overlay_registry()),
+    )
+}
+
 impl Simulation {
     /// The commanders' profile cache, kept between thinks.
     pub fn commander_profiles_mut(&mut self) -> &mut CommanderProfilesSlot {
@@ -330,7 +363,7 @@ impl Simulation {
             .iter()
             .enumerate()
             .skip(open)
-            .find(|(_, node)| node.type_or_control == wanted && !stands(node))
+            .find(|(_, node)| node.type_or_control == wanted && !node.filled && !stands(node))
             .map(|(index, _)| index);
         if at == Some(open) {
             return;
@@ -626,10 +659,14 @@ pub(crate) fn kill_seen_by_commanders(
         return None;
     }
     let victim_owner = victim.owner();
-    if houses
-        .get(&victim_owner)
-        .is_none_or(|house| house.multiplay_passive())
-    {
+    if houses.get(&victim_owner).is_none_or(|house| {
+        house.multiplay_passive()
+            || house
+                .country()
+                .is_some_and(|c| rules.country_or_parent_multiplay_passive(interner.resolve(c)))
+            || rules.country_or_parent_multiplay_passive(interner.resolve(house.house_type_id()))
+            || rules.country_or_parent_multiplay_passive(interner.resolve(house.name()))
+    }) {
         return None;
     }
     // The commanders that may witness the death: enemies of its owner that
@@ -695,6 +732,11 @@ pub(crate) fn credit_witnessed_kills(
         [_] => None,
         _ => Some(SightIndex::of(entities, interner, rules, kills)),
     };
+    // Collect live Gap Generator structures once per batch when spy satellites
+    // can see deaths, avoiding O(kills * witnesses * all_entities) scans.
+    let mut live_gap_structures: Option<Vec<&crate::sim::game_entity::GameEntity>> = None;
+    let mut wave_centers: std::collections::BTreeMap<InternedId, Option<(u16, u16)>> =
+        std::collections::BTreeMap::new();
     for kill in kills {
         let death_cell = kill.cell;
         let unit_sees = match &index {
@@ -719,36 +761,51 @@ pub(crate) fn credit_witnessed_kills(
                 && houses
                     .get(&owner)
                     .is_some_and(|house| house.spy_sat_active());
-            if !unit_sees
-                && (!satellite
-                    || entities.values().any(|entity| {
-                        entity.is_alive()
-                            && !entity.in_limbo()
-                            && entity.owner() != owner
-                            && entity.category() == EntityCategory::Structure
-                            && crate::sim::world::hostile_gap_for_viewer(
-                                entities,
-                                interner,
-                                house_alliances,
-                                power_states,
-                                resolved_terrain,
-                                frame,
-                                entity,
-                                owner,
-                                rules,
-                            )
-                            .is_some_and(|gap| {
-                                gap.covers(i32::from(death_cell.0), i32::from(death_cell.1))
-                            })
-                    }))
-            {
-                continue;
+            if !unit_sees {
+                if !satellite {
+                    continue;
+                }
+                let gaps = live_gap_structures.get_or_insert_with(|| {
+                    entities
+                        .values()
+                        .filter(|entity| {
+                            entity.is_alive()
+                                && !entity.in_limbo()
+                                && entity.category() == EntityCategory::Structure
+                                && interner
+                                    .object_type(entity.type_ref(), rules)
+                                    .is_some_and(|ty| ty.gap_generator)
+                        })
+                        .collect()
+                });
+                if gaps.iter().any(|&entity| {
+                    entity.owner() != owner
+                        && crate::sim::world::hostile_gap_for_viewer(
+                            entities,
+                            interner,
+                            house_alliances,
+                            power_states,
+                            resolved_terrain,
+                            frame,
+                            entity,
+                            owner,
+                            rules,
+                        )
+                        .is_some_and(|gap| {
+                            gap.covers(i32::from(death_cell.0), i32::from(death_cell.1))
+                        })
+                }) {
+                    continue;
+                }
             }
-            let near_wave = houses
-                .get(&owner)
-                .and_then(|house| house.vera_commander())
-                .is_some_and(|commander| {
-                    commander.army.mode == Mode::Advance && {
+            let wave_center = *wave_centers.entry(owner).or_insert_with(|| {
+                houses
+                    .get(&owner)
+                    .and_then(|house| house.vera_commander())
+                    .and_then(|commander| {
+                        if commander.army.mode != Mode::Advance {
+                            return None;
+                        }
                         let (mut sx, mut sy, mut n) = (0i64, 0i64, 0i64);
                         for &id in &commander.army.wave {
                             if let Some(unit) = entities.get(id)
@@ -761,12 +818,11 @@ pub(crate) fn credit_witnessed_kills(
                                 n += 1;
                             }
                         }
-                        n > 0 && {
-                            let center = ((sx / n) as u16, (sy / n) as u16);
-                            distance_sq(death_cell, center) <= PROGRESS_CELLS * PROGRESS_CELLS
-                        }
-                    }
-                });
+                        (n > 0).then(|| ((sx / n) as u16, (sy / n) as u16))
+                    })
+            });
+            let near_wave = wave_center
+                .is_some_and(|center| distance_sq(death_cell, center) <= PROGRESS_CELLS * PROGRESS_CELLS);
             if let Some(commander) = houses
                 .get_mut(&owner)
                 .and_then(|house| house.vera_commander_mut())

@@ -1,3 +1,4 @@
+// Modified for IronSandbox (2026-12-17) — GPLv3-only
 //! Process, window, GPU, frontend, and initial app-state construction.
 
 use std::path::Path;
@@ -50,6 +51,7 @@ impl WindowHost<'_> {
 pub(super) enum InitializationStep {
     Pending(InitializationJob),
     Ready(Box<AppState>, Vec<winit::event::WindowEvent>),
+    Aborted,
 }
 
 pub(super) struct InitializationJob {
@@ -157,6 +159,7 @@ impl InitializationJob {
                 deferred.append(&mut events);
                 InitializationStep::Ready(state, deferred)
             }
+            InitializationStep::Aborted => InitializationStep::Aborted,
         })
     }
 }
@@ -403,10 +406,19 @@ impl App {
         {
             log::warn!("Failed to persist LockCursorInMatch override to VERA.INI: {error}");
         }
-        let profile_screen = crate::app::persistence::options_profile::player_launch_window_size(
+        let mut profile_screen = crate::app::persistence::options_profile::player_launch_window_size(
             options_load.startup_shell_screen,
         );
         let options_profile = options_load.retained_profile;
+        if capture_dimensions.is_none() {
+            let (cfg_w, cfg_h) = options_profile.screen_size();
+            if cfg_w >= 1024 && cfg_h >= 600 && (cfg_w != 800 || cfg_h != 600) {
+                profile_screen = ScreenSize {
+                    width: cfg_w as u32,
+                    height: cfg_h as u32,
+                };
+            }
+        }
         // RA2 mode holds for the whole launch, as the mod does: an online room's
         // pinned edition overrides `-ra2` and VERA.INI's saved edition; outside
         // a room, the `-ra2` switch or saved edition applies before any archive
@@ -488,11 +500,31 @@ impl App {
                 crate::app::mods::begin(&config.paths, mod_switch, capture_dimensions.is_some())
             })
             .unwrap_or_default();
+        // Direct-exe launch / active Mods-subfolder confirmation gate: if a
+        // Mental Omega GameDir or Mods folder is active and was not already
+        // shown via `_launcher_helper.ps1`, display the friendly bilingual
+        // OK-only User Notice before proceeding with launch.
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        if capture_dimensions.is_none()
+            && !hidden_spawn_window
+            && !crate::app::system_dialog::confirm_mental_omega_isolation_or_abort(
+                game_config
+                    .as_ref()
+                    .map(|config| config.paths.ra2_dir.as_path()),
+                mods.dir(),
+            )
+        {
+            mods.cancel_start_record();
+            return Ok(InitializationStep::Aborted);
+        }
         let base_ini = game_config
             .as_ref()
             .map(|config| config.ini.clone())
             .unwrap_or_default();
-        let (resources, ares_setting, kratos_setting) = mods.select_resources(
+        let (resources, ares_setting, kratos_setting) = mods.select_resources_for_game_dir(
+            game_config
+                .as_ref()
+                .map(|config| config.paths.ra2_dir.as_path()),
             &base_ini,
             startup_options.media_archive_mode,
             ares_setting,
@@ -547,7 +579,7 @@ impl App {
         // A hidden run's window has a title of its own, so a second launch's
         // single-instance search (`util::single_instance`) finds the player's.
         let title = if capture {
-            concat!("VERA20K hidden run ", env!("CARGO_PKG_VERSION"))
+            concat!("IronSandbox hidden run ", env!("CARGO_PKG_VERSION"))
         } else {
             super::WINDOW_TITLE
         };
@@ -574,7 +606,7 @@ impl App {
         #[cfg(target_os = "linux")]
         {
             use winit::platform::wayland::WindowAttributesExtWayland as _;
-            window_attrs = window_attrs.with_name("vera20k", "vera20k");
+            window_attrs = window_attrs.with_name("ironsandbox", "ironsandbox");
         }
         // macOS full screen hides the menu bar and Dock instead of revealing
         // them at the edges the player scrolls against, where the system would
@@ -1020,9 +1052,11 @@ impl App {
                         Vec::new()
                     });
                 let skirmish_scenario_records = if skirmish_scenario_records.is_empty()
-                    && startup_asset_manager
-                        .as_ref()
-                        .is_none_or(|assets| assets.client_install().is_none())
+                    && startup_asset_manager.as_ref().is_none_or(|assets| {
+                        !assets
+                            .client_install()
+                            .is_some_and(|client| client.skirmish_authoritative())
+                    })
                 {
                     scenario_sources::list_available_maps(startup_asset_manager.as_ref())
                         .unwrap_or_else(|err| {
@@ -1223,6 +1257,11 @@ impl App {
                     && game_config.as_ref().is_some_and(|config| {
                         crate::app::persistence::intro_play::consume(config.paths.settings_dir())
                     });
+                #[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
+                let save_directory = game_config
+                    .as_ref()
+                    .filter(|_| capture_dimensions.is_none())
+                    .map(|cfg| cfg.paths.settings_dir().join("saves"));
                 let config = crate::app::config::Config::new(game_config);
                 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
                 let config = config.with_profile_lock(profile_lock);
@@ -1351,7 +1390,11 @@ impl App {
                     strings,
                     shell_rules: crate::app::shell_rules::ShellRules::new(startup_rules),
                     audio: startup_audio_runtime,
-                    persistence: crate::app::persistence::PersistenceState::new(
+                    persistence: crate::app::persistence::PersistenceState::new_with_directory(
+                        #[cfg(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown"))]
+                        None,
+                        #[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
+                        save_directory,
                         options_profile.save_compression(),
                     ),
                     settings: options_profile,
@@ -1965,8 +2008,9 @@ mod tests {
 /// Loopback-only, and the credential is regenerated on every launch.
 #[cfg(feature = "telemetry-dashboard")]
 fn write_dashboard_url(url: &str) -> std::io::Result<()> {
-    let directory = std::path::Path::new("logs");
-    std::fs::create_dir_all(directory)?;
+    let directory = crate::util::logging::live_log_dir()
+        .unwrap_or_else(|| crate::util::config::active_settings_dir_for_runtime().join("logs"));
+    std::fs::create_dir_all(&directory)?;
     std::fs::write(directory.join("dashboard-url.txt"), format!("{url}\n"))
 }
 

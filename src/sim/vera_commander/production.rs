@@ -79,17 +79,21 @@ impl Factories {
     }
 }
 
-/// [`player_can_build`] in `sim`.
+/// [`player_can_build`] in `sim` (using unlocked `1..=10` non-`AILOCK` `TypeTechLevels`
+/// for dynamically spawned sandbox AIs so campaign `TechLevel=-1` map locks do not freeze factories).
 pub(crate) fn buildable(
     sim: &Simulation,
     rules: &RuleSet,
     owner: InternedId,
     object: &ObjectType,
 ) -> bool {
+    if crate::sim::commander_bridge::is_spawner_child_object(rules, object) {
+        return false;
+    }
     player_can_build(
         sim.entities(),
         sim.interner(),
-        sim.type_tech_levels(),
+        sim.trainer_effective_type_tech_levels(owner),
         sim.production(),
         sim.session(),
         sim.debug_tools(),
@@ -607,8 +611,11 @@ pub(crate) fn plan(
         siege * 100 / army.value.max(1)
     };
     // Infantry the barracks may build for the carriers that fire with it
-    // aboard, and what each costs.
-    let crew: Vec<(InternedId, i32)> = if tuning.fill_carriers && factories.barracks > 0 {
+    // aboard, and what each costs. Dynamic AI houses skip production-side
+    // carrier+passenger pairing (keeping preset/combat queues clean while
+    // leaving battlefield `fill_carriers` intact).
+    let plan_crew_production = tuning.fill_carriers && !sim.trainer_is_dynamic_ai_house(owner);
+    let crew: Vec<(InternedId, i32)> = if plan_crew_production && factories.barracks > 0 {
         rules
             .type_array_ids(ObjectCategory::Infantry)
             .iter()
@@ -629,7 +636,7 @@ pub(crate) fn plan(
     } else {
         Vec::new()
     };
-    let seats = tuning.fill_carriers
+    let seats = plan_crew_production
         && (!situation.gunner_seats.is_empty() || !situation.rider_seats.is_empty());
     // Terror drones on land and the most it keeps (`DronePercent=`): a drone
     // catches one vehicle at a time.
@@ -643,12 +650,21 @@ pub(crate) fn plan(
     } else {
         (i64::from(situation.enemy_vehicles) * i64::from(tuning.drone_percent) / 100).max(2)
     };
-    // A test opponent's own units (`FavorUnits=`).
-    let favored: Vec<InternedId> = tuning
+    // A test opponent's own units (`FavorUnits=`), plus any player-recorded custom Helper AI squad.
+    let mut favored: Vec<InternedId> = tuning
         .favor_units
         .iter()
         .filter_map(|name| sim.interner().get(name))
         .collect();
+    if sim.trainer_is_helper_ai_house_id(owner) {
+        for name in sim.trainer_custom_ai_squad().keys() {
+            if let Some(tid) = sim.interner().get(name)
+                && !favored.contains(&tid)
+            {
+                favored.push(tid);
+            }
+        }
+    }
     let mut best_vehicle: i128 = 0;
     for kind in [
         UnitChoiceKind::Unit,

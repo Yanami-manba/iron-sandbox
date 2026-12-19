@@ -173,6 +173,7 @@ pub fn shell_error_card(
     };
     text.push_str("\n\n");
     text.push_str(&tr_fill("VERA:StartupDetails", &[("details", &details)]));
+    let text = crate::app::strings::with_fatal_isolation_notice(&text);
     (title, text)
 }
 
@@ -1276,13 +1277,16 @@ mod status_error_tests {
         let log = Path::new("~/.local/share/VERA20k/logs/ra2.log");
         let (title, text) = shell_error_card(false, &files, false, None, Some(log), "missing");
         assert_eq!(title, "Game files not found");
-        assert!(!text.contains("vera20k.exe"), "{text}");
+        assert!(!text.contains("IronSandbox.exe"), "{text}");
         assert!(!text.contains("Try Again"), "{text}");
         assert!(text.contains("VERA20k/VERA.INI"), "{text}");
         assert!(text.contains("VERA20k/logs/ra2.log"), "{text}");
 
         let (_, text) = shell_error_card(true, &files, false, None, Some(log), "missing");
-        assert!(text.contains("Copy vera20k.exe"), "{text}");
+        assert!(
+            text.contains("do NOT copy IronSandbox.exe into the game folder"),
+            "{text}"
+        );
 
         files.own_game_folder = Some("~/.local/share/VERA20k/ra2".into());
         let (title, text) = shell_error_card(false, &files, false, None, Some(log), "missing");
@@ -1305,7 +1309,11 @@ mod status_error_tests {
 \u{7cfb}\u{7edf}\u{627e}\u{4e0d}\u{5230}\u{6307}\u{5b9a}\u{7684}\u{8def}\u{5f84}\u{3002} (os error 3)";
         let (_, text) = shell_error_card(true, &files, false, None, None, details);
         assert!(text.contains("C:/\u{6e38}\u{620f}/VERA.INI"), "{text}");
-        assert!(text.ends_with(&format!("Details: {details}")), "{text}");
+        assert!(text.contains(&format!("Details: {details}")), "{text}");
+        assert!(
+            text.ends_with(crate::app::strings::FATAL_ISOLATION_NOTICE_BILINGUAL),
+            "{text}"
+        );
         assert!(!text.contains("boxes"), "{text}");
     }
 }

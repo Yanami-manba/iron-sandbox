@@ -794,7 +794,9 @@ fn validate_support_tower(
         reload.start_frame() != crate::sim::timer::PAUSED_START_FRAME && reload.remaining(now) != 0;
     if reloading
         || slave == target
-        || entity.building.pending_building_fire.remaining_ticks() >= 1
+        || slave == master
+        || entity.building.pending_building_fire.pending().is_some()
+        || entity.seldom.ares.ares_prism.support_target.is_some()
         || entity.drain.draining_me().is_some()
         || entity.is_warped_out()
         || busy

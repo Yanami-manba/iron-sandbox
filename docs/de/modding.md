@@ -322,4 +322,4 @@ Quick Match bringt Sie mit jemandem zusammen, der die gleiche VERA20k-Version ve
 
 ## Stimmt etwas nicht?
 
-Die Kampagnen sind noch nicht abgeschlossen, also testen Sie Ihren Mod im Scharmützel. Wenn ein Mod, der nur Datendateien verändert, hier anders aussieht oder abspielt als im Original, ist das ein Fehler. Sagen Sie es uns unter [Discord](https://discord.gg/kmjRUn5m5F) oder [open an issue](https://github.com/YuriPlanet/vera20k/issues).
+Die Kampagnen sind noch nicht abgeschlossen, also testen Sie Ihren Mod im Scharmützel. Wenn ein Mod, der nur Datendateien verändert, hier anders aussieht oder abspielt als im Original, ist das ein Fehler. Melden Sie Probleme mit diesem Fork bitte unter [IronSandbox Issues](https://github.com/Yanami-manba/iron-sandbox/issues) (nicht beim Upstream-Projekt VERA20K).

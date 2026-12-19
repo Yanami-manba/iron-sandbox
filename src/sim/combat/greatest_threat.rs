@@ -1,3 +1,4 @@
+// Modified for IronSandbox (2026-12-17) — GPLv3-only
 //! `TechnoClass::Greatest_Threat @ 0x006F8DF0` — how an object picks what to
 //! shoot when nobody told it to.
 //!
@@ -889,8 +890,19 @@ struct ScanContext<'a> {
     /// target type, resolved once per scan by
     /// [`crate::sim::combat::threat_range::object_threat_range`]. Zero for
     /// every scan that cannot ask it.
+    /// Offline trainer `Side4HeavyDefenseRefit` zero-blind-spot flag for `scanner`.
+    ignore_minimum_range: bool,
+    /// Scan-level radius for the area-threat tie-breaker.
     area_threat_range: i32,
 }
+
+#[path = "greatest_threat_spatial.rs"]
+mod spatial;
+pub(crate) use spatial::SpatialEnemyTileGrid;
+use spatial::{
+    HIGH_DENSITY_RING_EARLY_EXIT_ENTITIES, HIGH_DENSITY_RING_MAX_VALID,
+    SPATIAL_HUNT_ENTITY_THRESHOLD,
+};
 
 /// The world GetFireError reads for Evaluate_Candidate's probe
 /// (`0x006F7CE8`) and the scan's other world reads. Every production caller
@@ -921,6 +933,8 @@ pub(crate) struct ScanWorld<'a> {
     pub(crate) terrain: Option<&'a ResolvedTerrainGrid>,
     pub(crate) overlays: Option<&'a OverlayGrid>,
     pub(crate) power_states: &'a PowerStates,
+    /// Optional per-pass coarse 8x8 tile enemy presence grid for O(1) friendly-tile skips.
+    pub(crate) spatial_tiles: Option<&'a SpatialEnemyTileGrid>,
 }
 
 impl<'a> ScanWorld<'a> {
@@ -1619,6 +1633,40 @@ pub(crate) fn greatest_threat(
     fire_world: Option<ScanWorld<'_>>,
     scan_coord: Option<[i32; 3]>,
 ) -> ThreatScanOutcome {
+    greatest_threat_with_trainer(
+        entities,
+        occupancy,
+        rules,
+        interner,
+        attacker,
+        attacker_obj,
+        fog,
+        terrain,
+        require_playfield_membership,
+        zone_grid,
+        los,
+        fire_world,
+        scan_coord,
+        None,
+    )
+}
+
+pub(crate) fn greatest_threat_with_trainer(
+    entities: &EntityStore,
+    occupancy: &OccupancyGrid,
+    rules: &RuleSet,
+    interner: &StringInterner,
+    attacker: &AttackerSnapshot,
+    attacker_obj: &ObjectType,
+    fog: Option<&FogState>,
+    terrain: Option<&ResolvedTerrainGrid>,
+    require_playfield_membership: bool,
+    zone_grid: Option<&ZoneGrid>,
+    los: crate::sim::combat::line_of_fire::LineOfFireInputs<'_>,
+    fire_world: Option<ScanWorld<'_>>,
+    scan_coord: Option<[i32; 3]>,
+    debug_tools: Option<&crate::sim::world::gated::DebugTools>,
+) -> ThreatScanOutcome {
     // The scan runs on a live scanner: its one caller,
     // `combat_targeting::greatest_threat_for_entity`, resolves it first.
     let Some(scanner) = entities.get(attacker.stable_id) else {
@@ -1873,6 +1921,15 @@ pub(crate) fn greatest_threat(
             rules,
             interner,
         ),
+        ignore_minimum_range: fire_world.is_some_and(|world| {
+            super::in_range::trainer_ignores_minimum_range(
+                world.session,
+                debug_tools,
+                world.houses,
+                interner,
+                scanner,
+            )
+        }),
         area_threat_range,
     };
     let mut state = ScanState::default();
@@ -2038,6 +2095,7 @@ pub(crate) fn greatest_threat(
                           state: &mut ScanState,
                           best: &mut Option<u64>,
                           best_score: &mut f64,
+                          valid_evaluated: &mut u32,
                           collected: &mut Option<Vec<DistributedFireCandidate>>,
                           wall: &mut Option<((i16, i16), i32)>| {
         if let Some((width, height)) = size_diamond
@@ -2052,6 +2110,7 @@ pub(crate) fn greatest_threat(
             && let Some(score) = evaluate_candidate(&ctx, state, walk, candidate)
                 .filter(|_| ctx.house_gates_admit(state, candidate))
         {
+            *valid_evaluated = valid_evaluated.saturating_add(1);
             //6F94A7/6F9654/6F9839/6F99ED: ring append points. Flat
             //6F9B6E..6F9DA1 deliberately has no corresponding collection.
             if let Some(entries) = collected {
@@ -2081,6 +2140,7 @@ pub(crate) fn greatest_threat(
                               state: &mut ScanState,
                               best: &mut Option<u64>,
                               best_score: &mut f64,
+                              valid_evaluated: &mut u32,
                               collected: &mut Option<Vec<DistributedFireCandidate>>| {
         let coord = (rx as i16, ry as i16);
         if let Some((width, height)) = size_diamond
@@ -2094,6 +2154,7 @@ pub(crate) fn greatest_threat(
             && let Some(score) = evaluate_candidate(&ctx, state, walk, candidate)
                 .filter(|_| ctx.house_gates_admit(state, candidate))
         {
+            *valid_evaluated = valid_evaluated.saturating_add(1);
             if let Some(entries) = collected {
                 entries.push(DistributedFireCandidate {
                     target: Some(super::TargetKind::Entity(candidate_id)),
@@ -2115,7 +2176,58 @@ pub(crate) fn greatest_threat(
     // worse-placed distant one.
     let early_return =
         !(ctx.rules.phobos() && ctx.rules.general.disable_overoptimization_in_targeting);
+    let high_density_ring_cap = early_return
+        && entities.len() >= HIGH_DENSITY_RING_EARLY_EXIT_ENTITIES
+        && collected.is_none()
+        && order == super::ThreatOrder::Greatest
+        && !can_destroy_walls;
+    let spatial_tile_filter = if ctx.offers_first_non_ally() && !can_destroy_walls {
+        ctx.fire_world
+            .and_then(|world| world.spatial_tiles)
+            .map(|grid| (grid, grid.hostile_mask(|o| ctx.is_ally_owner(&mut state, o))))
+    } else {
+        None
+    };
+    // Exact O(1) whole-radius bailout: when no 8x8 tile overlapping the scan's
+    // maximum ring box contains any non-allied ground entity, no ring cell can
+    // possibly yield a candidate.
+    if let Some((tile_grid, hostile_mask)) = spatial_tile_filter {
+        let max_r = rings - 1;
+        if max_r >= 0
+            && !tile_grid.any_hostile_in_cell_box(
+                cx - max_r,
+                cy - max_r,
+                cx + max_r,
+                cy + max_r,
+                hostile_mask,
+            )
+        {
+            return result(best, collected, state);
+        }
+    }
+    let mut valid_evaluated: u32 = 0;
+    let mut first_hit_ring: Option<i32> = None;
     for ring in 0..rings {
+        if let Some((tile_grid, hostile_mask)) = spatial_tile_filter
+            && !tile_grid.any_hostile_in_cell_box(
+                cx - ring,
+                cy - ring,
+                cx + ring,
+                cy + ring,
+                hostile_mask,
+            )
+        {
+            if early_return && best.is_some() && is_early_return_ring(ring, radius) {
+                return result(best, collected, state);
+            }
+            if high_density_ring_cap && best.is_some() {
+                let hit_ring = *first_hit_ring.get_or_insert(ring);
+                if valid_evaluated >= HIGH_DENSITY_RING_MAX_VALID || ring > hit_ring {
+                    return result(best, collected, state);
+                }
+            }
+            continue;
+        }
         if ring >= 1
             && let Some(interior) = interior_cells
             && let Some((side, shift, filled)) = dense_filled
@@ -2137,6 +2249,9 @@ pub(crate) fn greatest_threat(
                     let col_base = rx << shift;
                     let sn = col_base | y_n_usize;
                     if filled[sn >> 6] & (1u64 << (sn & 63)) != 0
+                        && spatial_tile_filter.is_none_or(|(grid, mask)| {
+                            grid.tile_bits(rx as u16, y_n) & mask != 0
+                        })
                         && let Some(occ) = ctx.cells.get_dense_slot(sn)
                     {
                         visit_occupied(
@@ -2146,11 +2261,15 @@ pub(crate) fn greatest_threat(
                             &mut state,
                             &mut best,
                             &mut best_score,
+                            &mut valid_evaluated,
                             &mut collected,
                         );
                     }
                     let ss = col_base | y_s_usize;
                     if filled[ss >> 6] & (1u64 << (ss & 63)) != 0
+                        && spatial_tile_filter.is_none_or(|(grid, mask)| {
+                            grid.tile_bits(rx as u16, y_s) & mask != 0
+                        })
                         && let Some(occ) = ctx.cells.get_dense_slot(ss)
                     {
                         visit_occupied(
@@ -2160,6 +2279,7 @@ pub(crate) fn greatest_threat(
                             &mut state,
                             &mut best,
                             &mut best_score,
+                            &mut valid_evaluated,
                             &mut collected,
                         );
                     }
@@ -2171,6 +2291,7 @@ pub(crate) fn greatest_threat(
                         &mut state,
                         &mut best,
                         &mut best_score,
+                        &mut valid_evaluated,
                         &mut collected,
                         &mut wall,
                     );
@@ -2179,6 +2300,7 @@ pub(crate) fn greatest_threat(
                         &mut state,
                         &mut best,
                         &mut best_score,
+                        &mut valid_evaluated,
                         &mut collected,
                         &mut wall,
                     );
@@ -2208,6 +2330,9 @@ pub(crate) fn greatest_threat(
                             let y = (rel_word << 6) | bit;
                             let bit_mask = 1u64 << bit;
                             if ww & bit_mask != 0
+                                && spatial_tile_filter.is_none_or(|(grid, mask)| {
+                                    grid.tile_bits(x_w, y as u16) & mask != 0
+                                })
                                 && let Some(occ) = ctx.cells.get_dense_slot(w_base | y)
                             {
                                 visit_occupied(
@@ -2217,10 +2342,14 @@ pub(crate) fn greatest_threat(
                                     &mut state,
                                     &mut best,
                                     &mut best_score,
+                                    &mut valid_evaluated,
                                     &mut collected,
                                 );
                             }
                             if we & bit_mask != 0
+                                && spatial_tile_filter.is_none_or(|(grid, mask)| {
+                                    grid.tile_bits(x_e, y as u16) & mask != 0
+                                })
                                 && let Some(occ) = ctx.cells.get_dense_slot(e_base | y)
                             {
                                 visit_occupied(
@@ -2230,6 +2359,7 @@ pub(crate) fn greatest_threat(
                                     &mut state,
                                     &mut best,
                                     &mut best_score,
+                                    &mut valid_evaluated,
                                     &mut collected,
                                 );
                             }
@@ -2243,6 +2373,7 @@ pub(crate) fn greatest_threat(
                             &mut state,
                             &mut best,
                             &mut best_score,
+                            &mut valid_evaluated,
                             &mut collected,
                             &mut wall,
                         );
@@ -2251,6 +2382,7 @@ pub(crate) fn greatest_threat(
                             &mut state,
                             &mut best,
                             &mut best_score,
+                            &mut valid_evaluated,
                             &mut collected,
                             &mut wall,
                         );
@@ -2267,6 +2399,7 @@ pub(crate) fn greatest_threat(
                     &mut state,
                     &mut best,
                     &mut best_score,
+                    &mut valid_evaluated,
                     &mut collected,
                     &mut wall,
                 );
@@ -2274,6 +2407,12 @@ pub(crate) fn greatest_threat(
         }
         if early_return && best.is_some() && is_early_return_ring(ring, radius) {
             return result(best, collected, state);
+        }
+        if high_density_ring_cap && valid_evaluated > 0 {
+            let hit_ring = *first_hit_ring.get_or_insert(ring);
+            if valid_evaluated >= HIGH_DENSITY_RING_MAX_VALID || ring > hit_ring {
+                return result(best, collected, state);
+            }
         }
         // `0x006F9B1B..0x006F9B6B`: otherwise a wall found by this ring wins,
         // as its Cell, even over an object a later cell of the ring found.
@@ -3172,6 +3311,27 @@ fn global_list_scan(
     walk.zone = zone;
     // `MOV EBP,[ESP+0x74] @ 0x006F9C76`, `PUSH EBP @ 0x006F9D64`.
     walk.reference = ThreatReference::Coords(ctx.scan_coord);
+    // IronSandbox high-density spatial fast path for Mission::Hunt (flat scan):
+    // In dense 128+ entity battles, evaluating every enemy on the map for every
+    // hunting unit is O(N^2). Because flat scans score distance in leptons with
+    // negative `target_distance`, the highest-scoring candidate in a dense clash
+    // lies in the nearest occupied hostile rings. Walk OccupancyGrid's dense
+    // bitset outward first in deterministic ring order; only fall back to the
+    // full global entity walk when no nearby valid target exists.
+    if ctx.entities.len() >= SPATIAL_HUNT_ENTITY_THRESHOLD
+        && order == super::ThreatOrder::Greatest
+        && ctx.coefficients.target_distance <= 0.0
+        && ctx.offers_first_non_ally()
+        && !ctx.attacker.scan_mission.only_target_house_enemy()
+        && ctx.mask & 0x4000 == 0
+        && let Some((local_id, local_score)) =
+            spatial::local_spatial_hunt_scan(ctx, state, walk, zone)
+    {
+        if keeps_score(order, local_score, best_score) {
+            best = Some(local_id);
+        }
+        return best;
+    }
     // VERA-only: the gates before Evaluate_Candidate ask only an object's id
     // and owner, so they run on the store's columns and the walk loads the
     // records of only the objects they pass: the same objects, in the same
@@ -4121,7 +4281,7 @@ fn evaluate_candidate(
                         (ctx.rules, ctx.interner),
                         &mut memo,
                     )?;
-                    super::in_range::compute_range_target(
+                    super::in_range::compute_range_target_with_min_range(
                         ctx.scanner,
                         src,
                         target,
@@ -4132,15 +4292,17 @@ fn evaluate_candidate(
                         &ctx.los,
                         Some(ctx.entities),
                         &mut memo,
+                        ctx.ignore_minimum_range,
                     )
                 }
-                None => super::in_range::mapless_in_range(
+                None => super::in_range::mapless_in_range_with_min_range(
                     ctx.scanner,
                     super::in_range::MaplessTarget::Techno(candidate),
                     selected.weapon,
                     ctx.rules,
                     ctx.interner,
                     Some(ctx.entities),
+                    ctx.ignore_minimum_range,
                 ),
             },
             _ => unarmed_range_ok(),

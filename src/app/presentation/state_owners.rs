@@ -1,3 +1,4 @@
+// Modified for IronSandbox (2026-12-17) — GPLv3-only
 //! Closed sub-owners composed inside [`super::state::MatchPresentationState`].
 //!
 //! Every struct here keeps all fields private so `MatchPresentationState` has
@@ -499,6 +500,10 @@ impl HouseColorPresentation {
 
     pub fn house_color_map(&self) -> &HouseColorMap {
         &self.house_color_map
+    }
+
+    pub fn house_color_map_mut(&mut self) -> &mut HouseColorMap {
+        &mut self.house_color_map
     }
 
     pub fn house_roster(&self) -> &HouseRoster {

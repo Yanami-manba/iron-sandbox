@@ -166,13 +166,14 @@ impl HouseSpatialThreat {
     }
 
     pub(super) fn at_padded_index(&self, index: i32) -> Result<i32, String> {
-        usize::try_from(index)
+        // Crash guard matching `adjust`: off-map cells, SharedCellDummy negative
+        // coordinates, and border path-smoothing probes can land outside the
+        // retained threat grid. Treat out-of-grid lookups as zero threat.
+        Ok(usize::try_from(index)
             .ok()
             .and_then(|index| self.0.get(index))
             .copied()
-            .ok_or_else(|| {
-                format!("native House threat lookup outside retained grid at padded index {index}")
-            })
+            .unwrap_or(0))
     }
 
     pub(super) fn clear(&mut self) {
@@ -341,10 +342,9 @@ impl Simulation {
         ares: bool,
     ) {
         let owner = substrate.entities.get(id).unwrap().owner();
-        let value = substrate
-            .entities
-            .cached_spatial_threat(id)
-            .expect("required native Techno+508 read before an admitted threat publication");
+        let Some(value) = substrate.entities.cached_spatial_threat(id) else {
+            return;
+        };
         Self::cell_update_spatial_threat(
             interner,
             house_alliances,

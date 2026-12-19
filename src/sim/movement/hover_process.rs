@@ -1,3 +1,4 @@
+// Modified for IronSandbox (2026-12-17) — GPLv3-only
 //! `HoverLocomotionClass` methods that move the Foot: Process (0x00514310)
 //! with SpeedUpdate (0x00515ED0), the path/arrival continuation
 //! (0x005164D0), ProcessMovement (0x00514F70) and the path trim
@@ -390,18 +391,21 @@ fn hover_foot_speed(
     entities: &EntityStore,
     interner: &StringInterner,
     houses: &Houses,
+    debug_tools: &crate::sim::world::gated::DebugTools,
+    frame: u32,
     id: u64,
     rules: &RuleSet,
 ) -> i32 {
     let Some(entity) = entities.get(id) else {
         return 0;
     };
-    super::super::foot_speed::owner_current_speed(
+    let speed = super::super::foot_speed::owner_current_speed(
         entity,
         interner.object_type(entity.type_ref(), rules),
         rules.general.veteran_speed,
         houses,
-    )
+    );
+    super::super::foot_speed::apply_trainer_refit_speed(speed, Some(debug_tools), id, frame)
 }
 
 impl Simulation {
@@ -487,6 +491,8 @@ impl Simulation {
                 &self.substrate.entities,
                 &self.interner,
                 &self.houses,
+                &self.debug_tools,
+                frame,
                 id,
                 rules,
             ))
@@ -514,6 +520,8 @@ impl Simulation {
                     &self.substrate.entities,
                     &self.interner,
                     &self.houses,
+                    &self.debug_tools,
+                    frame,
                     id,
                     rules,
                 ))
@@ -523,7 +531,16 @@ impl Simulation {
         let Some(location) = hover_location(&self.substrate.entities, id) else {
             return Ok(false);
         };
-        let head = null_coord(self::hover(&self.substrate.entities, id).and_then(HoverRuntime::head));
+        // Never step horizontally with residual velocity against a phantom `(0, 0)` head
+        // when pathfinding failed to acquire a head: zero horizontal speeds, keep the legal
+        // destination for re-pathing, and proceed to the altitude tail (`Ok(true)`).
+        let Some(head) = self::hover(&self.substrate.entities, id).and_then(HoverRuntime::head)
+        else {
+            if let Some(hover) = self.substrate.hover_mut(id) {
+                hover.zero_speeds();
+            }
+            return Ok(true);
+        };
         let reach = native_xy_distance(
             location.x.wrapping_sub(head.x),
             location.y.wrapping_sub(head.y),
@@ -536,7 +553,58 @@ impl Simulation {
             }
         }
         if speed > 0 {
-            let refusal = if rules.blocks_hover_slide_into_impassable() {
+            let explicit_exit_intent = self.substrate.entities.get(id).is_some_and(|e| {
+                e.is_mission_only()
+                    || e.mission.effective().raw() == 4
+                    || self.team_script_vm.member_team_is_moving_outside_playfield(
+                        self.playfield_bounds(),
+                        &self.session,
+                        self.map.resolved_terrain.as_ref(),
+                        id,
+                    )
+                    || (e.archive_target().is_some()
+                        && self
+                            .interner
+                            .object_type(e.type_ref(), rules)
+                            .is_some_and(|o| o.passengers > 0))
+            });
+            let leaving_map = explicit_exit_intent
+                && crate::sim::movement::per_cell::foot_is_leaving_map(
+                    self.playfield_bounds(),
+                    &self.substrate.entities,
+                    &self.substrate.voxel_anims,
+                    &self.interner,
+                    &self.terrain_objects,
+                    &self.session,
+                    &*self.team_script_vm,
+                    self.map.resolved_terrain.as_ref(),
+                    id,
+                    rules,
+                )
+                && self.substrate.entities.get(id).is_some_and(|e| {
+                    e.navigation.nav_com().is_some_and(|dest| {
+                        let cells = self
+                            .map
+                            .resolved_terrain
+                            .as_ref()
+                            .map(crate::map::resolved_terrain::NativeCellQuery::canonical);
+                        crate::sim::movement::ground_pose::target_get_coords(
+                            dest.into(),
+                            &self.substrate.entities,
+                            &self.substrate.voxel_anims,
+                            &self.terrain_objects,
+                            cells.as_ref(),
+                        )
+                        .is_some_and(|coord| {
+                            !crate::sim::cell_rect::cell_is_in_playfield_leptons(
+                                (coord.x, coord.y, coord.z),
+                                self.playfield_bounds(),
+                                self.map.resolved_terrain.as_ref(),
+                            )
+                        })
+                    })
+                });
+            let refusal = if rules.blocks_hover_slide_into_impassable() && !leaving_map {
                 Self::hover_slide_refusal(
                     self.playfield_bounds(),
                     self.object_placement_scope_depth(),
@@ -580,6 +648,7 @@ impl Simulation {
                 start.z,
                 speed,
                 refusal.map(|refusal| refusal.kept),
+                leaving_map,
                 rules,
                 registry,
             );
@@ -951,6 +1020,7 @@ fn hover_step(
     z: i32,
     speed: i32,
     refused: Option<DriveCoord>,
+    leaving_map: bool,
     rules: &RuleSet,
     registry: Option<&OverlayTypeRegistry>,
 ) {
@@ -958,6 +1028,46 @@ fn hover_step(
     let Some(location) = hover_location(&substrate.entities, id) else {
         return;
     };
+    let Some(facing) =
+        self::hover(&substrate.entities, id).map(|hover| hover.facing_current(frame))
+    else {
+        return;
+    };
+    let [x, y] =
+        crate::util::native_trig::facing_step_world_xy([location.x, location.y], facing, speed);
+    let next = DriveCoord { x, y, z };
+    //Fix Original Gameplay Bugs: a refused cell keeps the Foot in its own,
+    //stepped there as within it (Simulation::hover_slide_refusal).
+    let next = refused.unwrap_or(next);
+    let cur_cell = coord_cell(location);
+    let next_cell = coord_cell(next);
+    // Guard against stepping an in-playfield Hover unit across the playfield border
+    // (independent of the slide-refusal rule switch) BEFORE releasing cell occupation.
+    // Legal map-entry/exit mission reinforcements (`is_mission_only`) and units explicitly
+    // leaving the map (`leaving_map`, e.g. `TransportsReturnOnUnload=yes` hover transports
+    // heading to an off-map destination) are exempt so `per_cell_process` can `UnInit` them.
+    if next_cell != cur_cell
+        && !leaving_map
+        && !substrate
+            .entities
+            .get(id)
+            .is_some_and(crate::sim::game_entity::GameEntity::is_mission_only)
+        && crate::sim::cell_rect::cell_is_in_playfield_height_aware(
+            (i32::from(cur_cell.0), i32::from(cur_cell.1)),
+            playfield_bounds,
+            resolved_terrain.as_ref(),
+        )
+        && !crate::sim::cell_rect::cell_is_in_playfield_height_aware(
+            (i32::from(next_cell.0), i32::from(next_cell.1)),
+            playfield_bounds,
+            resolved_terrain.as_ref(),
+        )
+    {
+        if let Some(hover) = substrate.hover_mut(id) {
+            hover.zero_speeds();
+        }
+        return;
+    }
     //514775..5147DF: the first moving frame releases the Location's
     //claim; +6B6 then keeps AddContent from marking until arrival.
     let release = substrate
@@ -982,18 +1092,7 @@ fn hover_step(
             entity.navigation.path_runtime_mut().clear_blockage();
         }
     }
-    let Some(facing) =
-        self::hover(&substrate.entities, id).map(|hover| hover.facing_current(frame))
-    else {
-        return;
-    };
-    let [x, y] =
-        crate::util::native_trig::facing_step_world_xy([location.x, location.y], facing, speed);
-    let next = DriveCoord { x, y, z };
-    //Fix Original Gameplay Bugs: a refused cell keeps the Foot in its own,
-    //stepped there as within it (Simulation::hover_slide_refusal).
-    let next = refused.unwrap_or(next);
-    if coord_cell(next) == coord_cell(location) {
+    if next_cell == cur_cell {
         //5149F7..514A1E: SetCoords and SetZ with +74 cleared, so without
         //a Mark; VERA's SetCoords never marks.
         super::super::ground_pose::foot_set_location(
@@ -2654,6 +2753,7 @@ mod tests {
             9 * 104,
             256,
             None,
+            false,
             &rules,
             None,
         );

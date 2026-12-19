@@ -351,6 +351,7 @@ impl Probe {
                 viewer: None,
                 fog: None,
                 fog_of_war: false,
+                house_colors: None,
             },
             &mut bodies,
         );
@@ -1214,6 +1215,7 @@ fn assert_retail_cell_body_then_shadow(packet: &Value) {
                 viewer: None,
                 fog: None,
                 fog_of_war: false,
+                house_colors: None,
             },
             &mut bodies,
         );

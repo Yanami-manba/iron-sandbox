@@ -202,7 +202,7 @@ fn write_map_text(
     let mut frames = vec![0u8; side * side];
     for overlay in &map.overlays {
         let (rx, ry) = (usize::from(overlay.rx), usize::from(overlay.ry));
-        if rx < side && ry < side {
+        if rx < side && ry < side && overlay.overlay_id != NO_OVERLAY {
             ids[ry * side + rx] = overlay.overlay_id;
             frames[ry * side + rx] = overlay.frame;
         }

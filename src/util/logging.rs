@@ -34,6 +34,29 @@ static EXCEPTION_DUMP_ACTIVE: AtomicBool = AtomicBool::new(false);
 /// at it.
 static LOG_FILE: OnceLock<PathBuf> = OnceLock::new();
 
+/// Directory holding the active `logs/ra2.log` inside IronSandbox's own data directory.
+/// Falls back to `<platform_dir>/logs`, or `<current_dir>/logs` in unit tests when the file
+/// logger was not initialized. Returns `None` in non-test builds if no writable data/log dir is known.
+pub fn live_log_dir() -> Option<PathBuf> {
+    if let Some(dir) = LOG_FILE
+        .get()
+        .and_then(|path| path.parent().map(Path::to_path_buf))
+    {
+        return Some(dir);
+    }
+    if let Some(dir) = crate::util::platform_dir::get() {
+        return Some(dir.join("logs"));
+    }
+    #[cfg(test)]
+    {
+        return std::env::current_dir().ok().map(|dir| dir.join("logs"));
+    }
+    #[cfg(not(test))]
+    {
+        None
+    }
+}
+
 #[cfg(feature = "telemetry")]
 #[path = "logging_telemetry.rs"]
 mod telemetry;
@@ -45,14 +68,21 @@ pub use telemetry::{enable_telemetry_capture, ring};
 /// Honors `RUST_LOG` and defaults to `info` when the variable is unset.
 /// Returns the resolved log file path on success.
 pub fn init_file_logger(name: &str) -> io::Result<PathBuf> {
-    // A platform that hands the engine a data directory (Android) keeps its
-    // logs there; desktop launches keep the working-directory convention.
+    // Keep logs inside the platform data directory (Android) or the verified
+    // writable settings directory (desktop), guaranteeing zero writes into
+    // retail game/Mod folders or arbitrary caller working directories.
     let mut log_dir = match crate::util::platform_dir::get() {
-        Some(dir) => dir.to_path_buf(),
-        None => std::env::current_dir()?,
+        Some(dir) => dir.join("logs"),
+        None => crate::util::config::active_settings_dir_for_runtime().join("logs"),
     };
-    log_dir.push("logs");
-    fs::create_dir_all(&log_dir)?;
+    if let Err(primary_err) = fs::create_dir_all(&log_dir) {
+        let fallback = crate::util::config::active_settings_dir_for_runtime().join("logs");
+        if fallback != log_dir && fs::create_dir_all(&fallback).is_ok() {
+            log_dir = fallback;
+        } else {
+            return Err(primary_err);
+        }
+    }
 
     // `ra2.log` is the live file, like Forge's `latest.log`: every reader in
     // the game, the docs and the tooling follows this one path. Slice the
@@ -620,7 +650,15 @@ fn write_exception_dump(
         options.share_mode(0).attributes(0x80);
     }
 
-    let mut file = options.open("except.txt")?;
+    let dump_dir = LOG_FILE
+        .get()
+        .and_then(|p| p.parent())
+        .and_then(|logs_dir| logs_dir.parent())
+        .filter(|dir| !crate::util::config::is_self_or_ancestor_game_or_mod_dir(dir))
+        .map(Path::to_path_buf)
+        .unwrap_or_else(crate::util::config::active_settings_dir_for_runtime);
+    let _ = fs::create_dir_all(&dump_dir);
+    let mut file = options.open(dump_dir.join("except.txt"))?;
     file.write_all(report.as_bytes())?;
     file.flush()
 }

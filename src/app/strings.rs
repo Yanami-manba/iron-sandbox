@@ -1,3 +1,4 @@
+// Modified for IronSandbox (2026-12-17) — GPLv3-only
 //! The game's string table in the language in use, with one owner: every
 //! label a page, the match or a capture draws reads through [`Strings`].
 //! Startup loads the table with the archives (`app::initialize`), a world
@@ -11,6 +12,29 @@ use std::path::Path;
 
 use crate::assets::csf_file::CsfFile;
 use crate::i18n::LanguageFileWatch;
+
+/// Bilingual non-affiliation notice appended to fatal crash and startup error
+/// dialogs.
+pub const FATAL_ISOLATION_NOTICE_BILINGUAL: &str = "\
+【非官方分支说明 / Unofficial Fork Notice】\n\
+本项目并非原版 gamemd.exe / Syringe，与 VERA20K 官方、EA 及 Speeder & Mentalmeisters (https://mentalomega.com) 等模组制作组均无隶属或背书关系。\n\
+请勿将通过本项目游玩《心灵终结》或其他模组遇到的 Bug 提交给 MO 制作组或 VERA20K 上游。\n\
+This project is NOT gamemd.exe/Syringe and is NOT affiliated with or endorsed by VERA20K, EA, or Speeder & Mentalmeisters (https://mentalomega.com).\n\
+Please do not report bugs encountered while playing Mental Omega or any mod via IronSandbox to the MO team or VERA20K upstream.\n\
+问题反馈 / Report issues at: https://github.com/Yanami-manba/iron-sandbox/issues";
+
+pub fn with_fatal_isolation_notice(message: &str) -> String {
+    let clean = if message.contains('\0') {
+        std::borrow::Cow::Owned(message.replace('\0', " "))
+    } else {
+        std::borrow::Cow::Borrowed(message)
+    };
+    if clean.contains(FATAL_ISOLATION_NOTICE_BILINGUAL) {
+        clean.into_owned()
+    } else {
+        format!("{clean}\n\n{FATAL_ISOLATION_NOTICE_BILINGUAL}")
+    }
+}
 
 /// The loaded string table and the watch over the language files that
 /// String Keys reloads.

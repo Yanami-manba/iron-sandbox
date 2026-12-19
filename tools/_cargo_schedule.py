@@ -50,7 +50,12 @@ def game_build(options: list[str]) -> bool:
             return False
         if not sep:
             value = next(args, '')
-        if value != ('fast' if name == '--profile' else 'vera20k'):
+        expected = (
+            'fast' if name == '--profile'
+            else 'IronSandbox' if name == '--bin'
+            else 'vera20k'
+        )
+        if value != expected:
             return False
         binary |= name == '--bin'
     return binary
@@ -117,7 +122,10 @@ def _admit(held: ExitStack, store: Path, target: Path, policy: CachePolicy, dead
 
     warm = (target / profile / '.fingerprint').is_dir()
     if profile == 'fast':
-        warm = warm and (target / profile / 'vera20k').is_file()
+        warm = warm and (
+            (target / profile / 'IronSandbox').is_file()
+            or (target / profile / 'IronSandbox.exe').is_file()
+        )
     jobs = None
     if occupied:
         # Seeding reads another cache. A joining build must already have its own.

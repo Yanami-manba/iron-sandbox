@@ -989,6 +989,8 @@ struct PresentedSystems {
     running: bool,
     /// The systems a frame's walk visits, lent by [`ParticleSystemStore::take_presented_walk`].
     walk: Vec<u64>,
+    /// Deterministic ticket counter for high-load decorative particle throttling.
+    decorative_throttle_counter: u32,
 }
 
 impl Default for PresentedSystems {
@@ -1003,6 +1005,7 @@ impl Default for PresentedSystems {
             names: BTreeSet::new(),
             running: false,
             walk: Vec::new(),
+            decorative_throttle_counter: 0,
         }
     }
 }
@@ -1254,6 +1257,13 @@ impl ParticleSystemStore {
     /// ([`crate::sim::particles::spawn::begin_presenting_particles`]).
     pub(crate) fn presenting(&self) -> bool {
         self.presented.running
+    }
+
+    /// Next deterministic ticket for high-load decorative particle throttling.
+    pub(crate) fn next_decorative_throttle_ticket(&mut self) -> u32 {
+        let ticket = self.presented.decorative_throttle_counter;
+        self.presented.decorative_throttle_counter = ticket.wrapping_add(1);
+        ticket
     }
 
     /// Start or end a run of presentation particles, answering whether one

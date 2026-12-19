@@ -281,10 +281,19 @@ impl SavedTerrainTemplate {
     ) -> Result<ResolvedTerrainGrid, SavedTerrainError> {
         self.validate()?;
         let damaged_radar_metadata = vec![None; self.cells.len()];
+        let water_land = crate::rules::terrain_rules::LandType::Water.as_index();
+        let water_cell_count = self
+            .cells
+            .iter()
+            .filter(|cell| cell.land_type == water_land)
+            .count() as u32;
         Ok(ResolvedTerrainGrid {
             width: self.width,
             height: self.height,
             level_span: LevelSpan::of_terrain(&self.cells),
+            water_cell_count,
+            #[cfg(any(test, feature = "test-support"))]
+            water_count_unknown: false,
             cells: super::terrain_cells::TerrainCells::new(self.cells),
             land_speed_costs: land_speed_cost_profiles(None),
             overlay_passability: Default::default(),
@@ -292,6 +301,7 @@ impl SavedTerrainTemplate {
             shared_cell_dummy,
             mutation_epoch: 0,
             track_recalc_clean: super::TrackRecalcClean::default(),
+            rejected_recalc_warned: super::TrackRecalcClean::default(),
             zone_types_cleared_by_user_load: false,
             native_allocated: self.native_allocated.map(Into::into),
             radar_color_valid: self.radar_color_valid.into(),
@@ -390,6 +400,16 @@ impl ResolvedTerrainGrid {
                 || cell.overlay_blocks;
             cell.zone_type = zone_class::GROUND;
         }
+        let water_land = LandType::Water.as_index();
+        self.water_cell_count = self
+            .cells
+            .iter()
+            .filter(|cell| cell.land_type == water_land)
+            .count() as u32;
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            self.water_count_unknown = false;
+        }
         self.cells.refresh_hot();
         self.zone_types_cleared_by_user_load = true;
         Ok(())
@@ -461,6 +481,7 @@ impl ResolvedTerrainGrid {
             self.ice_catalog = None;
             self.bridge_recalc_catalog = None;
             self.track_recalc_clean.clear();
+        self.rejected_recalc_warned.clear();
             return;
         }
         self.native_tmp_draw_heights = load_native_tmp_draw_heights(theater, assets).into();
@@ -482,6 +503,7 @@ impl ResolvedTerrainGrid {
             _ => None,
         };
         self.track_recalc_clean.clear();
+        self.rejected_recalc_warned.clear();
     }
 
     /// Rebind a successfully adopted candidate to the retained process table.

@@ -400,10 +400,11 @@ mod tests {
         assert_eq!(dims(9, 0), (106, 106));
         assert_eq!(dims(30, 0), (193, 193));
         assert_eq!(dims(30, 3), (232, 232));
+        assert_eq!(dims(120, 3), (464, 464), "one hundred twenty players");
         assert_eq!(
-            dims(123, 3),
-            (464, 464),
-            "clamped to one hundred twenty players"
+            dims(245, 3),
+            dims(MAX_PLAYERS, 3),
+            "clamped to MAX_PLAYERS (240) players"
         );
     }
 

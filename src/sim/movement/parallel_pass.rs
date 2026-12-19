@@ -1,3 +1,4 @@
+// Modified for IronSandbox (2026-12-17) — GPLv3-only
 // Copyright (c) 2026 Halvor Nikolai Rusten and VERA20K contributors.
 // SPDX-License-Identifier: GPL-3.0-only
 // Additional GPLv3 Section 7 terms apply where applicable; see LEGAL.md.
@@ -1085,6 +1086,7 @@ fn compute_walk(
         view.rules.general.veteran_speed,
         view.houses,
     );
+    let refit_speed_pct = crate::sim::cheats::trainer_refit_speed_pct(view.debug_tools, id, frame);
     let step = super::walk_step::advance_pure(
         entity,
         adjusted_speed,
@@ -1094,6 +1096,7 @@ fn compute_walk(
         frame,
         view.resolved_terrain,
         view.path_grid,
+        refit_speed_pct,
     );
     if !step.same_cell {
         if entity.category() != EntityCategory::Infantry {
@@ -2387,6 +2390,12 @@ fn compute_track_fresh_accept(
     }
     let first_dir_after = dir_at(usize::from(consumed));
     let allow_cross_cell = !object.is_train && !(family == TrackFamily::Drive && straight);
+    let budget = super::foot_speed::apply_trainer_refit_speed(
+        speed.budget,
+        Some(view.debug_tools),
+        id,
+        view.session.binary_frame(),
+    );
     let Some(step) = step_track_same_cell(
         view,
         id,
@@ -2395,7 +2404,7 @@ fn compute_track_fresh_accept(
         family,
         progress,
         accepted_head,
-        super::path_batch::group_pace::limit(view.path_batch, id, speed.budget),
+        super::path_batch::group_pace::limit(view.path_batch, id, budget),
         first_dir_after,
         allow_cross_cell,
     ) else {
@@ -2494,6 +2503,12 @@ fn compute_active_track(
         .unwrap_or(DriveCoord { x: 0, y: 0, z: 0 });
     let allow_cross_cell = object.is_some_and(|obj| !obj.is_train)
         && !(family == TrackFamily::Drive && loco.drive_straight() == Some(true));
+    let budget = super::foot_speed::apply_trainer_refit_speed(
+        speed.budget,
+        Some(view.debug_tools),
+        id,
+        view.session.binary_frame(),
+    );
     let Some(step) = step_track_same_cell(
         view,
         id,
@@ -2502,7 +2517,7 @@ fn compute_active_track(
         family,
         progress,
         head,
-        super::path_batch::group_pace::limit(view.path_batch, id, speed.budget),
+        super::path_batch::group_pace::limit(view.path_batch, id, budget),
         first_dir,
         allow_cross_cell,
     ) else {

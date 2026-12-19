@@ -203,6 +203,10 @@ impl App {
         ))]
         crate::app::mobile_hud::cancel_aim_radar_touch();
         crate::app::input::chrome_input::cancel(&mut match_state.match_presentation);
+        if crate::app::sw_formation::take_shift_multi_placed() {
+            *match_state.input.skirmish_spawn_slot_mut() = None;
+        }
+        crate::app::sw_formation::cancel_all_drags_on_focus_loss();
         match_state.cheat_panel_mut().cancel_gesture();
         match_state.match_presentation.dialog_ui_mut().gui_mut().cancel_pointer();
         match_state.menus.reset_diplomacy_page();
@@ -2326,8 +2330,7 @@ impl App {
                 }
             }
             ScreenPage::InGameShell(_) | ScreenPage::Battlefield
-                if !state.match_state.paused()
-                    && !state.match_state.is_input_locked() =>
+                if !state.match_state.is_input_locked() =>
             {
                 let menu_open = state.match_state.menus.is_open();
                 let (input, panel) = state.match_state.input_and_cheat_panel_mut();
@@ -2339,6 +2342,9 @@ impl App {
                     menu_open,
                     lines,
                 ) {
+                    return;
+                }
+                if state.match_state.paused() {
                     return;
                 }
                 if crate::app::presentation::super_timers::wheel(
@@ -2502,6 +2508,10 @@ impl App {
         result: anyhow::Result<super::initialize::InitializationStep>,
     ) {
         match result {
+            Ok(super::initialize::InitializationStep::Aborted) => {
+                log::warn!("Startup aborted by user on Mental Omega isolation confirmation dialog");
+                event_loop.exit();
+            }
             Ok(super::initialize::InitializationStep::Pending(job)) => {
                 self.pending_initialization = Some(job);
                 event_loop.set_control_flow(ControlFlow::Poll);

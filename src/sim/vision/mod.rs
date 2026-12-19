@@ -172,20 +172,32 @@ pub(crate) fn conceal_area_centre(coord: [i32; 3]) -> (i16, i16) {
     )
 }
 
+/// Upper bound on `conceal_area_cells` radius covering the full diagonal of the
+/// largest `1024×1024` Extended map while preventing unbounded OOM or `i32`
+/// squared-radius wrap hangs from malformed Mod `[General] RevealTriggerRadius=`.
+const MAX_CONCEAL_RADIUS: i32 = 1_500;
+
 /// Original567F70 conceal geometry, distinct from RevealArea's spiral and
 /// sight-height geometry, around [`conceal_area_centre`].
 /// DX is the outer loop and the strict signed squared-radius test wraps32.
 /// Executed geometry/counter controls: trigger_conceal_area.json (Steam
 /// gamemd); no RNG, timer or detach in this traversal.
 pub(crate) fn conceal_area_cells(coord: [i32; 3], radius: i32) -> Vec<(u16, u16)> {
+    if radius < 0 {
+        return Vec::new();
+    }
+    let clamped = radius.min(MAX_CONCEAL_RADIUS);
     let (x, y) = conceal_area_centre(coord);
-    let lower = (-2i32).wrapping_sub(radius);
-    let upper = radius.wrapping_add(2);
-    let squared_radius = radius.wrapping_add(1).wrapping_mul(radius.wrapping_add(1));
+    let lower = (-2i32).wrapping_sub(clamped);
+    let upper = clamped.wrapping_add(2);
+    let squared_radius = i64::from(clamped + 1) * i64::from(clamped + 1);
     let mut cells = Vec::new();
     for dx in lower..upper {
+        let dx64 = i64::from(dx);
+        let dx_sq = dx64 * dx64;
         for dy in lower..upper {
-            if dx.wrapping_mul(dx).wrapping_add(dy.wrapping_mul(dy)) < squared_radius {
+            let dy64 = i64::from(dy);
+            if dx_sq + dy64 * dy64 < squared_radius {
                 cells.push((
                     x.wrapping_add(dx as i16) as u16,
                     y.wrapping_add(dy as i16) as u16,
@@ -1946,13 +1958,19 @@ impl FogState {
         radius: u16,
     ) -> impl Iterator<Item = (u16, u16)> + use<> {
         let radius = i32::from(radius);
+        let r2 = i64::from(radius) * i64::from(radius);
+        let (cx, cy) = (i32::from(center.0), i32::from(center.1));
         let (width, height) = (i32::from(self.width), i32::from(self.height));
-        (-radius..radius)
-            .flat_map(move |dy| (-radius..radius).map(move |dx| (dx, dy)))
-            .filter(move |&(dx, dy)| dx * dx + dy * dy < radius * radius)
-            .map(move |(dx, dy)| (i32::from(center.0) + dx, i32::from(center.1) + dy))
-            .filter(move |&(x, y)| (0..width).contains(&x) && (0..height).contains(&y))
-            .map(|(x, y)| (x as u16, y as u16))
+        let min_dy = (-radius).max(-cy);
+        let max_dy = radius.min(height - cy);
+        let min_dx = (-radius).max(-cx);
+        let max_dx = radius.min(width - cx);
+        (min_dy..max_dy)
+            .flat_map(move |dy| (min_dx..max_dx).map(move |dx| (dx, dy)))
+            .filter(move |&(dx, dy)| {
+                i64::from(dx) * i64::from(dx) + i64::from(dy) * i64::from(dy) < r2
+            })
+            .map(move |(dx, dy)| ((cx + dx) as u16, (cy + dy) as u16))
     }
 
     fn sensor_counter_mut(&mut self, house: InternedId, rx: u16, ry: u16) -> &mut i16 {

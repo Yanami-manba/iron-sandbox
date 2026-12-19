@@ -410,9 +410,16 @@ impl VoxelModelPlan {
                 failed = self.or(failed, e);
             }
         } else if indexed {
-            // Original arrays hold18 entries; larger counts address other native
-            // storage. Omit unsafe alias writes under the existing indexed policy.
-            let count = usize::try_from(input.turret_count).unwrap_or(0).min(18);
+            // Original arrays hold 18 entries; Ares Gunner.cpp lifts indexed
+            // multi-gunner turrets up to WEAPON_COUNT_LIMIT (e.g. 56 turrets).
+            let max_turrets = if crate::rules::ares_switch::ares_way() {
+                crate::rules::object_type::WEAPON_COUNT_LIMIT as usize
+            } else {
+                crate::rules::object_type::WEAPON_SLOT_COUNT
+            };
+            let count = usize::try_from(input.turret_count)
+                .unwrap_or(0)
+                .min(max_turrets);
             slots
                 .indexed
                 .resize_with(slots.indexed.len().max(count), ModelGunSlots::default);
@@ -534,7 +541,7 @@ impl VoxelModelPlan {
                 None => false,
             }
         }
-        slots.indexed.len() <= 18
+        slots.indexed.len() <= crate::rules::object_type::WEAPON_COUNT_LIMIT as usize
             && [&slots.main, &slots.auxiliary, &slots.barrel]
                 .into_iter()
                 .chain(

@@ -805,3 +805,120 @@ fn move_together_preserves_mixed_clicks_and_keeps_each_drawn_point() {
     assert_ne!(decode(&second[0]).group, group);
     assert_eq!(decode(&second[0]).group, decode(&second[1]).group);
 }
+
+#[test]
+fn passive_unselectable_target_marker_is_attackable_by_compatible_weapon_even_when_allied_with_neutral()
+{
+    let _ares = crate::rules::ares_switch::read_ares_way(true);
+    let rules = crate::rules::ruleset::RuleSet::from_ini(
+        &crate::sim::arena_fixture::clear_ground_ini(
+            "[ArmorTypes]\ntarget=0%\n\
+             [Warheads]\n0=MainWH\n1=BeaconWH\n\
+             [MainWH]\nVerses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%\n\
+             [BeaconWH]\nVerses=0%,0%,0%,0%,0%,0%,0%,0%,0%,0%,0%\nVersus.target=20%\n\
+             [Projectiles]\n0=InvisProj\n[InvisProj]\nInviso=yes\nAA=no\nAG=yes\n\
+             [ARTY_MAIN_GUN]\nDamage=100\nROF=80\nRange=12\nProjectile=InvisProj\nSpeed=100\nWarhead=MainWH\n\
+             [ARTY_MARKER_GUN]\nDamage=120\nROF=90\nRange=256\nProjectile=InvisProj\nSpeed=100\nWarhead=BeaconWH\n\
+             [VehicleTypes]\n0=ARTY_UNIT\n1=TANK_UNIT\n\
+             [BuildingTypes]\n0=BEACON_MARK\n\
+             [ARTY_UNIT]\nStrength=250\nSpeed=5\nPrimary=ARTY_MAIN_GUN\nSecondary=ARTY_MARKER_GUN\n\
+             [TANK_UNIT]\nStrength=350\nSpeed=6\nPrimary=ARTY_MAIN_GUN\n\
+             [BEACON_MARK]\nStrength=600\nFoundation=1x1\nArmor=target\nSelectable=no\nInsignificant=yes\nLegalTarget=yes\n",
+        ),
+    )
+    .expect("target marker rules");
+
+    let mut sim = Simulation::with_seed(0x5151);
+    sim.resolve_type_handles(&rules);
+    let player = sim.intern("Americans");
+    let neutral = sim.intern("Neutral");
+    let mut player_house =
+        crate::sim::house_state::HouseState::new(player, 0, None, true, 0, 10);
+    player_house.set_is_human_for_test(true);
+    sim.houses_mut_for_test().register(player_house);
+    let mut neutral_house =
+        crate::sim::house_state::HouseState::new(neutral, 1, None, false, 0, 10);
+    neutral_house.set_multiplay_passive_for_test(true);
+    sim.houses_mut_for_test().register(neutral_house);
+    sim.session_mut_for_test()
+        .set_game_mode(crate::sim::scenario_session::ScenarioGameMode::from_legacy_nonzero(true));
+    sim.session_mut_for_test()
+        .set_current_house_for_test(Some(player));
+
+    let terrain = crate::map::resolved_terrain::test_grid(24, 24, |rx, ry| {
+        crate::map::resolved_terrain::ResolvedTerrainCell {
+            speed_costs: crate::map::resolved_terrain::TEST_OPEN_SPEED_COSTS,
+            base_speed_costs: crate::map::resolved_terrain::TEST_OPEN_SPEED_COSTS,
+            ..crate::map::resolved_terrain::test_flat_cell(rx, ry)
+        }
+    });
+    sim.install_resolved_terrain_for_new_map(terrain);
+    crate::sim::arena_fixture::supply_native_map(&mut sim);
+
+    let arty = sim
+        .spawn_object("ARTY_UNIT", "Americans", 5, 10, 0, &rules)
+        .unwrap();
+    let tank = sim
+        .spawn_object("TANK_UNIT", "Americans", 6, 10, 0, &rules)
+        .unwrap();
+    let beacon = sim
+        .spawn_object("BEACON_MARK", "Neutral", 14, 10, 0, &rules)
+        .unwrap();
+
+    // Even when the campaign map allies the player with Neutral, the artillery
+    // unit whose secondary warhead has Versus.target=20% attacks the beacon
+    // without Ctrl, while ordinary tanks with Versus.target=0% do not, and
+    // clicking the beacon itself never selects it.
+    sim.house_alliances_mut_for_test()
+        .entry("AMERICANS".into())
+        .or_default()
+        .insert("NEUTRAL".into());
+
+    assert!(!sim.object_is_selectable(beacon, &rules));
+    assert_eq!(
+        action::attack_action(
+            &sim,
+            &rules,
+            arty,
+            &TargetKind::Entity(beacon),
+            false,
+            None,
+        ),
+        AttackAction::Attack
+    );
+    assert_ne!(
+        action::attack_action(
+            &sim,
+            &rules,
+            tank,
+            &TargetKind::Entity(beacon),
+            false,
+            None,
+        ),
+        AttackAction::Attack
+    );
+    let hover = HoverTargetKindWithId {
+        kind: HoverTargetKind::FriendlyStructure,
+        stable_id: beacon,
+    };
+    let cursor = crate::app::input::cursor::capability_cursor_for_hover(
+        &sim,
+        &[arty],
+        Some(arty),
+        &hover,
+        Some(&rules),
+        None,
+        OrderModifier::Normal,
+        false,
+        false,
+        &mut Default::default(),
+    );
+    assert!(
+        matches!(
+            cursor,
+            crate::app::types::CursorFeedbackKind::EnemyStructure
+                | crate::app::types::CursorFeedbackKind::EnemyUnit
+        ),
+        "expected attack cursor over passive beacon marker, got {cursor:?}"
+    );
+}

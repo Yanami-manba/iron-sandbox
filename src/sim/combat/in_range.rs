@@ -1,3 +1,4 @@
+// Modified for IronSandbox (2026-12-17) — GPLv3-only
 //! The fire-range gate: `TechnoClass::CanFireAt` 0x006F77B0 builds the world
 //! point a shot is measured FROM, `TechnoClass::InRange` 0x006F7220 decides
 //! whether the target sits inside the weapon's reach from there.
@@ -595,8 +596,13 @@ fn elevation_arm_leptons(drop: Option<(i32, i32)>, arm: ElevationArm) -> i64 {
 /// 0x006F737F–0x006F73E8. Native runs it BEFORE the arcing split, always in
 /// 3-D, and gates on `!= 0` rather than `> 0`; the strict `JL` at 0x006F73E8
 /// makes the boundary itself legal.
-fn minimum_range_blocks(weapon: &WeaponType, src: (i64, i64, i64), tgt: (i64, i64, i64)) -> bool {
-    if weapon.minimum_range_leptons == 0 {
+fn minimum_range_blocks(
+    weapon: &WeaponType,
+    src: (i64, i64, i64),
+    tgt: (i64, i64, i64),
+    ignore_minimum_range: bool,
+) -> bool {
+    if ignore_minimum_range || weapon.minimum_range_leptons == 0 {
         return false;
     }
     // 6F7386..6F73E4 and6F7594..6F75F2 use the same native approximate
@@ -606,6 +612,28 @@ fn minimum_range_blocks(weapon: &WeaponType, src: (i64, i64, i64), tgt: (i64, i6
         [src.0 as i32, src.1 as i32, src.2 as i32],
         [tgt.0 as i32, tgt.1 as i32, tgt.2 as i32],
     ) < weapon.minimum_range_leptons
+}
+
+/// Offline trainer `Side4HeavyDefenseRefit` zero-blind-spot helper: returns `true`
+/// when `attacker` is an eligible local-player heavy defense emplacement with the refit
+/// equipped, so `MinimumRange=` never blocks its shots. Strictly offline-gated.
+#[inline]
+pub(crate) fn trainer_ignores_minimum_range(
+    session: &crate::sim::scenario_session::ScenarioSession,
+    debug_tools: Option<&crate::sim::world::gated::DebugTools>,
+    houses: &crate::sim::houses::Houses,
+    interner: &StringInterner,
+    attacker: &GameEntity,
+) -> bool {
+    debug_tools.is_some_and(|dt| {
+        crate::sim::cheats::trainer_heavy_defense_ignores_min_range(
+            session,
+            dt,
+            houses,
+            attacker.owner(),
+            attacker.category(),
+        )
+    })
 }
 
 /// Full 3D range check. Returns true if `attacker` (firing from `src`) can
@@ -745,6 +773,22 @@ pub(crate) fn cell_target_in_range(
     los: &LineOfFireInputs<'_>,
     entities: Option<&crate::sim::entity_store::EntityStore>,
 ) -> Option<bool> {
+    cell_target_in_range_with_min_range(
+        attacker, target, weapon, rules, interner, terrain, los, entities, false,
+    )
+}
+
+pub(crate) fn cell_target_in_range_with_min_range(
+    attacker: &GameEntity,
+    target: NativeCellIdentity,
+    weapon: &WeaponType,
+    rules: &RuleSet,
+    interner: &StringInterner,
+    terrain: &ResolvedTerrainGrid,
+    los: &LineOfFireInputs<'_>,
+    entities: Option<&crate::sim::entity_store::EntityStore>,
+    ignore_minimum_range: bool,
+) -> Option<bool> {
     let cells = NativeCellQuery::canonical(terrain);
     let target = RangeTarget::Cell(target);
     let mut memo = RangeMemo::default();
@@ -756,8 +800,18 @@ pub(crate) fn cell_target_in_range(
         (rules, interner),
         &mut memo,
     )?;
-    Some(compute_range_target(
-        attacker, source, target, weapon, rules, interner, &cells, los, entities, &mut memo,
+    Some(compute_range_target_with_min_range(
+        attacker,
+        source,
+        target,
+        weapon,
+        rules,
+        interner,
+        &cells,
+        los,
+        entities,
+        &mut memo,
+        ignore_minimum_range,
     ))
 }
 
@@ -772,6 +826,24 @@ pub(crate) fn compute_range_target(
     los: &LineOfFireInputs<'_>,
     entities: Option<&crate::sim::entity_store::EntityStore>,
     memo: &mut RangeMemo,
+) -> bool {
+    compute_range_target_with_min_range(
+        attacker, src, target, weapon, rules, interner, cells, los, entities, memo, false,
+    )
+}
+
+pub(crate) fn compute_range_target_with_min_range(
+    attacker: &GameEntity,
+    src: (i64, i64, i64),
+    target: RangeTarget<'_>,
+    weapon: &WeaponType,
+    rules: &RuleSet,
+    interner: &StringInterner,
+    cells: &NativeCellQuery<'_>,
+    los: &LineOfFireInputs<'_>,
+    entities: Option<&crate::sim::entity_store::EntityStore>,
+    memo: &mut RangeMemo,
+    ignore_minimum_range: bool,
 ) -> bool {
     let weapon_range_lep = *memo
         .weapon_range
@@ -823,7 +895,7 @@ pub(crate) fn compute_range_target(
     };
 
     // MinimumRange, 0x006F737F–0x006F73E8, before the arcing split.
-    if minimum_range_blocks(weapon, src, (tx, ty, tz)) {
+    if minimum_range_blocks(weapon, src, (tx, ty, tz), ignore_minimum_range) {
         return false;
     }
 
@@ -1536,6 +1608,18 @@ pub fn mapless_in_range(
     interner: &StringInterner,
     entities: Option<&crate::sim::entity_store::EntityStore>,
 ) -> bool {
+    mapless_in_range_with_min_range(attacker, target, weapon, rules, interner, entities, false)
+}
+
+pub(crate) fn mapless_in_range_with_min_range(
+    attacker: &GameEntity,
+    target: MaplessTarget<'_>,
+    weapon: &WeaponType,
+    rules: &RuleSet,
+    interner: &StringInterner,
+    entities: Option<&crate::sim::entity_store::EntityStore>,
+    ignore_minimum_range: bool,
+) -> bool {
     if i64::from(weapon.range_leptons) == WEAPON_RANGE_ALWAYS_IN_RANGE_LEPTONS {
         return true;
     }
@@ -1560,7 +1644,7 @@ pub fn mapless_in_range(
         i64::from(source.z),
     );
     let target = (i64::from(point.x), i64::from(point.y), i64::from(point.z));
-    if minimum_range_blocks(weapon, src, target) {
+    if minimum_range_blocks(weapon, src, target, ignore_minimum_range) {
         return false;
     }
     let projectile = rules.weapon_projectile(weapon);
@@ -2436,5 +2520,174 @@ mod tests {
         };
         assert!(!in_range(200), "the building between them refuses the shot");
         assert!(in_range(300), "a shot at the building itself");
+    }
+
+    #[test]
+    fn side4_heavy_defense_refit_eliminates_minimum_range_blind_spot() {
+        use crate::sim::cheats::DebugSessionContext;
+        use crate::sim::combat::fire_error::FireError;
+        use crate::sim::combat::fire_error_world::FireSubject;
+        use crate::sim::house_state::HouseState;
+
+        let rules = RuleSet::from_ini(&IniFile::from_str(
+            "[Countries]\n0=Side4House\n1=Soviets\n\
+             [BuildingTypes]\n0=HVYDEF1\n1=HVYDEF2\n2=HVYDEF3\n\
+             [VehicleTypes]\n0=MTNK\n\
+             [Weapons]\n0=IonBeam\n\
+             [Warheads]\n0=IonWH\n\
+             [Projectiles]\n0=Invisible\n\
+             [HVYDEF1]\nStrength=600\nPrimary=IonBeam\nSight=8\n\
+             [HVYDEF2]\nStrength=600\nPrimary=IonBeam\nSight=8\n\
+             [HVYDEF3]\nStrength=600\nPrimary=IonBeam\nSight=8\n\
+             [MTNK]\nStrength=400\nPrimary=IonBeam\nSight=8\n\
+             [IonBeam]\nDamage=50\nROF=30\nRange=10\nMinimumRange=4\nProjectile=Invisible\nWarhead=IonWH\n\
+             [Invisible]\nInviso=yes\n\
+             [IonWH]\nVerses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%\n",
+        ))
+        .unwrap();
+
+        let mut sim = Simulation::new();
+        sim.resolve_type_handles(&rules);
+        let side4_h = sim.interner.intern("Side4House");
+        let soviets = sim.interner.intern("Soviets");
+        sim.houses
+            .register(HouseState::new(side4_h, 0, None, true, 0, 10));
+        sim.houses
+            .register(HouseState::new(soviets, 1, None, false, 1, 10));
+        sim.session.set_current_house_for_test(Some(side4_h));
+        sim.set_debug_session_context(DebugSessionContext::Offline);
+
+        let enemy = sim.spawn_object("MTNK", "Soviets", 12, 10, 0, &rules).unwrap();
+        let weapon = rules.weapon("IonBeam").unwrap();
+
+        for type_id in ["HVYDEF1", "HVYDEF2", "HVYDEF3"] {
+            let tower = sim
+                .spawn_object(type_id, "Side4House", 10, 10, 0, &rules)
+                .unwrap();
+            let attacker = sim.substrate.entities.get(tower).unwrap();
+            let target = sim.substrate.entities.get(enemy).unwrap();
+
+            // Without refit equipped: 2 cells < MinimumRange=4 blocks both mapless & FireSubject.
+            assert!(
+                !trainer_ignores_minimum_range(
+                    &sim.session,
+                    Some(&sim.debug_tools),
+                    &sim.houses,
+                    &sim.interner,
+                    attacker,
+                ),
+                "{type_id} without refit must respect MinimumRange"
+            );
+            assert!(!mapless_in_range_with_min_range(
+                attacker,
+                MaplessTarget::Techno(target),
+                weapon,
+                &rules,
+                &sim.interner,
+                Some(&sim.substrate.entities),
+                false,
+            ));
+
+            // Equip Side4HeavyDefenseRefit: MinimumRange blind spot disappears.
+            sim.trainer_update_commander_profile(|p| {
+                p.armory
+                    .slot_blueprints
+                    .insert("side4_specops".into(), "refit_side4_ion_cutter".into());
+            })
+            .unwrap();
+            let attacker = sim.substrate.entities.get(tower).unwrap();
+            let target = sim.substrate.entities.get(enemy).unwrap();
+
+            let ignore = trainer_ignores_minimum_range(
+                &sim.session,
+                Some(&sim.debug_tools),
+                &sim.houses,
+                &sim.interner,
+                attacker,
+            );
+            assert!(ignore, "{type_id} with Side4HeavyDefenseRefit must ignore MinimumRange");
+            assert!(mapless_in_range_with_min_range(
+                attacker,
+                MaplessTarget::Techno(target),
+                weapon,
+                &rules,
+                &sim.interner,
+                Some(&sim.substrate.entities),
+                ignore,
+            ));
+
+            let obj = rules.object(type_id).unwrap();
+            let subject = FireSubject {
+                occupancy: &sim.substrate.occupancy,
+                entities: &sim.substrate.entities,
+                bombs: &sim.bombs,
+                voxel_anims: &sim.substrate.voxel_anims,
+                interner: &sim.interner,
+                terrain_objects: &sim.terrain_objects,
+                session: &sim.session,
+                alliances: &sim.house_alliances,
+                active_wave_links: &sim.active_wave_links,
+                houses: &sim.houses,
+                terrain: None,
+                overlays: None,
+                power_states: &sim.power_states,
+                rules: &rules,
+                fog: None,
+                firer: attacker,
+                obj,
+                target: Some(TargetKind::Entity(enemy)),
+                weapon_index: 0,
+            };
+            assert_eq!(
+                subject.fire_error_for_trainer(None, true),
+                FireError::Range,
+                "{type_id} without trainer context still returns FireError::Range"
+            );
+            assert_ne!(
+                subject.fire_error_for_trainer(Some(&sim.debug_tools), true),
+                FireError::Range,
+                "{type_id} with Side4HeavyDefenseRefit must not be blocked by MinimumRange"
+            );
+
+            sim.trainer_update_commander_profile(|p| {
+                p.armory.slot_blueprints.clear();
+            })
+            .unwrap();
+        }
+
+        // Negative checks: non-building type, enemy owner, and Network context keep MinimumRange.
+        sim.trainer_update_commander_profile(|p| {
+            p.armory
+                .slot_blueprints
+                .insert("side4_specops".into(), "refit_side4_specops_cutter".into());
+        })
+        .unwrap();
+        let friendly_tank = sim.spawn_object("MTNK", "Side4House", 10, 12, 0, &rules).unwrap();
+        assert!(!trainer_ignores_minimum_range(
+            &sim.session,
+            Some(&sim.debug_tools),
+            &sim.houses,
+            &sim.interner,
+            sim.substrate.entities.get(friendly_tank).unwrap(),
+        ));
+        let enemy_tower = sim
+            .spawn_object("HVYDEF1", "Soviets", 14, 10, 0, &rules)
+            .unwrap();
+        assert!(!trainer_ignores_minimum_range(
+            &sim.session,
+            Some(&sim.debug_tools),
+            &sim.houses,
+            &sim.interner,
+            sim.substrate.entities.get(enemy_tower).unwrap(),
+        ));
+        let friendly_tower = sim.spawn_object("HVYDEF1", "Side4House", 8, 10, 0, &rules).unwrap();
+        sim.set_debug_session_context(DebugSessionContext::Network);
+        assert!(!trainer_ignores_minimum_range(
+            &sim.session,
+            Some(&sim.debug_tools),
+            &sim.houses,
+            &sim.interner,
+            sim.substrate.entities.get(friendly_tower).unwrap(),
+        ));
     }
 }

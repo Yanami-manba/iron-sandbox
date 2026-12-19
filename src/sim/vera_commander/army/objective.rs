@@ -286,6 +286,18 @@ pub(super) fn engage<'a>(
     if targets.is_empty() {
         return;
     }
+    // Index visible targets on an 8x8 coarse cell grid so each unit only checks
+    // buckets within its weapon reach (O(U * k) instead of O(U * E)), keeping
+    // exact (score, Reverse(d), Reverse(enemy.id)) tie-breaking.
+    const BUCKET_SHIFT: u32 = 3;
+    let mut buckets: std::collections::BTreeMap<(u16, u16), Vec<(&Seen, &Profile)>> =
+        std::collections::BTreeMap::new();
+    for &(enemy, other) in &targets {
+        buckets
+            .entry((enemy.cell.0 >> BUCKET_SHIFT, enemy.cell.1 >> BUCKET_SHIFT))
+            .or_default()
+            .push((enemy, other));
+    }
     // Leave most of the column moving when an exposed miner passes.
     let mut miner_slots = units.len().div_ceil(3);
     for &unit in units {
@@ -298,29 +310,39 @@ pub(super) fn engage<'a>(
         if p.range < 2 || p.deploys {
             continue;
         }
-        let selected = targets
-            .iter()
-            .filter_map(|&(enemy, other)| {
-                if enemy.kind == Kind::Harvester && miner_slots == 0 {
-                    return None;
+        let reach = u16::try_from(p.range.max(p.ground_range).clamp(0, MAX_REACH)).unwrap_or(0);
+        let min_bx = unit.cell.0.saturating_sub(reach) >> BUCKET_SHIFT;
+        let max_bx = unit.cell.0.saturating_add(reach) >> BUCKET_SHIFT;
+        let min_by = unit.cell.1.saturating_sub(reach) >> BUCKET_SHIFT;
+        let max_by = unit.cell.1.saturating_add(reach) >> BUCKET_SHIFT;
+        let mut selected: Option<((i128, std::cmp::Reverse<i32>, std::cmp::Reverse<u64>), &Seen, i64)> =
+            None;
+        for bx in min_bx..=max_bx {
+            for by in min_by..=max_by {
+                let Some(bucket) = buckets.get(&(bx, by)) else {
+                    continue;
+                };
+                for &(enemy, other) in bucket {
+                    if enemy.kind == Kind::Harvester && miner_slots == 0 {
+                        continue;
+                    }
+                    let d = distance_sq(enemy.cell, unit.cell);
+                    let damage = damage_in_reach(sim, unit, p, enemy, other, d);
+                    if damage == 0 || (enemy.kind == Kind::Defense && other.rate_vs(p) <= 0) {
+                        continue;
+                    }
+                    let hp = orders.remaining_hp(enemy);
+                    if hp <= 0 {
+                        continue;
+                    }
+                    let score = target_value(p, other, hp, damage, aimed_at(state, unit, enemy));
+                    let key = (score, std::cmp::Reverse(d), std::cmp::Reverse(enemy.id));
+                    if selected.is_none_or(|(best_key, _, _)| key > best_key) {
+                        selected = Some((key, enemy, damage));
+                    }
                 }
-                let d = distance_sq(enemy.cell, unit.cell);
-                let damage = damage_in_reach(sim, unit, p, enemy, other, d);
-                if damage == 0 || (enemy.kind == Kind::Defense && other.rate_vs(p) <= 0) {
-                    return None;
-                }
-                let hp = orders.remaining_hp(enemy);
-                if hp <= 0 {
-                    return None;
-                }
-                let score = target_value(p, other, hp, damage, aimed_at(state, unit, enemy));
-                Some((
-                    (score, std::cmp::Reverse(d), std::cmp::Reverse(enemy.id)),
-                    enemy,
-                    damage,
-                ))
-            })
-            .max_by_key(|(score, _, _)| *score);
+            }
+        }
         if let Some((_, enemy, damage)) = selected {
             if enemy.kind == Kind::Harvester {
                 miner_slots -= 1;

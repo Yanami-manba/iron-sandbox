@@ -106,6 +106,7 @@ impl App {
         )?;
         match step.finish_synchronously()? {
             InitializationStep::Ready(state, _events) => app.state = Some(*state),
+            InitializationStep::Aborted => return Ok(()),
             InitializationStep::Pending(_) => {
                 bail!("headless initialization stayed pending");
             }

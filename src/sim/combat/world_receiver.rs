@@ -1,3 +1,4 @@
+// Modified for IronSandbox (2026-12-17) — GPLv3-only
 //! World-owned synchronous receiver execution.
 //!
 //! Gameplay authorities stay in Simulation across nested receiver/lifecycle
@@ -463,7 +464,7 @@ pub(crate) fn collect_area(
 }
 
 mod area_damage;
-pub use area_damage::apply_area_damage;
+pub use area_damage::{apply_area_damage, apply_damage_area};
 
 /// What one [`apply_area_damage`] or [`apply_area_damage_in_run`] changed
 /// besides its receivers.
@@ -1266,6 +1267,8 @@ fn commit_entity(
             &world.session,
             &world.debug_tools,
             &world.houses,
+            &world.interner,
+            rules,
             *event,
         ) else {
             break 'receiver;
@@ -1723,6 +1726,18 @@ fn commit_entity(
             || shield_receipt
                 .as_ref()
                 .is_some_and(|receipt| receipt.remaining == 0);
+        let trainer_blocks_berserk = world
+            .substrate
+            .entities
+            .get(target_id)
+            .is_some_and(|target| {
+                crate::sim::cheats::trainer_blocks_berserk(
+                    &world.session,
+                    &world.debug_tools,
+                    &world.houses,
+                    target.owner(),
+                )
+            });
         let receiver_outcome = resolve_receive_damage_with_input(
             event,
             &world.substrate.entities,
@@ -1736,6 +1751,7 @@ fn commit_entity(
             receiver_input,
             skip_low_damage_check,
             receiver_ae_armor,
+            trainer_blocks_berserk,
         ); // Techno701ADB..701B62 precedes bunker/warhead/Object gates, even
         // when those gates suppress the HP write. It also runs for healing
         // and IgnoreDefenses; only the earlier receiver exits skip it.
@@ -1863,6 +1879,15 @@ fn commit_entity(
                 rules,
             );
         }
+        crate::sim::cheats::on_debug_combat_after_damage(
+            world,
+            target_id,
+            attacker_id,
+            event.source_house,
+            object_packet,
+            entered_techno_death,
+            rules,
+        );
         if let Some(duration_frames) = postmortem_candidate {
             let current_frame = current_tick as u32 as i32;
             let target = world
@@ -3897,13 +3922,12 @@ fn emit_detonation_receivers<'r>(
         } else {
             //100536E0 passes the Bullet's WeaponType (+0x130) Damage (+0xA4)
             // to applyIronCurtain, 0 without a WeaponType.
-            let weapon_damage = weapon.map_or(0, |weapon| weapon.damage);
             world.apply_ares_iron_curtain_detonation(
                 run,
                 coordinate,
                 source_house,
                 warhead,
-                weapon_damage,
+                weapon.map_or(0, |weapon| weapon.damage),
                 rules,
                 overlay_registry,
                 &mut out.effects,
@@ -3911,6 +3935,13 @@ fn emit_detonation_receivers<'r>(
             world.apply_ares_emp_detonation(
                 coordinate,
                 Some(detonation.source_id),
+                source_house.or_else(|| {
+                    emp_detonation_source_house(
+                        &world.substrate.entities,
+                        &world.projectiles,
+                        detonation,
+                    )
+                }),
                 warhead,
                 rules,
                 run.effects(),
@@ -3945,6 +3976,7 @@ fn emit_detonation_receivers<'r>(
                 warhead,
                 rules,
             );
+            world.substrate.install_effect_cloaks(world.session.binary_frame(), warhead);
             // applyOccupantDamage, snapped bullets only: a shot that passes
             // through to a garrison's occupant is neutered.
             if ares_snapped_target(
@@ -3974,15 +4006,44 @@ fn emit_detonation_receivers<'r>(
             ProjectileTarget::Entity(id) => Some(id),
             _ => None,
         };
+        let perma_mc_caster = (detonation.source_id != 0
+            && detonation.source_id != RAD_NO_ATTACKER)
+            .then_some(detonation.source_id);
         if let Some((target, house)) = ares_perma_mc_detonation_target(
             &world.substrate.entities,
             target,
             source_house,
             warhead,
-        ) && world.ares_apply_perma_mc(target, house, rules, overlay_registry, run.effects())
+        ) && world.ares_apply_perma_mc(
+            target,
+            house,
+            perma_mc_caster,
+            rules,
+            overlay_registry,
+            run.effects(),
+        )
         {
             return (None, false);
         }
+    } else if world.has_offline_warhead_emp_override(warhead, rules) {
+        let coordinate = ares_warhead_effect_coordinate(
+            &world.substrate.entities,
+            &world.substrate.voxel_anims,
+            &world.terrain_objects,
+            &world.projectiles,
+            world.map.resolved_terrain.as_ref(),
+            detonation,
+        );
+        let emp_source_house =
+            emp_detonation_source_house(&world.substrate.entities, &world.projectiles, detonation);
+        world.apply_ares_emp_detonation(
+            coordinate,
+            Some(detonation.source_id),
+            emp_source_house,
+            warhead,
+            rules,
+            run.effects(),
+        );
     }
 
     // `BulletClass::DetonateAtCoord @ 0x0046978e` is the chain's only
@@ -4953,6 +5014,15 @@ fn start_uncloaking_for_damage(
     if surfaced.is_some_and(|result| result.play_sound) && sound_enabled {
         emit_configured_cloak_sound(&*substrate, &mut *sounds, target_id, rules, object, true);
     }
+}
+
+/// EMP uses the retained firing house even when Phobos is disabled.
+fn emp_detonation_source_house(
+    entities: &EntityStore,
+    projectiles: &ProjectileStore,
+    detonation: &ProjectileDetonation,
+) -> Option<InternedId> {
+    detonation_source_house(entities, projectiles, detonation, true)
 }
 
 /// Phobos `BulletExt::FirerHouse` fallback: the House a bullet retained at

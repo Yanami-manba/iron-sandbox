@@ -2318,8 +2318,12 @@ fn multi_tactics_iron_curtain_shields_armor_and_spares_friendly_infantry() {
         ..BrainTuning::default()
     };
 
-    // Case 1: Friendly infantry standing inside the 3x3 box MUST block Iron Curtain.
-    let inf = sim.spawn_object("E2", "Russians", 24, 25, 0, &rules).unwrap();
+    // Case 1: Friendly infantry surrounding the tanks so every 3x3 box over them hits friendly infantry
+    // MUST block Iron Curtain completely.
+    let inf1 = sim.spawn_object("E2", "Russians", 24, 25, 0, &rules).unwrap();
+    let inf2 = sim.spawn_object("E2", "Russians", 25, 23, 0, &rules).unwrap();
+    let inf3 = sim.spawn_object("E2", "Russians", 23, 23, 0, &rules).unwrap();
+    let inf4 = sim.spawn_object("E2", "Russians", 26, 25, 0, &rules).unwrap();
     let mut state = CommanderState::default();
     state.army.mode = army::Mode::Advance;
     state.army.target = Some(e_powr);
@@ -2357,7 +2361,9 @@ fn multi_tactics_iron_curtain_shields_armor_and_spares_friendly_infantry() {
     );
 
     // Case 2: Remove the friendly infantry -> Iron Curtain fires on the advancing Apocalypse pair!
-    sim.entities_mut_for_test().remove(inf);
+    for id in [inf1, inf2, inf3, inf4] {
+        sim.entities_mut_for_test().remove(id);
+    }
     let groups_clear = think(
         &sim,
         &rules,
@@ -4867,3 +4873,59 @@ fn structure_avoidance_handles_special_buildings_water_and_halts() {
     let orca_own = view.own.iter().find(|u| u.id == orca_id).unwrap();
     assert_eq!(avoid.snap_cell_for_unit(orca_own, (16, 16)), Some((16, 16)));
 }
+
+#[test]
+fn trainer_ai_sw_disabled_gates_commander_superweapons_allowed() {
+    use crate::sim::arena_fixture::{clear_ground_ini, rival_arena};
+    use crate::sim::cheats::DebugSessionContext;
+
+    let rules = RuleSet::from_ini(&clear_ground_ini(
+        "[Countries]\n0=Americans\n1=Russians\n\
+         [Americans]\nSide=GDI\n[Russians]\nSide=Nod\n",
+    ))
+    .unwrap();
+    let mut sim = rival_arena(&rules, 77);
+    let us = sim.interner().get("Americans").unwrap();
+    let su = sim.interner().get("Russians").unwrap();
+    sim.session_mut_for_test().set_current_house_for_test(Some(us));
+    sim.houses_mut_for_test()
+        .get_mut(&us)
+        .unwrap()
+        .set_is_human_for_test(true);
+
+    // Offline + enemy SW disabled -> enemy Russians blocked, human Americans still allowed.
+    sim.set_debug_session_context(DebugSessionContext::Offline);
+    sim.set_cheat_flags(crate::sim::cheats::CheatFlags {
+        sw_enemy_rate: 0,
+        ..Default::default()
+    })
+    .unwrap();
+    assert!(
+        !superweapons_allowed(&sim, su),
+        "sw_enemy_rate==0 must disable enemy commander superweapons"
+    );
+    assert!(
+        superweapons_allowed(&sim, us),
+        "sw_enemy_rate==0 must never disable local human superweapons"
+    );
+
+    // Network/Replay context must never disable AI superweapons regardless of trainer rates.
+    sim.set_debug_session_context(DebugSessionContext::Network);
+    assert!(
+        superweapons_allowed(&sim, su),
+        "Network session must ignore offline trainer sw_enemy_rate"
+    );
+
+    // Back to Offline + sw_enemy_rate=2 (1x) -> allowed again.
+    sim.set_debug_session_context(DebugSessionContext::Offline);
+    sim.set_cheat_flags(crate::sim::cheats::CheatFlags {
+        sw_enemy_rate: 2,
+        ..Default::default()
+    })
+    .unwrap();
+    assert!(superweapons_allowed(&sim, su));
+}
+
+#[cfg(all(test, tests_sim_commander))]
+#[path = "air_commander_tests.rs"]
+mod air_commander_tests;

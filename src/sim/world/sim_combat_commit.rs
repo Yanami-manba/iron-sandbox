@@ -1,3 +1,4 @@
+// Modified for IronSandbox (2026-12-17) — GPLv3-only
 //! `Simulation` combat commits: fatal lifecycle stages, fire visits, wave and
 //! direct damage receivers, cliff collapse, and under-attack and unit-lost events.
 
@@ -1770,7 +1771,7 @@ impl Simulation {
                         target: Some(target),
                         weapon_index,
                     }
-                    .fire_error(true)
+                    .fire_error_for_trainer(Some(&sim.debug_tools), true)
                         == FireError::Ok
                 })
         });

@@ -24,7 +24,7 @@ use crate::sim::terrain_object::TerrainObjectStore;
 use crate::sim::vision::FogState;
 use crate::sim::voxel_anim::VoxelAnimStore;
 use crate::sim::world::CallFollowUps;
-use crate::sim::world::aircraft_fire_location::aircraft_find_fire_location;
+use crate::sim::world::aircraft_fire_location::aircraft_find_fire_location_for_attack;
 use crate::sim::world::aircraft_fire_location::fire_location_center;
 use crate::sim::world::edge_cell::Edge;
 use crate::sim::world::fly_orders::aircraft_edge_cell;
@@ -59,6 +59,10 @@ pub(crate) fn aircraft_begin_attack(
 /// destination setter can retain the OLD NavCom; neither
 /// FindFireLocation's result nor Fly MoveTo's adapter bool decides
 /// whether state3 is entered. Executable corpus: aircraft_reengagement.*.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "world owner slices for aircraft attack re-engagement"
+)]
 pub(crate) fn aircraft_reengage(
     playfield_bounds: Option<PlayfieldBounds>,
     occupancy: &OccupancyGrid,
@@ -71,6 +75,7 @@ pub(crate) fn aircraft_reengage(
     rng: &mut SimRng,
     fog: &FogState,
     terrain: Option<&ResolvedTerrainGrid>,
+    houses: &Houses,
     id: u64,
     rules: &RuleSet,
 ) -> bool {
@@ -86,7 +91,7 @@ pub(crate) fn aircraft_reengage(
     if target.is_none() || ammo == 0 {
         return false;
     }
-    let destination = aircraft_find_fire_location(
+    let destination = aircraft_find_fire_location_for_attack(
         playfield_bounds,
         occupancy,
         entities,
@@ -97,6 +102,7 @@ pub(crate) fn aircraft_reengage(
         &mut *rng,
         fog,
         terrain,
+        houses,
         id,
         target,
         rules,

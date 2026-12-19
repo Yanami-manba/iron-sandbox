@@ -1,3 +1,4 @@
+// Modified for IronSandbox (2026-12-17) — GPLv3-only
 //! Mods: a folder of a player's own files, read on top of the game folder.
 //!
 //! VERA-only. gamemd has one folder, and a mod is copied into it. Here each
@@ -257,7 +258,24 @@ impl Mods {
         AresSetting,
         crate::util::kratos_launch::KratosSetting,
     ) {
-        match resources_for(self.active.as_ref(), base, media_mode, setting, kratos) {
+        self.select_resources_for_game_dir(None, base, media_mode, setting, kratos)
+    }
+
+    /// Like [`Self::select_resources`], additionally probing `game_dir` for a
+    /// self-contained 2-letter custom expansion layout when no explicit mod is active.
+    pub fn select_resources_for_game_dir(
+        &mut self,
+        game_dir: Option<&Path>,
+        base: &IniRootConfig,
+        media_mode: MediaArchiveMode,
+        setting: AresSetting,
+        kratos: crate::util::kratos_launch::KratosSetting,
+    ) -> (
+        ResourceConfig,
+        AresSetting,
+        crate::util::kratos_launch::KratosSetting,
+    ) {
+        match resources_for_game_dir(self.active.as_ref(), game_dir, base, media_mode, setting, kratos) {
             Ok(selected) => selected,
             Err(error) => {
                 self.notice = Some(format!("{error}\n\nThis start uses the original game."));
@@ -455,9 +473,114 @@ pub fn launch_mod(
         .transpose()
 }
 
+/// Detect a self-contained 2-letter custom suffix expansion layout inside `game_dir`
+/// (e.g. `expand<xx>99.mix` paired with `multi<xx>.mix`, where `<xx> != "md"`) so
+/// compatible local total-conversion directories load read-only without external `Mods/` folders.
+fn detect_custom_suffix_resources(
+    game_dir: &Path,
+    base: &IniRootConfig,
+) -> Option<ResourceConfig> {
+    use crate::util::ini_roots::IniProfile;
+    if base.profile == IniProfile::Ra2
+        || base.profile == IniProfile::Custom
+        || crate::util::ra2_launch::enabled()
+    {
+        return None;
+    }
+    let entries = std::fs::read_dir(game_dir).ok()?;
+    let mut suffixes = std::collections::BTreeSet::<String>::new();
+    for entry in entries.flatten() {
+        if !entry.path().is_file() {
+            continue;
+        }
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        let lower = name.to_ascii_lowercase();
+        if let Some(rest) = lower.strip_prefix("expand")
+            && let Some(stem) = rest.strip_suffix(".mix")
+            && stem.len() == 4
+            && stem.as_bytes()[0].is_ascii_alphabetic()
+            && stem.as_bytes()[1].is_ascii_alphabetic()
+            && stem.as_bytes()[2].is_ascii_digit()
+            && stem.as_bytes()[3].is_ascii_digit()
+        {
+            let suffix = &stem[..2];
+            if suffix != "md" {
+                suffixes.insert(suffix.to_owned());
+            }
+        }
+    }
+    let suffix = suffixes.into_iter().find(|xx| {
+        crate::util::case_insensitive_path::find(game_dir, &format!("multi{xx}.mix"))
+            .is_some_and(|p| p.is_file())
+            || crate::util::case_insensitive_path::find(game_dir, &format!("theme{xx}.mix"))
+                .is_some_and(|p| p.is_file())
+    })?;
+    let mut cfg = ResourceConfig::from_ini(base.clone());
+    cfg.ini.profile = IniProfile::Custom;
+    cfg.ini.rules = Some(format!("rules{suffix}.ini"));
+    cfg.ini.art = Some(format!("art{suffix}.ini"));
+    cfg.ini.ai = Some(format!("ai{suffix}.ini"));
+    cfg.ini.sound = Some(format!("sound{suffix}.ini"));
+    cfg.ini.eva = Some(format!("eva{suffix}.ini"));
+    cfg.ini.theme = Some(format!("theme{suffix}.ini"));
+    cfg.ini.battle = Some(format!("battle{suffix}.ini"));
+    cfg.ini.mission = Some(format!("mission{suffix}.ini"));
+    cfg.ini.mapsel = Some(format!("mapsel{suffix}.ini"));
+    cfg.ini.theater_suffix = Some(suffix.clone());
+    cfg.ini.modes.get_or_insert_with(|| "mpmodesmd.ini".into());
+    cfg.ini
+        .map_catalog
+        .get_or_insert_with(|| "missionsmd.pkt".into());
+    cfg.archives.expansion_prefix = format!("expand{suffix}");
+    cfg.archives.map_prefix = format!("maps{suffix}");
+    cfg.archives.multiplayer = format!("multi{suffix}.mix");
+    cfg.archives.theme = format!("theme{suffix}.mix");
+    cfg.archives.movie_prefix = format!("mov{suffix}");
+    cfg.requires_ares = crate::util::case_insensitive_path::find(game_dir, "ares.dll").is_some();
+    match crate::assets::client_install::ClientInstall::read_with_resource_dlls(game_dir) {
+        Ok((Some(mut client), _dlls)) => {
+            // Auto-probed standalone suffix folders borrow campaign/loose-mission
+            // and theme discovery from the client catalog without letting it hijack
+            // native Skirmish modes, RMG, or map-code launch validation.
+            client.owns_skirmish = false;
+            cfg.client_install = Some(std::sync::Arc::new(client));
+        }
+        Ok((None, _)) => {}
+        Err(err) => {
+            log::warn!(
+                "Custom-suffix probe: optional client catalog in {} could not be loaded ({err}); continuing with native Skirmish/RMG.",
+                game_dir.display()
+            );
+        }
+    }
+    Some(cfg)
+}
+
 /// One resource decision for startup, the probe and map generation.
 pub fn resources_for(
     active: Option<&ActiveMod>,
+    base: &IniRootConfig,
+    media_mode: MediaArchiveMode,
+    setting: AresSetting,
+    kratos: crate::util::kratos_launch::KratosSetting,
+) -> Result<
+    (
+        ResourceConfig,
+        AresSetting,
+        crate::util::kratos_launch::KratosSetting,
+    ),
+    String,
+> {
+    resources_for_game_dir(active, None, base, media_mode, setting, kratos)
+}
+
+/// Like [`resources_for`], auto-detecting custom-suffix local expansion directories
+/// when no explicit `Mods/` folder is active.
+pub fn resources_for_game_dir(
+    active: Option<&ActiveMod>,
+    game_dir: Option<&Path>,
     base: &IniRootConfig,
     media_mode: MediaArchiveMode,
     setting: AresSetting,
@@ -478,7 +601,9 @@ pub fn resources_for(
             media_mode,
         )
         .map_err(|error| format!("{}: {error}", active.title))?,
-        None => ResourceConfig::from_ini(base.clone()),
+        None => game_dir
+            .and_then(|dir| detect_custom_suffix_resources(dir, base))
+            .unwrap_or_else(|| ResourceConfig::from_ini(base.clone())),
     };
     let setting = resources
         .effective_ares(setting)
@@ -668,7 +793,11 @@ fn claim(path: &Path, folder: &str) -> std::io::Result<Claim> {
     // A record is one folder's name; anything longer is not one.
     let mut named = Vec::new();
     (&mut file).take(1024).read_to_end(&mut named)?;
-    if String::from_utf8_lossy(&named).trim() == folder {
+    if named.as_slice() == folder.as_bytes() {
+        // Truncate while still holding the exclusive lock so a read/write file
+        // that cannot be unlinked never causes a permanent crash-fallback loop.
+        file.set_len(0)?;
+        file.flush()?;
         drop(file);
         let _ = file_system::remove_file(path);
         return Ok(Claim::Died);
@@ -811,6 +940,13 @@ impl Mods {
         if let Some(record) = self.record.take() {
             record.clear();
         }
+    }
+
+    /// Startup was aborted by user choice before loading began (e.g. cancelling
+    /// the isolation confirmation dialog): clear `mod-start.txt` so the next
+    /// launch is not misclassified as a crashed mod start.
+    pub fn cancel_start_record(&mut self) {
+        self.mark_started();
     }
 
     /// The game is left in the ordinary way ([`on_leaving`]).
@@ -1120,6 +1256,26 @@ mod tests {
         assert!(launch_mod(&paths, None).unwrap_err().contains("rules"));
         let refused = begin(&paths, None, false);
         assert!(refused.active.is_none() && refused.notice.is_some());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn cancel_start_record_removes_lock_file_without_marking_mod_crashed() {
+        let (root, paths) = settings("cancel-start-record");
+        let mut first = begin(&paths, None, false);
+        assert!(first.active().is_some());
+        assert!(root.join(START_RECORD).exists());
+        first.cancel_start_record();
+        drop(first);
+        assert!(!root.join(START_RECORD).exists());
+
+        let mut second = begin(&paths, None, false);
+        assert!(
+            second.active().is_some(),
+            "next start must still load the mod instead of treating user cancel as a crash"
+        );
+        assert!(second.refusal().is_none());
+        second.cancel_start_record();
         std::fs::remove_dir_all(root).unwrap();
     }
 }

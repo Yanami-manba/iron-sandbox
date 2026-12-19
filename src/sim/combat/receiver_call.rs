@@ -1,3 +1,4 @@
+// Modified for IronSandbox (2026-12-17) — GPLv3-only
 //! One concrete `ReceiveDamage` call: its value ABI ([`EntityDamageEvent`], and
 //! [`TerrainDamageEvent`] for a TerrainClass receiver), the Building wrapper
 //! prelude and Infantry heads around the shared receiver, and the post-mortem
@@ -351,6 +352,7 @@ pub(super) fn resolve_receive_damage(
         event.damage,
         false,
         ae_armor,
+        false,
     )
 }
 
@@ -370,6 +372,7 @@ pub(super) fn resolve_receive_damage_with_input(
     receiver_input: i32,
     skip_low_damage_check: bool,
     ae_armor: Option<f64>,
+    trainer_blocks_berserk: bool,
 ) -> Option<ResolvedReceiveDamage> {
     let distance_leptons = event.distance_leptons;
     let receiver_flags = event.receiver_flags;
@@ -529,17 +532,18 @@ pub(super) fn resolve_receive_damage_with_input(
         source_house_is_allied,
         psychedelic: warhead.is_some_and(|warhead| warhead.psychedelic),
         // The Psychedelic gate is berserk (`ImmunityFlags` bit 6).
-        psionics_immune: target.module_immune(
-            Immunity::Berserk,
-            target_type.is_some_and(|object| {
-                let immune = rank_psionics || object.immune_to_psionics;
-                if rules.ares() {
-                    object.techno_combat().combat().immune_to_berserk(immune)
-                } else {
-                    immune
-                }
-            }),
-        ),
+        psionics_immune: trainer_blocks_berserk
+            || target.module_immune(
+                Immunity::Berserk,
+                target_type.is_some_and(|object| {
+                    let immune = rank_psionics || object.immune_to_psionics;
+                    if rules.ares() {
+                        object.techno_combat().combat().immune_to_berserk(immune)
+                    } else {
+                        immune
+                    }
+                }),
+            ),
         target_is_building,
         skip_low_damage_check,
     };
@@ -826,5 +830,55 @@ mod postmortem_delay_tests {
     fn postmortem_arms_the_native_duration_for_finite_and_overflowing_multipliers() {
         assert_eq!(armed_duration("7"), 20);
         assert_eq!(armed_duration("1e39"), 0);
+    }
+
+    #[test]
+    fn side4_antimind_refit_blocks_psychedelic_berserk_warhead() {
+        use crate::sim::cheats::DebugSessionContext;
+        use crate::sim::house_state::HouseState;
+
+        let ini = IniFile::from_str(
+            "[Countries]\n0=Side4House\n1=YuriCountry\n\
+             [VehicleTypes]\n0=MTNK\n\
+             [Warheads]\n0=ChaosGas\n\
+             [MTNK]\nStrength=400\nArmor=heavy\n\
+             [ChaosGas]\nPsychedelic=yes\nVerses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%\n",
+        );
+        let rules = RuleSet::from_ini(&ini).unwrap();
+        let mut sim = crate::sim::world::Simulation::new();
+        sim.resolve_type_handles(&rules);
+        let side4_h = sim.interner.intern("Side4House");
+        let yuri = sim.interner.intern("YuriCountry");
+        sim.houses
+            .register(HouseState::new(side4_h, 0, None, true, 0, 10));
+        sim.houses
+            .register(HouseState::new(yuri, 1, None, false, 1, 10));
+        sim.session.set_current_house_for_test(Some(side4_h));
+        sim.set_debug_session_context(DebugSessionContext::Offline);
+
+        let target = sim.spawn_object("MTNK", "Side4House", 8, 5, 0, &rules).unwrap();
+        let gas = sim.interner.intern("ChaosGas");
+
+        // With Side4AntiMindRefit equipped: psychedelic warhead is blocked (no berserk).
+        sim.trainer_update_commander_profile(|p| {
+            p.armory
+                .slot_blueprints
+                .insert("side4_infantry".into(), "refit_side4_antimind".into());
+        })
+        .unwrap();
+        let hit = EntityDamageEvent::area(target, 100, 0, RAD_NO_ATTACKER, Some(yuri), gas);
+        sim.commit_noncombat_aoe_hits(&rules, None, &[hit], &mut Default::default());
+        assert!(
+            !sim.entities().get(target).unwrap().berserk.is_active(),
+            "Side4AntiMindRefit must block berserk warhead"
+        );
+
+        // In Network context (offline trainer disabled): berserk applies normally.
+        sim.set_debug_session_context(DebugSessionContext::Network);
+        sim.commit_noncombat_aoe_hits(&rules, None, &[hit], &mut Default::default());
+        assert!(
+            sim.entities().get(target).unwrap().berserk.is_active(),
+            "Network context must keep vanilla berserk behavior"
+        );
     }
 }

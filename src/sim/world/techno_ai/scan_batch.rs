@@ -1,3 +1,4 @@
+// Modified for IronSandbox (2026-12-17) — GPLv3-only
 //! Batched target scans: the scans a live object pass's targeting slots and
 //! Area Guard and Hunt handlers, and the team step's patrolling leaders, are
 //! due to run are answered side by side when the pass or the step begins.
@@ -156,7 +157,7 @@ use crate::sim::world::TypeTechLevels;
 use crate::sim::world::display_layers::DisplayLayers;
 use crate::sim::world::planning::PlanningState;
 use crate::sim::world::techno_ai::target_scan::{
-    can_fire_at, direct_scan_coord, fire_error_at, select_weapon, threat_scan,
+    can_fire_at, direct_scan_coord, fire_error_at, select_weapon, threat_scan_with_tiles,
 };
 use crate::sim::world::world_spawn::entity_object_type;
 use crate::util::fixed_math::SimFixed;
@@ -188,6 +189,12 @@ pub struct ScanBatch {
     /// ([`Simulation::note_disguise_blink_started`]).
     #[serde(skip)]
     blink_started: bool,
+    /// Per-pass coarse 8x8 tile enemy index retained through the live pass so
+    /// live fallback scans (`batched_greatest_threat`) share the exact same O(1)
+    /// friendly-tile skips as pre-answered `PassScans`. Cleared in
+    /// [`finish_batched_scans`]; never saved or hashed.
+    #[serde(skip)]
+    spatial_tiles: Option<crate::sim::combat::greatest_threat::SpatialEnemyTileGrid>,
     /// Answers scans took.
     #[cfg(any(test, feature = "test-support"))]
     #[serde(skip)]
@@ -391,9 +398,17 @@ pub(in crate::sim::world) struct PassScans<'a> {
     overlay_registry: Option<&'a OverlayTypeRegistry>,
     dummy: SharedCellDummy,
     now: u32,
+    spatial_tiles: Option<crate::sim::combat::greatest_threat::SpatialEnemyTileGrid>,
 }
 
 impl PassScans<'_> {
+    /// Extract the per-pass spatial tile index for retention on [`ScanBatch`].
+    pub(in crate::sim::world) fn into_spatial_tiles(
+        self,
+    ) -> Option<crate::sim::combat::greatest_threat::SpatialEnemyTileGrid> {
+        self.spatial_tiles
+    }
+
     /// The id of the `index`th object to take a turn in `world`, as the pass
     /// finds it, and the answer to the scan that turn is due to run; `None`
     /// when it runs none or the answer cannot be kept. The pass asks for
@@ -426,6 +441,7 @@ impl PassScans<'_> {
         terrain: Option<&ResolvedTerrainGrid>,
         overlays: Option<&OverlayGrid>,
         power_states: &PowerStates,
+        debug_tools: Option<&crate::sim::world::gated::DebugTools>,
         planning: &PlanningState,
         index: usize,
     ) -> Option<ScanAnswer> {
@@ -494,6 +510,7 @@ impl PassScans<'_> {
             terrain,
             overlays,
             power_states,
+            debug_tools,
             id,
             entity,
             ScanCall::Turn,
@@ -555,6 +572,7 @@ impl PassScans<'_> {
         terrain: Option<&ResolvedTerrainGrid>,
         overlays: Option<&OverlayGrid>,
         power_states: &PowerStates,
+        debug_tools: Option<&crate::sim::world::gated::DebugTools>,
         id: u64,
         entity: &GameEntity,
         call: ScanCall,
@@ -571,7 +589,7 @@ impl PassScans<'_> {
                 return None;
             }
             let (mask, scan_coord) = foresee()?;
-            let outcome = threat_scan(
+            let outcome = threat_scan_with_tiles(
                 playfield_bounds,
                 playfield_size_height,
                 display,
@@ -599,6 +617,8 @@ impl PassScans<'_> {
                 // records and their own candidate rules.
                 None,
                 power_states,
+                debug_tools,
+                self.spatial_tiles.as_ref(),
                 rules,
                 overlay_registry,
                 id,
@@ -625,7 +645,7 @@ impl PassScans<'_> {
                 && entity.passenger_role().occupants().count() == 0
                 && entity.spawn_manager().is_none()
                 && entity.seldom.tether.partner().is_none()
-                && active_wave_links.is_empty()
+                && (active_wave_links.is_empty() || active_wave_links.wave_of(id).is_none())
                 && (!rules.ares()
                     || (entity.building.pending_building_fire.remaining_ticks() == 0
                         && !(obj.turret_count > 0 && !obj.is_gattling)));
@@ -701,6 +721,7 @@ impl Simulation {
 /// `None` while scans are not batched.
 pub(in crate::sim::world) fn batched_scans<'a>(
     scan_batch: Option<&crate::sim::world::techno_ai::ScanBatch>,
+    entities: &EntityStore,
     resolved_terrain: Option<&ResolvedTerrainGrid>,
     binary_frame: u32,
     rules: &'a RuleSet,
@@ -709,11 +730,15 @@ pub(in crate::sim::world) fn batched_scans<'a>(
     let (Some(terrain), Some(_)) = (resolved_terrain, scan_batch) else {
         return None;
     };
+    let spatial_tiles = (entities.len() >= 128).then(|| {
+        crate::sim::combat::greatest_threat::SpatialEnemyTileGrid::build(entities, terrain)
+    });
     Some(PassScans {
         rules,
         overlay_registry,
         dummy: terrain.shared_cell_dummy(),
         now: binary_frame,
+        spatial_tiles,
     })
 }
 
@@ -787,6 +812,7 @@ pub(crate) fn answer_batched_direct_scans(
 ) {
     let Some(scans) = batched_scans(
         scan_batch_slot.as_ref(),
+        entities,
         terrain,
         session.binary_frame(),
         rules,
@@ -821,6 +847,7 @@ pub(crate) fn answer_batched_direct_scans(
             terrain,
             overlays,
             power_states,
+            None,
             id,
             entity,
             ScanCall::Direct,
@@ -836,6 +863,23 @@ pub(crate) fn answer_batched_direct_scans(
     );
 }
 
+/// Store the pass's spatial tile index on [`ScanBatch`] for live fallback scans.
+pub(in crate::sim::world) fn install_scan_spatial_tiles(
+    scan_batch_slot: &mut Option<crate::sim::world::techno_ai::ScanBatch>,
+    spatial_tiles: Option<crate::sim::combat::greatest_threat::SpatialEnemyTileGrid>,
+) {
+    if let Some(batch) = scan_batch_slot.as_mut() {
+        batch.spatial_tiles = spatial_tiles;
+    }
+}
+
+/// Borrow the pass's retained spatial tile index, if any.
+pub(super) fn scan_batch_spatial_tiles(
+    scan_batch_slot: &Option<crate::sim::world::techno_ai::ScanBatch>,
+) -> Option<&crate::sim::combat::greatest_threat::SpatialEnemyTileGrid> {
+    scan_batch_slot.as_ref()?.spatial_tiles.as_ref()
+}
+
 /// The pass or step is over: drop the answers no scan took.
 pub(crate) fn finish_batched_scans(
     scan_batch_slot: &mut Option<crate::sim::world::techno_ai::ScanBatch>,
@@ -846,6 +890,7 @@ pub(crate) fn finish_batched_scans(
         batch.entity_pass = 0;
         batch.released.clear();
         batch.blink_started = false;
+        batch.spatial_tiles = None;
     }
 }
 
@@ -1066,7 +1111,8 @@ pub(super) fn take_batched_scan(
             && entities.current_pass() == batch.entity_pass
             && !entities.written_this_pass_at(scanner_slot)
             && answer.fast_key_ok
-            && active_wave_links.is_empty()
+            && (active_wave_links.is_empty()
+                || (!answer.key.wave_live && active_wave_links.wave_of(id).is_none()))
             && teams.team_for_member(id) == answer.key.team
             && (houses.writes() == batch.houses_writes || {
                 let house = houses.get(&scanner.owner());

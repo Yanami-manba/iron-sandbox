@@ -14,6 +14,9 @@ pub const NOTIFY: &str = "vera.notify";
 /// Variables one module may declare (open question 7).
 pub const MAX_VARS: usize = 4096;
 
+/// Actions one module may declare in `vera.actions` (RFC 15.4).
+pub const MAX_ACTIONS: usize = 4096;
+
 /// Notifications one module may declare, as for `vera.actions` (RFC 15.4).
 pub const MAX_NOTIFY_NAMES: usize = 4096;
 

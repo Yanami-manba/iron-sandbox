@@ -356,3 +356,37 @@ fn fs_counted_write(input: VertexOutput) -> CountedFragOutput {
     output.depth = pixel.depth;
     return output;
 }
+
+// Fast mass-battle hardware alpha-blended SHP shadows (matching the voxel
+// shader's linear halving alpha `1 - 0.5^2.2 = 0.782` against the sRGB target).
+@fragment
+fn fs_shadow_main(input: VertexOutput) -> FragOutput {
+    let index: u32 = textureLoad(source_indices, source_texel(input.uv), 0).r;
+    if (index == 0u) {
+        discard;
+    }
+    let z = native_candidate(input);
+    if (z > 65535) {
+        discard;
+    }
+    var output: FragOutput;
+    output.color = vec4f(0.0, 0.0, 0.0, 0.782 * input.alpha);
+    output.depth = stored_native_depth(max(z, 0));
+    return output;
+}
+
+@fragment
+fn fs_shadow_write(input: VertexOutput) -> FragOutput {
+    let index: u32 = textureLoad(source_indices, source_texel(input.uv), 0).r;
+    if (index == 0u) {
+        discard;
+    }
+    let z = native_candidate(input);
+    if (z > 65535) {
+        discard;
+    }
+    var output: FragOutput;
+    output.color = vec4f(0.0, 0.0, 0.0, 0.782 * input.alpha);
+    output.depth = stored_native_depth(max(z, 0));
+    return output;
+}

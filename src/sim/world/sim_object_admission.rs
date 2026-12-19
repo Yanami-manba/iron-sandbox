@@ -802,6 +802,25 @@ impl Simulation {
 /// the next typed selector.
 /// `admit_inline=false` is the caller's existing no-callback numeric-fixture
 /// boundary: its packet retains both identities for later registration.
+/// High-load decorative voxel debris soft/hard caps.
+const DECORATIVE_DEBRIS_ENTITY_THRESHOLD: usize = 256;
+const DECORATIVE_DEBRIS_SOFT_CAP: usize = 48;
+const DECORATIVE_DEBRIS_HARD_CAP: usize = 96;
+
+/// True iff `voxel_type` is purely visual tumbling debris with zero gameplay
+/// side effects (no damage, no warhead, not a meteor/tiberium, no child spawns,
+/// no expire/bounce anim triggers).
+fn is_decorative_voxel_debris(voxel_type: &crate::rules::voxel_anim_type::VoxelAnimType) -> bool {
+    voxel_type.damage == 0
+        && voxel_type.damage_radius == 0
+        && !voxel_type.is_meteor
+        && !voxel_type.is_tiberium
+        && voxel_type.warhead.is_none()
+        && voxel_type.spawns.is_none()
+        && voxel_type.expire_anim.is_none()
+        && voxel_type.bounce_anim.is_none()
+}
+
 pub fn emit_debris_voxel(
     substrate: &mut crate::sim::world::ObjectSubstrate,
     interner: &StringInterner,
@@ -822,6 +841,16 @@ pub fn emit_debris_voxel(
     packets: &mut Vec<crate::sim::voxel_anim::VoxelDebrisSpawn>,
     rules: &RuleSet,
 ) -> Result<(), crate::util::native_x87::NativeX87Error> {
+    if substrate.entities.len() >= DECORATIVE_DEBRIS_ENTITY_THRESHOLD
+        && is_decorative_voxel_debris(voxel_type)
+    {
+        let live = substrate.voxel_anims.len().saturating_add(packets.len());
+        if live >= DECORATIVE_DEBRIS_HARD_CAP
+            || (live >= DECORATIVE_DEBRIS_SOFT_CAP && (live & 1) != 0)
+        {
+            return Ok(());
+        }
+    }
     let stable_id = substrate.allocate_stable_id();
     let native_unique_id = next_native_runtime_id(&mut *native_unique_ids_slot);
     let object = crate::sim::voxel_anim::spawn_debris_piece(

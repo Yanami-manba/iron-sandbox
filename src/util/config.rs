@@ -200,14 +200,18 @@ impl PathsConfig {
     }
 
     fn separate_settings_from_assets_in(&mut self, platform: Option<&Path>) -> Result<()> {
-        if resolved_directory(&self.settings_dir).starts_with(resolved_directory(&self.ra2_dir)) {
+        let inside_assets = |dir: &Path| {
+            resolved_directory(dir).starts_with(resolved_directory(&self.ra2_dir))
+                || is_self_or_ancestor_game_or_mod_dir(dir)
+        };
+        if inside_assets(&self.settings_dir) {
             self.settings_dir = platform
                 .context("no writable profile outside the game folder")?
                 .to_owned();
             self.migration = None;
         }
         ensure!(
-            !resolved_directory(&self.settings_dir).starts_with(resolved_directory(&self.ra2_dir)),
+            !inside_assets(&self.settings_dir),
             "VERA settings must be outside the game folder; use --settings-dir"
         );
         Ok(())
@@ -250,19 +254,19 @@ pub fn default_settings_dir() -> Result<PathBuf> {
             .map(PathBuf::from)
             .filter(|path| path.is_absolute())
         {
-            return Ok(path.join("VERA20k"));
+            return Ok(path.join("IronSandbox"));
         }
         let home =
-            std::env::var_os("USERPROFILE").context("Cannot locate VERA's user settings folder")?;
-        return Ok(PathBuf::from(home).join("AppData/Local/VERA20k"));
+            std::env::var_os("USERPROFILE").context("Cannot locate IronSandbox user settings folder")?;
+        return Ok(PathBuf::from(home).join("AppData/Local/IronSandbox"));
     }
     let home = PathBuf::from(
-        std::env::var_os("HOME").context("Cannot locate VERA's user settings folder")?,
+        std::env::var_os("HOME").context("Cannot locate IronSandbox user settings folder")?,
     );
     if cfg!(target_os = "macos") {
-        Ok(home.join("Library/Application Support/VERA20k"))
+        Ok(home.join("Library/Application Support/IronSandbox"))
     } else {
-        Ok(linux_data_home(std::env::var_os("XDG_DATA_HOME"), &home).join("VERA20k"))
+        Ok(linux_data_home(std::env::var_os("XDG_DATA_HOME"), &home).join("IronSandbox"))
     }
 }
 
@@ -303,6 +307,120 @@ fn resolved_directory(path: &Path) -> PathBuf {
         (Some(parent), Some(name)) => resolved_directory(parent).join(name),
         _ => path.to_owned(),
     }
+}
+
+/// Whether `dir` itself directly contains any retail RA2/YR or generic
+/// Ares/Phobos/expansion Mod installation marker file (`ra2.mix`, `ra2md.mix`,
+/// `gamemd.exe`, `game.exe`, `ra2.exe`, `Syringe.exe`, `Ares.dll`, `Phobos.dll`,
+/// `mod.ini`, `rules[a-z]{0,2}.ini`, or `expand[a-z]{0,2}[0-9]{2}.mix`),
+/// matched case-insensitively without hardcoding any third-party Mod name.
+pub fn dir_has_game_or_mod_markers(dir: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let is_file = entry
+            .file_type()
+            .map(|ft| ft.is_file() || (ft.is_symlink() && entry.path().is_file()))
+            .unwrap_or_else(|_| entry.path().is_file());
+        if !is_file {
+            continue;
+        }
+        let name = entry.file_name();
+        let lower = name.to_string_lossy().to_ascii_lowercase();
+        let is_rules_ini = lower
+            .strip_prefix("rules")
+            .and_then(|s| s.strip_suffix(".ini"))
+            .is_some_and(|mid| mid.len() <= 2 && mid.bytes().all(|b| b.is_ascii_alphabetic()));
+        let is_expand_mix = lower
+            .strip_prefix("expand")
+            .and_then(|s| s.strip_suffix(".mix"))
+            .is_some_and(|mid| {
+                let bytes = mid.as_bytes();
+                let n = bytes.len();
+                (2..=4).contains(&n)
+                    && bytes
+                        .split_at_checked(n - 2)
+                        .is_some_and(|(alpha, digits)| {
+                            alpha.iter().all(|b| b.is_ascii_alphabetic())
+                                && digits.iter().all(|b| b.is_ascii_digit())
+                        })
+            });
+        if matches!(
+            lower.as_str(),
+            "ra2.mix"
+                | "ra2md.mix"
+                | "gamemd.exe"
+                | "game.exe"
+                | "ra2.exe"
+                | "syringe.exe"
+                | "ares.dll"
+                | "phobos.dll"
+                | "mod.ini"
+        ) || is_rules_ini
+            || is_expand_mix
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether `path` or ANY of its physically resolved ancestors is a retail
+/// RA2/YR or Mod installation directory. Enforces strict read-only isolation
+/// even if IronSandbox is unpacked inside a subfolder (e.g. `D:\RA2\IronSandbox\`)
+/// or inside a standalone expansion `.mix` folder.
+pub fn is_self_or_ancestor_game_or_mod_dir(path: &Path) -> bool {
+    let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let resolved = resolved_directory(&abs);
+    resolved.ancestors().any(dir_has_game_or_mod_markers)
+        || (resolved != abs && abs.ancestors().any(dir_has_game_or_mod_markers))
+}
+
+/// Return IronSandbox's portable self-directory beside `executable` when
+/// `VERA.INI` sits next to `executable` and neither that directory nor any of
+/// its physical ancestors is a retail game or Mod folder.
+pub fn portable_self_dir_for_exe(executable: &Path) -> Option<PathBuf> {
+    let exe_dir = executable
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())?;
+    (profile_path(exe_dir).is_file() && !is_self_or_ancestor_game_or_mod_dir(exe_dir))
+        .then(|| exe_dir.to_path_buf())
+}
+
+/// Resolve the verified writable runtime settings directory outside any retail
+/// game or Mod directory tree (used by single-instance mutex scoping, fallback
+/// log/crash dump paths, and `CommanderProfile`).
+pub fn active_settings_dir_for_runtime() -> PathBuf {
+    if let Some(dir) = crate::util::platform_dir::get() {
+        return dir.to_path_buf();
+    }
+    if let Some(dir) = requested_settings_dir()
+        && !is_self_or_ancestor_game_or_mod_dir(dir)
+    {
+        return dir.to_path_buf();
+    }
+    if let Some(raw) = std::env::var_os("VERA20K_SETTINGS_DIR").filter(|p| !p.is_empty()) {
+        let candidate = std::env::current_dir().map_or_else(
+            |_| PathBuf::from(&raw),
+            |cwd| join_folder(&cwd, Path::new(&raw)),
+        );
+        if !is_self_or_ancestor_game_or_mod_dir(&candidate) {
+            return candidate;
+        }
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(exe_dir) = portable_self_dir_for_exe(&exe)
+    {
+        return exe_dir;
+    }
+    if let Ok(cwd) = std::env::current_dir()
+        && !is_self_or_ancestor_game_or_mod_dir(&cwd)
+        && (profile_path(&cwd).is_file() || cwd.join("Cargo.toml").is_file())
+    {
+        return cwd;
+    }
+    default_settings_dir().unwrap_or_else(|_| std::env::temp_dir().join("IronSandbox"))
 }
 
 /// Graphics settings.
@@ -705,6 +823,12 @@ impl ProfileSource {
                 return Ok(private);
             }
             if !matches!(fs::try_exists(profile_path(directory)), Ok(false)) {
+                if is_self_or_ancestor_game_or_mod_dir(directory)
+                    && let Ok(platform) = &default
+                    && directory != platform
+                {
+                    return Ok(Self::bound(platform.clone(), directory));
+                }
                 return Ok(Self::local(directory.clone()));
             }
             // A development checkout imports into its own folder, as does
@@ -1590,5 +1714,44 @@ mod tests {
         assert_eq!(cfg.ini.profile, IniProfile::Custom);
 
         println!("VERA20K_FORCE_RA2_CHILD=done");
+    }
+
+    #[test]
+    fn ancestor_game_and_mod_markers_block_nested_portable_writes() {
+        let f = ConfigFixture::new();
+        let clean_portable = f.0.join("IronSandboxClean");
+        std::fs::create_dir_all(&clean_portable).unwrap();
+        std::fs::write(clean_portable.join(FILENAME), b"[Paths]\nGameDir=\n").unwrap();
+        assert!(!is_self_or_ancestor_game_or_mod_dir(&clean_portable));
+        assert_eq!(
+            portable_self_dir_for_exe(&clean_portable.join("IronSandbox.exe")),
+            Some(clean_portable)
+        );
+
+        for (case_name, marker) in [
+            ("expandmo_only", "expandmo99.mix"),
+            ("legacy_game_exe", "GAME.EXE"),
+            ("legacy_ra2_exe", "ra2.exe"),
+            ("retail_ra2md", "ra2md.mix"),
+        ] {
+            let game_root = f.0.join(case_name);
+            let nested = game_root.join("sub/IronSandbox");
+            std::fs::create_dir_all(&nested).unwrap();
+            std::fs::write(game_root.join(marker), b"stub").unwrap();
+            std::fs::write(nested.join(FILENAME), b"[Paths]\nGameDir=\n").unwrap();
+            assert!(
+                is_self_or_ancestor_game_or_mod_dir(&game_root),
+                "marker {marker} must flag game root"
+            );
+            assert!(
+                is_self_or_ancestor_game_or_mod_dir(&nested),
+                "nested subdirectory under {marker} must inherit game/mod protection"
+            );
+            assert_eq!(
+                portable_self_dir_for_exe(&nested.join("IronSandbox.exe")),
+                None,
+                "portable_self_dir_for_exe must reject exe inside {marker} ancestor tree"
+            );
+        }
     }
 }

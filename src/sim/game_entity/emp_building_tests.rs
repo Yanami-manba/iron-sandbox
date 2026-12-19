@@ -45,6 +45,7 @@ fn pulse(sim: &mut Simulation, rules: &RuleSet, source: u64, id: u64) {
             z: centre.z,
         },
         Some(source),
+        None,
         rules.warhead("EMPWH").unwrap(),
         rules,
         &mut FrameEffects::default(),

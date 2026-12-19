@@ -174,7 +174,9 @@ impl Iterator for BinkAudioSource {
 
 impl Source for BinkAudioSource {
     fn current_span_len(&self) -> Option<usize> {
-        None
+        // Bound each reported span to 8192 frames so rodio 0.22.2's
+        // SampleRateConverter never overflows `u32` on high-rate devices.
+        Some(8192 * usize::from(self.channels.get()))
     }
     fn channels(&self) -> NonZero<u16> {
         self.channels

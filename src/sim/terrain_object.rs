@@ -1,3 +1,4 @@
+// Modified for IronSandbox (2026-12-17) — GPLv3-only
 //! Live map terrain object state and lifecycle helpers.
 //!
 //! This module owns deterministic sim state for `TerrainClass`-style objects
@@ -1162,7 +1163,6 @@ impl TerrainObjectStore {
         self.refresh_spawning_cell(source_cell);
     }
 
-    #[cfg(any(test, feature = "test-support"))]
     fn limbo(
         &mut self,
         stable_id: u64,
@@ -1211,8 +1211,7 @@ impl TerrainObjectStore {
 
     /// ObjectUnInit5F661F..5F6625 delegates Limbo and clears Alive even when
     /// the caller is not a lethal damage receiver.
-    #[cfg(any(test, feature = "test-support"))]
-    fn uninit(
+    pub(crate) fn uninit(
         &mut self,
         stable_id: u64,
         raw_occupation: &mut RawCellOccupationGrid,

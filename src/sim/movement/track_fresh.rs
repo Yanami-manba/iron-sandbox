@@ -2094,6 +2094,22 @@ pub(super) fn override_movement_blocker_at(
             if alliances.is_allied(interner, actor.owner(), target.owner()) {
                 return;
             }
+            // Offline non-human AI movers must not trigger point-blank `Override_Mission(Attack)`
+            // onto neutral/passive `Explodes=yes` barrels/structures that would wipe their own army.
+            if !session.execution_topology().is_lockstep()
+                && !houses
+                    .get(&actor.owner())
+                    .is_some_and(|h| h.is_controlled_by_human(session.rule_policy()))
+                && target.category() == EntityCategory::Structure
+                && houses
+                    .get(&target.owner())
+                    .is_some_and(|h| h.multiplay_passive())
+                && interner
+                    .object_type(target.type_ref(), rules)
+                    .is_some_and(|bt| bt.explodes)
+            {
+                return;
+            }
             track_override(
                 entities,
                 call_follow_ups,

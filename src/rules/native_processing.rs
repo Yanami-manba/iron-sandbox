@@ -183,20 +183,11 @@ pub(crate) fn super_weapon_index_of_name<'a>(
 
 /// VERA offline extension: the most player rows a Skirmish map may seat.
 ///
-/// The full House roster is split into three bands, all inside the native
-/// signed-byte positive half (0..=127) and the 128-bit reservation word:
-///
-/// - `0..SKIRMISH_MAX_SLOT_COUNT` — the player rows (120).
-/// - the next two — the Neutral and Special Houses (see
-///   `skirmish_launch::SKIRMISH_NEUTRAL_HOUSE_COUNT`).
-/// - the remaining `skirmish_launch::SKIRMISH_RESERVED_HOUSE_COUNT` — intentionally unused,
-///   kept for mods and future special Houses.
-///
-/// Nothing widens the on-the-wire House id: it stays the native signed byte,
-/// so command bytes, replay hashes and lockstep traffic are unchanged.
-/// Network rooms keep `skirmish_launch::NETWORK_PLAYER_SLOT_COUNT`: their protocol counts
-/// sources in a `u32` mask.
-pub const SKIRMISH_MAX_SLOT_COUNT: usize = 120;
+/// Widened to 240 offline player/AI rows inside a 256-slot House space
+/// (`240` player/AI + `2` Neutral/Special + `14` reserved) backed by 256-bit
+/// reservation masks so massive 200-AI battles run natively without overflow.
+/// Network rooms keep `skirmish_launch::NETWORK_PLAYER_SLOT_COUNT`.
+pub const SKIRMISH_MAX_SLOT_COUNT: usize = 240;
 
 /// HouseClass::GetPlayerAtFromString @ 0x00510FB0 and ReadHouseType
 /// @ 0x00475540 use selectors starting at 0x117B. VERA extends their eight
@@ -206,24 +197,27 @@ pub const HOUSE_TYPE_PLAYER_AT_SELECTORS: std::ops::Range<i32> =
     0x117B..0x117B + SKIRMISH_MAX_SLOT_COUNT as i32;
 
 /// Shared case-sensitive player token reader for Session and TeamType House.
-/// VERA extension: A..Z, then AA..AZ through DA..DP, represent the
-/// one hundred twenty start slots.
+/// VERA extension: A..Z, then AA..AZ through IA..IF, represent the
+/// two hundred forty start slots (`0..=239`).
 pub fn house_type_player_at(incoming: &str) -> Option<u8> {
-    // A..Z plus the four two-letter blocks A..D cover 130 selectors; the
-    // slot bound below stops at DP, the one hundred twentieth.
-    const _: () = assert!(SKIRMISH_MAX_SLOT_COUNT <= 26 + 26 * 4);
+    // A..Z plus the nine two-letter blocks A..I cover 260 selectors; the
+    // slot bound below stops at SKIRMISH_MAX_SLOT_COUNT (240).
+    const _: () = assert!(SKIRMISH_MAX_SLOT_COUNT <= 26 + 26 * 9);
     let letters = incoming.strip_prefix("<Player @ ")?.strip_suffix('>')?;
     let slot = match letters.as_bytes() {
         [letter @ b'A'..=b'Z'] => letter - b'A',
-        // Slots 26..119: two letters, the first carrying the block of twenty-six.
-        [first @ b'A'..=b'D', letter @ b'A'..=b'Z'] => 26 + (first - b'A') * 26 + (letter - b'A'),
+        // Slots 26..239: two letters, the first carrying the block of twenty-six.
+        [first @ b'A'..=b'I', letter @ b'A'..=b'Z'] => {
+            let idx = 26_usize + usize::from(first - b'A') * 26 + usize::from(letter - b'A');
+            u8::try_from(idx).ok()?
+        }
         _ => return None,
     };
     (usize::from(slot) < SKIRMISH_MAX_SLOT_COUNT).then_some(slot)
 }
 
 /// INIClass::Put_HouseType @ 0x00475610 player-selector text, extended to
-/// the same one hundred twenty slots as the reader. Other HouseType values stay with
+/// the same two hundred forty slots (`0..=239`, `A..Z` then `AA..IF`) as the reader. Other HouseType values stay with
 /// callers.
 pub fn house_type_player_at_text(index: i32) -> Option<String> {
     if !HOUSE_TYPE_PLAYER_AT_SELECTORS.contains(&index) {
@@ -233,7 +227,7 @@ pub fn house_type_player_at_text(index: i32) -> Option<String> {
     let text = if slot < 26 {
         char::from(b'A' + slot).to_string()
     } else {
-        // The same A..D blocks the reader takes: AA..AZ through DA..DP.
+        // The same A..I blocks the reader takes: AA..AZ through IA..IF.
         let block = (slot - 26) / 26;
         format!(
             "{}{}",

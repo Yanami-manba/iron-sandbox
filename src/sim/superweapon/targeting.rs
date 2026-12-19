@@ -1,3 +1,4 @@
+// Modified for IronSandbox (2026-12-17) — GPLv3-only
 //! World observations for the ra2-mono target-preflight port. No mutable
 //! gameplay state is duplicated here: occupancy, power, alliances and fog
 //! stay with their existing VERA owners.
@@ -209,7 +210,20 @@ impl Simulation {
         cell: (u16, u16),
         automatic: bool,
     ) -> Result<(), TargetReject> {
-        super_weapon_target_check(
+        let sw = rules
+            .super_weapon(self.interner.resolve(sw_type))
+            .ok_or(TargetReject::InstanceNotFound)?;
+        let bypass_range_and_designators =
+            super::sw_offline_range_designator_bypass_for(self, owner, automatic);
+        let bypass_shroud = !automatic
+            && crate::sim::cheats::debug_flags_for(
+                &self.session,
+                &self.debug_tools,
+                &self.houses,
+                owner,
+            )
+            .reveal_map;
+        check_with_options(
             &self.substrate.occupancy,
             &self.substrate.entities,
             &self.interner,
@@ -222,9 +236,11 @@ impl Simulation {
             &self.super_weapons,
             rules,
             owner,
-            sw_type,
+            sw,
             cell,
             automatic,
+            bypass_range_and_designators,
+            bypass_shroud,
         )
     }
 }
@@ -289,6 +305,47 @@ pub(super) fn check(
     cell: (u16, u16),
     automatic: bool,
 ) -> Result<(), TargetReject> {
+    check_with_options(
+        occupancy,
+        entities,
+        interner,
+        session,
+        fog,
+        alliances,
+        houses,
+        terrain,
+        power_states,
+        super_weapons,
+        rules,
+        owner,
+        sw,
+        cell,
+        automatic,
+        false,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_with_options(
+    occupancy: &OccupancyGrid,
+    entities: &EntityStore,
+    interner: &StringInterner,
+    session: &ScenarioSession,
+    fog: &FogState,
+    alliances: &HouseAlliances,
+    houses: &Houses,
+    terrain: Option<&ResolvedTerrainGrid>,
+    power_states: &PowerStates,
+    super_weapons: &SuperWeapons,
+    rules: &RuleSet,
+    owner: InternedId,
+    sw: &SuperWeaponType,
+    cell: (u16, u16),
+    automatic: bool,
+    bypass_range_and_designators: bool,
+    bypass_shroud: bool,
+) -> Result<(), TargetReject> {
     if !rules.ares_form() {
         return if sw.kind.is_extension() {
             Err(TargetReject::InvalidPayload)
@@ -317,9 +374,21 @@ pub(super) fn check(
         owner,
         sw,
     );
-    check_with_data(
-        occupancy, entities, interner, fog, alliances, terrain, rules, owner, sw, cell, automatic,
+    check_with_data_options(
+        occupancy,
+        entities,
+        interner,
+        fog,
+        alliances,
+        terrain,
+        rules,
+        owner,
+        sw,
+        cell,
+        automatic,
         &data,
+        bypass_range_and_designators,
+        bypass_shroud,
     )
 }
 
@@ -338,6 +407,41 @@ pub(super) fn check_with_data(
     cell: (u16, u16),
     automatic: bool,
     data: &TargetingData,
+) -> Result<(), TargetReject> {
+    check_with_data_options(
+        occupancy_grid,
+        entities,
+        interner,
+        fog,
+        alliances,
+        resolved_terrain,
+        rules,
+        owner,
+        sw,
+        cell,
+        automatic,
+        data,
+        false,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_with_data_options(
+    occupancy_grid: &OccupancyGrid,
+    entities: &EntityStore,
+    interner: &StringInterner,
+    fog: &FogState,
+    alliances: &HouseAlliances,
+    resolved_terrain: Option<&ResolvedTerrainGrid>,
+    rules: &RuleSet,
+    owner: InternedId,
+    sw: &SuperWeaponType,
+    cell: (u16, u16),
+    automatic: bool,
+    data: &TargetingData,
+    bypass_range_and_designators: bool,
+    bypass_shroud: bool,
 ) -> Result<(), TargetReject> {
     let Some(policy) = rules.super_weapon_target_policy(&sw.id) else {
         return Ok(());
@@ -386,7 +490,7 @@ pub(super) fn check_with_data(
     // Ares tests `SW.FireIntoShroud=` only in the player's cursor,
     // `SWTypeExt::ExtData::WhatAction` (Ares.dll `0x10033EB0`), on the
     // client's own map; the AI's `CanFireAt` path has no shroud test.
-    let shrouded = (!automatic && !policy.fire_into_shroud()).then(|| {
+    let shrouded = (!automatic && !bypass_shroud && !policy.fire_into_shroud()).then(|| {
         crate::sim::vision::cell_is_shrouded(fog, &NativeCellQuery::isolated(terrain), owner, cell)
     });
     evaluate_target(&TargetPreflightInput {
@@ -400,11 +504,22 @@ pub(super) fn check_with_data(
         ),
         fire_into_shroud: policy.fire_into_shroud(),
         shrouded,
-        range: launch_site_range(rules, sw),
+        range: if bypass_range_and_designators {
+            (-1.0, -1.0)
+        } else {
+            launch_site_range(rules, sw)
+        },
         requires_launch_site: false,
-        launch_sites: &data.sites,
+        launch_sites: if bypass_range_and_designators {
+            &[]
+        } else {
+            &data.sites
+        },
     })?;
-    data.check_influences(cell)
+    if !bypass_range_and_designators {
+        data.check_influences(cell)?;
+    }
+    Ok(())
 }
 
 /// ra2-mono ResolveSuperweaponLaunchSites adaptation: VERA's retained House
@@ -589,5 +704,160 @@ pub(crate) fn ares_house_relation(
         HouseMask::ALLIES
     } else {
         HouseMask::ENEMIES
+    }
+}
+
+#[cfg(all(test, tests_sim_superweapon))]
+mod tests {
+    use super::*;
+    use crate::rules::ini_parser::IniFile;
+    use crate::rules::native_processing::RulesLayerStack;
+    use crate::sim::cheats::{CheatFlags, DebugSessionContext};
+    use crate::sim::command::{Command, CommandSender};
+    use crate::sim::superweapon::SuperWeaponInstance;
+    use crate::sim::world::{FrameEffects, intern_rule_type_ids};
+
+    #[test]
+    fn offline_sw_enhancements_bypass_designator_inhibitor_and_range_only_for_local_human_manual_fire()
+     {
+        let _ares = crate::rules::ares_switch::read_ares_way(true);
+        let ini = crate::sim::arena_fixture::clear_ground_ini(
+            "[Countries]\n0=Americans\n1=Russians\n\
+             [BuildingTypes]\n0=SILO_SITE\n1=SPOTTER_UNIT\n2=JAMMER_BLDG\n\
+             [SILO_SITE]\nStrength=800\nPowered=no\nSuperWeapon=SalvoStrike\n\
+             [SPOTTER_UNIT]\nStrength=300\nSight=4\nDesignatorRange=4\n\
+             [JAMMER_BLDG]\nStrength=600\nPowered=no\nSight=6\nInhibitorRange=6\n\
+             [SuperWeaponTypes]\n0=SalvoStrike\n\
+             [SalvoStrike]\nType=GenericWarhead\nAction=Custom\nIsPowered=no\nRechargeTime=1\n\
+             SW.Warhead=SalvoPayload\nSW.Damage=50\nSW.FireIntoShroud=yes\n\
+             SW.Designators=SPOTTER_UNIT\nSW.Inhibitors=JAMMER_BLDG\n\
+             SW.RangeMinimum=8\nSW.RangeMaximum=12\n\
+             [Warheads]\n0=SalvoPayload\n\
+             [SalvoPayload]\nCellSpread=2\n\
+             Verses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%\n",
+        );
+        let art = IniFile::from_str(
+            "[SILO_SITE]\nFoundation=1x1\n[SPOTTER_UNIT]\nFoundation=1x1\n[JAMMER_BLDG]\nFoundation=1x1\n",
+        );
+        let processed = RulesLayerStack::new(ini)
+            .process_with_fixed_art(&art)
+            .unwrap();
+        let mut rules = RuleSet::from_processed_rules(&processed).unwrap();
+        rules.install_art_data(crate::rules::art_data::ArtRegistry::from_ini(&art));
+
+        let mut sim = crate::sim::arena_fixture::rival_arena(&rules, 29);
+        intern_rule_type_ids(&mut sim.interner, &rules);
+        sim.resolve_type_handles(&rules);
+        let human = sim.interner.get("Americans").unwrap();
+        let ai_enemy = sim.interner.get("Russians").unwrap();
+        let sw = sim.interner.get("SalvoStrike").unwrap();
+
+        // Human launch site at (4, 4); hostile inhibitor guarding (26, 26); no spotter placed.
+        sim.spawn_object_at_height("SILO_SITE", "Americans", 4, 4, 0, 0, &rules)
+            .unwrap();
+        let jammer = sim
+            .spawn_object_at_height("JAMMER_BLDG", "Russians", 26, 26, 0, 0, &rules)
+            .unwrap();
+
+        for owner in [human, ai_enemy] {
+            let mut inst = SuperWeaponInstance::new(sw, owner, 0);
+            inst.is_active = true;
+            inst.is_ready = true;
+            inst.charge_duration = 900;
+            sim.super_weapons
+                .map_mut_for_test()
+                .entry(owner)
+                .or_default()
+                .insert(sw, inst);
+        }
+
+        // 1. Default flags (all SW enhancements off) in Offline mode: strict range & designator checks hold!
+        sim.set_debug_session_context(DebugSessionContext::Offline);
+        assert_eq!(
+            sim.super_weapon_target_check(&rules, human, sw, (5, 5), false),
+            Err(TargetReject::NoEligibleLaunchSite),
+            "inside SW.RangeMinimum=8 must fail when SW enhancements are off"
+        );
+        assert_eq!(
+            sim.super_weapon_target_check(&rules, human, sw, (14, 4), false),
+            Err(TargetReject::NoEligibleDesignator),
+            "within range [8,12] without designator must fail when SW enhancements are off"
+        );
+
+        // 2. Offline + human + any of (sw_formation_mode != 0, sw_charge_cap > 0, sw_player_rate > 1):
+        //    both close (< RangeMinimum) and far (> RangeMaximum + covered by hostile inhibitor + no designator)
+        //    pass manual target check!
+        for flags in [
+            CheatFlags {
+                sw_formation_mode: 1,
+                ..CheatFlags::default()
+            },
+            CheatFlags {
+                sw_charge_cap: 3,
+                ..CheatFlags::default()
+            },
+            CheatFlags {
+                sw_player_rate: 2,
+                ..CheatFlags::default()
+            },
+        ] {
+            sim.debug_tools.set_cheat_flags_for_test(flags);
+            assert_eq!(
+                sim.super_weapon_target_check(&rules, human, sw, (5, 5), false),
+                Ok(()),
+                "offline manual human check must bypass SW.RangeMinimum"
+            );
+            assert_eq!(
+                sim.super_weapon_target_check(&rules, human, sw, (26, 26), false),
+                Ok(()),
+                "offline manual human check must bypass SW.RangeMaximum, designators, and inhibitors"
+            );
+            // Automatic (AI targeting) and non-local AI houses NEVER get the bypass.
+            assert!(
+                sim.super_weapon_target_check(&rules, human, sw, (26, 26), true)
+                    .is_err(),
+                "automatic=true must keep native range/designator constraints"
+            );
+            assert!(
+                sim.super_weapon_target_check(&rules, ai_enemy, sw, (26, 26), false)
+                    .is_err(),
+                "AI house must never bypass range/designator constraints"
+            );
+        }
+
+        // 3. Network session strictly disables the bypass even if cheat flags were set.
+        sim.set_debug_session_context(DebugSessionContext::Network);
+        assert_eq!(
+            sim.super_weapon_target_check(&rules, human, sw, (26, 26), false),
+            Err(TargetReject::NoEligibleLaunchSite)
+        );
+
+        // 4. Back in Offline mode with formation mode active, an actual Command::LaunchSuperWeapon
+        //    fires onto the distant inhibited cell (26, 26) and damages the jammer!
+        sim.set_debug_session_context(DebugSessionContext::Offline);
+        sim.debug_tools.set_cheat_flags_for_test(CheatFlags {
+            sw_formation_mode: 2,
+            ..CheatFlags::default()
+        });
+        assert!(
+            sim.apply_command_with_overlays(
+                CommandSender::Player(None),
+                "Americans",
+                &Command::LaunchSuperWeapon {
+                    sw_type_id: sw,
+                    target_rx: 26,
+                    target_ry: 26,
+                },
+                &rules,
+                None,
+                &mut FrameEffects::default(),
+            )
+            .is_ok(),
+            "Command::LaunchSuperWeapon formation shot must launch across the map without a designator"
+        );
+        assert!(
+            sim.entities().get(jammer).unwrap().health.current() < 600,
+            "full-map formation salvo shot must detonate at (26, 26)"
+        );
     }
 }

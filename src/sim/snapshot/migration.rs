@@ -389,10 +389,23 @@ const ADAPTIVE_COMMANDER: u32 = 0xA4AA_8C96;
 // writer stored no tail, so a converted save starts with an empty queue and
 // the planner refills it on the next tick.
 const AI_BUILDING_QUEUE: u32 = 0x9B31_5227;
+// Multi-silo superweapon charge banking (`stored_charges`) and trainer permanent
+// grants (`trainer_grant_mask`) joined `SuperWeaponInstance`; every earlier
+// writer stored neither, so both default to 0.
+const SUPERWEAPON_STORED_CHARGES: u32 = 0xF471_19D8;
 const AI_BUILDING_QUEUE_FIELDS: (&str, &[&str]) = (
     "HouseAiProduction",
     &["queued_buildings", "queued_buildings_len"],
 );
+const SUPERWEAPON_STORED_CHARGES_FIELDS: (&str, &[&str]) = (
+    "SuperWeaponInstance",
+    &["paid_selection_spent_ready", "stored_charges", "trainer_grant_mask"],
+);
+const PSYCHIC_DOMINATOR_MORE_FIELDS: (&str, &[&str]) = ("PsychicDominatorState", &["more"]);
+const FACTORY_BUILD_TIME_PCT_FIELDS: (&str, &[&str]) = ("Factory", &["build_time_pct"]);
+const CONTINUATION_RESERVATION_HIGH_FIELDS: (&str, &[&str]) =
+    ("SnapshotContinuation", &["reservation_mask_high"]);
+const ARMY_FAILED_BOARDING_FIELDS: (&str, &[&str]) = ("ArmyState", &["failed_boarding"]);
 const ARMY_STRATEGY: (&str, &[&str]) = ("ArmyState", &["strategy"]);
 const ADAPTIVE_PROFILE: (&str, &str) = ("AiProfile", "Adaptive");
 const PATH_BATCH_ORDERS: (&str, &[&str]) = ("PathBatch", &["arrivals", "paced", "files"]);
@@ -499,7 +512,7 @@ pub fn supports(header: &GameSnapshotHeader) -> bool {
         && previous_layout(header.layout).is_some()
         && header.compatibility().matches_build()
         && SNAPSHOT_ENVELOPE_VERSION == MIGRATION_ENVELOPE_VERSION
-        && snapshot_layout() == AI_BUILDING_QUEUE
+        && snapshot_layout() == SUPERWEAPON_STORED_CHARGES
 }
 
 pub(crate) fn previous_layout(source: u32) -> Option<save_codec::PreviousLayout> {
@@ -2521,7 +2534,8 @@ pub(crate) fn previous_layout(source: u32) -> Option<save_codec::PreviousLayout>
         | PHOBOS_DEPLOY_DIRECTION
         | ASTAR_CORRIDOR
         | MOVE_TOGETHER
-        | ADAPTIVE_COMMANDER => &[],
+        | ADAPTIVE_COMMANDER
+        | AI_BUILDING_QUEUE => &[],
         _ => return None,
     };
     // The PipScale writer already has the spawner and weed-storage fields;
@@ -2707,8 +2721,8 @@ pub(crate) fn previous_layout(source: u32) -> Option<save_codec::PreviousLayout>
             PATH_BATCH_ORDERS,
             ARMY_STRATEGY,
         ]
-    } else if source == ADAPTIVE_COMMANDER {
-        // The newest released writer stores every field before the AI tail.
+    } else if source == ADAPTIVE_COMMANDER || source == AI_BUILDING_QUEUE {
+        // Released writers from `ADAPTIVE_COMMANDER` onward store every earlier field.
         &[]
     } else {
         with_projectile_and_missing_cameo![
@@ -2723,10 +2737,28 @@ pub(crate) fn previous_layout(source: u32) -> Option<save_codec::PreviousLayout>
             CRATE_RULES_FIELDS
         ]
     };
+    let always_absent_fields: &[(&str, &[&str])] = if source == AI_BUILDING_QUEUE {
+        &[
+            SUPERWEAPON_STORED_CHARGES_FIELDS,
+            PSYCHIC_DOMINATOR_MORE_FIELDS,
+            FACTORY_BUILD_TIME_PCT_FIELDS,
+            CONTINUATION_RESERVATION_HIGH_FIELDS,
+            ARMY_FAILED_BOARDING_FIELDS,
+        ]
+    } else {
+        &[
+            AI_BUILDING_QUEUE_FIELDS,
+            SUPERWEAPON_STORED_CHARGES_FIELDS,
+            PSYCHIC_DOMINATOR_MORE_FIELDS,
+            FACTORY_BUILD_TIME_PCT_FIELDS,
+            CONTINUATION_RESERVATION_HIGH_FIELDS,
+            ARMY_FAILED_BOARDING_FIELDS,
+        ]
+    };
     Some(save_codec::PreviousLayout {
         absent_fields,
         common_absent_fields,
-        always_absent_fields: &[AI_BUILDING_QUEUE_FIELDS],
+        always_absent_fields,
         absent_fills: &[
             ("Seldom", "auto_death_timer", UNSTARTED_TIMER),
             ("Seldom", "passenger_deletion_timer", UNSTARTED_TIMER),
@@ -2902,7 +2934,9 @@ pub fn migrate(bytes: &mut Vec<u8>) -> Result<(), MigrationError> {
     crate::sim::game_entity::clear_legacy_miner_decode();
     crate::sim::game_entity::clear_legacy_slave_manager_decode();
     let target = snapshot_layout();
-    if SNAPSHOT_ENVELOPE_VERSION != MIGRATION_ENVELOPE_VERSION || target != AI_BUILDING_QUEUE {
+    if SNAPSHOT_ENVELOPE_VERSION != MIGRATION_ENVELOPE_VERSION
+        || target != SUPERWEAPON_STORED_CHARGES
+    {
         return Err(MigrationError::UnsupportedTarget(target));
     }
 
@@ -3051,7 +3085,7 @@ pub fn migrate_named(mut bytes: Vec<u8>, description: &str) -> Result<Vec<u8>, M
         let preamble = GameSnapshot::read_preamble(&bytes)?;
         GameSnapshot::validate_version(preamble.envelope_version)?;
         if SNAPSHOT_ENVELOPE_VERSION != MIGRATION_ENVELOPE_VERSION
-            || snapshot_layout() != AI_BUILDING_QUEUE
+            || snapshot_layout() != SUPERWEAPON_STORED_CHARGES
         {
             return Err(MigrationError::UnsupportedTarget(snapshot_layout()));
         }
@@ -3156,14 +3190,36 @@ mod tests {
 
     #[test]
     fn the_current_writer_layout_is_the_audited_migration_target() {
-        assert_eq!(snapshot_layout(), AI_BUILDING_QUEUE);
+        assert_eq!(snapshot_layout(), SUPERWEAPON_STORED_CHARGES);
     }
 
     #[test]
     fn the_adaptive_commander_writer_lacks_the_ai_building_tail() {
         let previous = previous_layout(ADAPTIVE_COMMANDER).expect("the adaptive-commander writer");
         assert_eq!(previous.absent_fields, &[]);
-        assert_eq!(previous.always_absent_fields, &[AI_BUILDING_QUEUE_FIELDS]);
+        assert_eq!(
+            previous.always_absent_fields,
+            &[
+                AI_BUILDING_QUEUE_FIELDS,
+                SUPERWEAPON_STORED_CHARGES_FIELDS,
+                PSYCHIC_DOMINATOR_MORE_FIELDS,
+                FACTORY_BUILD_TIME_PCT_FIELDS,
+                CONTINUATION_RESERVATION_HIGH_FIELDS,
+                ARMY_FAILED_BOARDING_FIELDS,
+            ]
+        );
+        let ai_prev = previous_layout(AI_BUILDING_QUEUE).expect("the ai-building-queue writer");
+        assert_eq!(ai_prev.absent_fields, &[]);
+        assert_eq!(
+            ai_prev.always_absent_fields,
+            &[
+                SUPERWEAPON_STORED_CHARGES_FIELDS,
+                PSYCHIC_DOMINATOR_MORE_FIELDS,
+                FACTORY_BUILD_TIME_PCT_FIELDS,
+                CONTINUATION_RESERVATION_HIGH_FIELDS,
+                ARMY_FAILED_BOARDING_FIELDS,
+            ]
+        );
     }
 
     #[test]
@@ -3220,7 +3276,7 @@ mod tests {
             migrate(&mut current).unwrap();
             assert_eq!(
                 GameSnapshot::read_preamble(&current).unwrap().layout,
-                AI_BUILDING_QUEUE
+                SUPERWEAPON_STORED_CHARGES
             );
             let _: GameSnapshot = save_codec::deserialize(&current).unwrap();
             GameSnapshot::load_with_resources(&current).unwrap();
@@ -4581,7 +4637,7 @@ mod tests {
             let mut updated = original.to_vec();
             migrate(&mut updated).unwrap();
             let migrated = GameSnapshot::read_preamble(&updated).unwrap();
-            assert_eq!(migrated.layout, AI_BUILDING_QUEUE);
+            assert_eq!(migrated.layout, SUPERWEAPON_STORED_CHARGES);
             GameSnapshot::load_with_resources(&updated).unwrap();
         });
     }
@@ -4673,7 +4729,7 @@ mod tests {
         let error = migrate(&mut bytes).unwrap_err();
         assert_eq!(bytes, original);
         if SNAPSHOT_ENVELOPE_VERSION != MIGRATION_ENVELOPE_VERSION
-            || snapshot_layout() != AI_BUILDING_QUEUE
+            || snapshot_layout() != SUPERWEAPON_STORED_CHARGES
         {
             assert!(matches!(error, MigrationError::UnsupportedTarget(_)));
             return;

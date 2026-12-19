@@ -732,16 +732,23 @@ pub fn mod_resources_for_media(
         return Ok(resources);
     }
     let (client, dlls) = ClientInstall::read_with_resource_dlls(dir)?;
+    let client_owns_skirmish = client
+        .as_ref()
+        .is_some_and(ClientInstall::skirmish_authoritative);
     if let Some(client) = client {
-        let has_file = |name| {
-            crate::util::case_insensitive_path::find(dir, name)
-                .is_some_and(crate::util::file_system::is_file)
-        };
-        // The Windows launcher uses this pair to inject the extension. Its
-        // presence selects VERA's own Ares reader, with no executable load.
-        resources.requires_ares = has_file("ares.dll") && has_file("ares.dll.inj");
+        if client_owns_skirmish {
+            let has_file = |name| {
+                crate::util::case_insensitive_path::find(dir, name)
+                    .is_some_and(crate::util::file_system::is_file)
+            };
+            // The Windows launcher uses this pair to inject the extension. Its
+            // presence selects VERA's own Ares reader, with no executable load.
+            resources.requires_ares = has_file("ares.dll") && has_file("ares.dll.inj");
+        }
         resources.client_install = Some(Arc::new(client));
-    } else if base.profile != IniProfile::Custom
+    }
+    if !client_owns_skirmish
+        && base.profile != IniProfile::Custom
         && super::numbered_mod_resources::uses_classic_ra2(dir)?
     {
         // This mod uses the original game's file family. Missing members
@@ -2302,8 +2309,23 @@ impl<Room: RoomIniSources> AssetStore<Room> {
 
     /// Retail provenance: First-match MIX filename resolution — `MixFileSystem__Resolve_First` @ `0x005B4430`.
     /// Retail provenance: Padded filename CRC — `CRCEngine__AddData` @ `0x004A1DE0`.
+    /// For subdirectory `#include`/`$Include` references normalized to `/`, also
+    /// probe the `\` separator form used by Windows/XCC MIX archivers.
     fn lookup_location_for_name(&self, name: &str) -> Option<AssetLocation> {
-        self.lookup_index.get(&mix_hash(name)).copied()
+        self.lookup_index
+            .get(&mix_hash(name))
+            .copied()
+            .or_else(|| {
+                if name.contains('/') {
+                    let alt = name.replace('/', "\\");
+                    self.lookup_index.get(&mix_hash(&alt)).copied()
+                } else if name.contains('\\') {
+                    let alt = name.replace('\\', "/");
+                    self.lookup_index.get(&mix_hash(&alt)).copied()
+                } else {
+                    None
+                }
+            })
     }
 
     /// Retail provenance: Append-before-tail registration — `MixFileClass` registered constructor @ `0x005B3C20`.
@@ -2803,21 +2825,69 @@ impl<Room: RoomIniSources> AssetStore<Room> {
 
     fn open_loose_root(ra2_dir: &Path) -> Result<HashMap<String, LooseAsset>, AssetError> {
         let mut files: HashMap<String, LooseAsset> = HashMap::new();
+        Self::scan_loose_dir(ra2_dir, ra2_dir, 0, &mut files)?;
+        Ok(files)
+    }
 
-        for entry in crate::util::file_system::read_dir(ra2_dir)? {
-            let entry = entry?;
+    /// Walk `dir` for root loose assets (depth 0: all files) and controlled
+    /// read-only subdirectory `.ini` includes (depth 1..=4: `.ini` only,
+    /// skipping symlinked directories to enforce root confinement).
+    fn scan_loose_dir(
+        root: &Path,
+        dir: &Path,
+        depth: usize,
+        files: &mut HashMap<String, LooseAsset>,
+    ) -> Result<(), AssetError> {
+        const MAX_SUBDIR_INI_DEPTH: usize = 4;
+        let entries = match crate::util::file_system::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(_) if depth > 0 => return Ok(()),
+            Err(err) => return Err(err.into()),
+        };
+        for entry in entries {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(_) if depth > 0 => continue,
+                Err(err) => return Err(err.into()),
+            };
             let path = entry.path();
+            if depth < MAX_SUBDIR_INI_DEPTH
+                && crate::util::file_system::is_dir(&path)
+                && !path.is_symlink()
+            {
+                Self::scan_loose_dir(root, &path, depth + 1, files)?;
+                continue;
+            }
             if !crate::util::file_system::is_file(&path) {
                 continue;
             }
-            let Some(file_name) = path.file_name().and_then(OsStr::to_str) else {
+            if depth > 0 {
+                let is_ini = path
+                    .extension()
+                    .and_then(OsStr::to_str)
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("ini"));
+                if !is_ini {
+                    continue;
+                }
+            }
+            let Ok(rel) = path.strip_prefix(root) else {
                 continue;
             };
-            let key = file_name.to_ascii_lowercase();
+            let Some(rel_str) = rel.to_str() else {
+                continue;
+            };
+            let key = if depth == 0 {
+                let Some(file_name) = path.file_name().and_then(OsStr::to_str) else {
+                    continue;
+                };
+                file_name.to_ascii_lowercase()
+            } else {
+                rel_str.replace('\\', "/").to_ascii_lowercase()
+            };
             // Two spellings of one name exist only on a case-sensitive file
             // system: keep the first in byte order, not in directory order.
             let case_collision = if let Some(kept) = files.get_mut(&key) {
-                if kept.path.file_name() <= path.file_name() {
+                if kept.path.as_os_str() <= path.as_os_str() {
                     kept.case_collision = true;
                     continue;
                 }
@@ -2837,8 +2907,7 @@ impl<Room: RoomIniSources> AssetStore<Room> {
                 },
             );
         }
-
-        Ok(files)
+        Ok(())
     }
 
     fn loose_asset(&self, name: &str) -> Option<&LooseAsset> {
@@ -2856,7 +2925,7 @@ impl<Room: RoomIniSources> AssetStore<Room> {
     fn mod_loose_asset(&self, name: &str) -> Option<&LooseAsset> {
         let directory = self.mod_dir()?;
         self.installed_loose_asset(name)
-            .filter(|asset| asset.path.parent() == Some(directory))
+            .filter(|asset| asset.path.starts_with(directory))
     }
 
     /// Unreadable catalogued files must not hide a readable MIX fallback.
@@ -2901,14 +2970,34 @@ fn archive_name_matches(stored_name: &str, requested_name: &str) -> bool {
 }
 
 fn loose_lookup_key(name: &str) -> Option<String> {
-    let path = Path::new(name);
-    if path
-        .parent()
-        .is_some_and(|parent| !parent.as_os_str().is_empty())
-    {
-        return None;
+    let normalized = name.replace('\\', "/");
+    if normalized.contains('/') {
+        // Controlled read-only subdirectory `.ini` includes (`[#include]` / `[$Include]`):
+        // reject absolute paths, drive letters, `..` traversal, empty segments, and non-INI extensions.
+        if normalized.starts_with('/') || normalized.contains(':') {
+            return None;
+        }
+        let mut parts = Vec::new();
+        for seg in normalized.split('/') {
+            if seg == "." {
+                continue;
+            }
+            if seg.is_empty() || seg == ".." {
+                return None;
+            }
+            parts.push(seg.to_ascii_lowercase());
+        }
+        if parts.is_empty() {
+            return None;
+        }
+        let joined = parts.join("/");
+        if parts.len() > 1 {
+            return joined.ends_with(".ini").then_some(joined);
+        }
+        return Some(joined);
     }
-    path.file_name()
+    Path::new(name)
+        .file_name()
         .and_then(OsStr::to_str)
         .map(str::to_ascii_lowercase)
 }

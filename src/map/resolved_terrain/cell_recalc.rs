@@ -366,10 +366,14 @@ impl ResolvedTerrainGrid {
         // The recalc reads and writes its cell through a private copy, kept
         // only if it changed (see `terrain_cells`); partial writes before an
         // error are kept as before.
+        let old_land = self.cells.get(index).map(|c| c.land_type);
         self.cells.begin_shadow(index);
         let outcome =
             self.recalc_cell_attributes_shadowed(state, index, overlay, level_override, effects);
         self.cells.end_shadow();
+        if let (Some(old), Some(new)) = (old_land, self.cells.get(index).map(|c| c.land_type)) {
+            self.adjust_water_count(old, new);
+        }
         outcome
     }
 
@@ -1110,7 +1114,10 @@ impl ResolvedTerrainGrid {
         {
             return false;
         }
+        let old_land = self.cells[index].land_type;
         self.write_cliff_back_rock(index, rock, true, true);
+        let new_land = self.cells[index].land_type;
+        self.adjust_water_count(old_land, new_land);
         let cell = &mut self.cells[index];
         cell.ground_walk_blocked =
             rock.ground_blocked || cell.terrain_object_blocks || cell.overlay_blocks;

@@ -7,22 +7,20 @@ from tools.run_tests import load_suite, test_files
 
 
 class DiscoveryTests(unittest.TestCase):
-    def test_namespace_and_authoritative_skill_tests_are_included_once(self):
+    def test_namespace_and_nested_tools_tests_are_included_once(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             source = 'import unittest\nclass Example(unittest.TestCase):\n def test_runs(self): pass\n'
             for relative in ('tools/tests/test_namespace.py',
-                             'tools/nested/tests/test_nested.py',
-                             '.agents/skills/demo/scripts/tests/test_skill.py',
-                             '.claude/skills/demo/scripts/tests/test_skill.py'):
+                             'tools/nested/tests/test_nested.py'):
                 path = root / relative
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text(source)
             paths = test_files(root)
-            self.assertEqual(len(paths), 3)
+            self.assertEqual(len(paths), 2)
             suite, inventory = load_suite(root, paths)
-            self.assertEqual(suite.countTestCases(), 3)
-            self.assertTrue(all('.claude' not in name for name, _ in inventory))
+            self.assertEqual(suite.countTestCases(), 2)
+            self.assertEqual(len(inventory), 2)
 
     def test_empty_inventory_or_non_test_file_is_an_error(self):
         with tempfile.TemporaryDirectory() as directory:

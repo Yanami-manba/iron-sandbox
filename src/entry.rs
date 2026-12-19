@@ -1,3 +1,4 @@
+// Modified for IronSandbox (2026-12-17) — GPLv3-only
 //! Process start-up shared by the desktop binary and the Android library.
 //!
 //! `main.rs` keeps the CLI-only switches (replay verification, data check and
@@ -24,6 +25,23 @@ use crate::app::frontend::launch::{AppLaunchMode, parse_launch_args};
 /// Returns the log file path when a file logger opened. A platform without a
 /// writable working directory still gets diagnostics on stderr.
 pub fn init_logging() -> Option<PathBuf> {
+    // Portable self-directory isolation: on interactive desktop launches (even
+    // when carrying retail switches like `-WIN` / `-RA2` or `--mod`), anchor the
+    // working directory to IronSandbox's own folder whenever `VERA.INI` sits next
+    // to `IronSandbox.exe` and neither that folder nor any ancestor is a game/Mod
+    // installation directory.
+    #[cfg(not(any(target_os = "android", all(target_arch = "wasm32", target_os = "unknown"))))]
+    if crate::util::config::requested_settings_dir().is_none()
+        && std::env::var_os("VERA20K_SETTINGS_DIR")
+            .filter(|p| !p.is_empty())
+            .is_none()
+        && !crate::app::frontend::launch::uses_caller_working_dir(std::env::args_os().skip(1))
+        && let Ok(exe) = std::env::current_exe()
+        && let Some(exe_dir) = crate::util::config::portable_self_dir_for_exe(&exe)
+    {
+        let _ = std::env::set_current_dir(exe_dir);
+    }
+
     // A hidden map-picture run, which the menus start while the game is
     // running, keeps its own log beside the game's.
     let name = if crate::app::map_picture::is_invocation(std::env::args_os().skip(1)) {
@@ -42,6 +60,9 @@ pub fn init_logging() -> Option<PathBuf> {
             None
         }
     };
+    log::warn!(
+        "[非官方 IronSandbox 单机沙盒会话 / UNOFFICIAL FORK NOTICE] 本项目并非原版 gamemd.exe / Syringe，与 VERA20K 官方、Electronic Arts Inc. (EA) 及 Speeder & Mentalmeisters (https://mentalomega.com) 等第三方 Mod 制作组均无隶属或背书关系；请勿将游玩《心灵终结》或其他模组遇到的报错或异常提交给 MO 制作组或 VERA20K 上游。 This project is NOT gamemd.exe/Syringe and is NOT affiliated with or endorsed by VERA20K, Electronic Arts Inc. (EA), or Speeder & Mentalmeisters (https://mentalomega.com). Please do not report bugs encountered while playing Mental Omega or any mod via IronSandbox to the MO team or VERA20K upstream; report issues at: https://github.com/Yanami-manba/iron-sandbox/issues"
+    );
 
     crate::util::logging::install_panic_hook(
         log_path.as_deref(),
@@ -54,7 +75,7 @@ pub fn init_logging() -> Option<PathBuf> {
 /// The start-up banner: build identity, compiled capabilities, log location.
 pub fn log_banner(log_path: Option<&Path>) {
     log::info!(
-        "VERA20k {} starting ({}/{})",
+        "IronSandbox 1.1.0 (based on VERA20K {}) starting ({}/{})",
         env!("CARGO_PKG_VERSION"),
         std::env::consts::OS,
         std::env::consts::ARCH,
@@ -264,7 +285,13 @@ fn run_with(
     // VERA-internal exemption, native has no capture mode.
     let _instance_guard = match &launch_mode {
         AppLaunchMode::Interactive(_) | AppLaunchMode::Spawn(_) | AppLaunchMode::Replay(_) => {
-            match crate::util::single_instance::acquire(crate::app::WINDOW_TITLE) {
+            let notify_if_unfound = matches!(&launch_mode, AppLaunchMode::Interactive(_));
+            let settings_dir = crate::util::config::active_settings_dir_for_runtime();
+            match crate::util::single_instance::acquire_for_dir(
+                crate::app::WINDOW_TITLE,
+                &settings_dir,
+                notify_if_unfound,
+            ) {
                 crate::util::single_instance::SingleInstance::Acquired(guard) => Some(guard),
                 crate::util::single_instance::SingleInstance::AlreadyRunning => {
                     if matches!(
@@ -272,14 +299,14 @@ fn run_with(
                         AppLaunchMode::Spawn(_) | AppLaunchMode::Replay(_)
                     ) {
                         anyhow::bail!(
-                            "cannot start an external session or replay while another VERA20k instance is running"
+                            "cannot start an external session or replay while another IronSandbox instance is running"
                         );
                     }
                     // Recorded gap: native also exits with a success status
                     // here, so a live-smoke harness that only checks the exit
                     // code reads "already running" as a clean run. Anything
                     // asserting on a window must assert on the window.
-                    log::info!("VERA20k is already running — raised the existing window");
+                    log::info!("IronSandbox is already running — raised the existing window");
                     return Ok(RunEnd::status(0));
                 }
             }
@@ -332,8 +359,8 @@ fn run_with(
     let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         event_loop.run_app(&mut app)
     }));
-    match ran {
-        Ok(result) => result?,
+    let run_result = match ran {
+        Ok(result) => result,
         Err(panic) => {
             app.save_replay_after_panic();
             log::logger().flush();
@@ -341,12 +368,16 @@ fn run_with(
             crate::app::system_dialog::report_reraised_panic(&*panic);
             std::panic::resume_unwind(panic);
         }
-    }
-    // Written for failed launches too, before the failure returns below.
+    };
+    // Written for failed launches too, before any run_app error returns below.
+    // Run finish_run before returning so shutdown cleanup still completes, but keep
+    // the original event-loop error if both fail instead of masking it.
     let spawn_status = app.finish_spawn_launch();
-    let restart = app.finish_run()?;
+    let finish_result = app.finish_run();
+    run_result?;
+    let restart = finish_result?;
 
-    log::info!("VERA20k shut down cleanly");
+    log::info!("IronSandbox shut down cleanly");
     Ok(RunEnd {
         status: spawn_status.unwrap_or(0),
         restart,
@@ -358,7 +389,7 @@ fn run_with(
 /// edition switch asked.
 pub fn finish(result: Result<RunEnd>) -> Result<i32> {
     if let Err(error) = &result {
-        log::error!("VERA20k exited with an error: {error:#}");
+        log::error!("IronSandbox exited with an error: {error:#}");
     }
     log::logger().flush();
     let RunEnd { status, restart } = result?;
